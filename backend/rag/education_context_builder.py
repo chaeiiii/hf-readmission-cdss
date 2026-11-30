@@ -8,6 +8,7 @@ provide multiple topical queries with separate required evidence IDs.
 """
 
 from copy import deepcopy
+from hashlib import sha256
 import json
 import math
 from pathlib import Path
@@ -87,6 +88,32 @@ class EducationContextBuilder:
 
     def _indexed_allowed(self, chunk):
         return _runtime_approved(chunk)
+    
+    def _direct_text(self, item, module_id):
+        text = item.get("candidate_patient_education_text")
+        if text is not None:
+            return text
+
+        ref = item.get("direct_text_ref")
+        if not isinstance(ref, dict) or ref.get("module_id") != module_id:
+            return None
+
+        if module_id not in item.get("related_module_ids", []):
+            return None
+
+        module = self.modules.get(module_id)
+        if module is None:
+            return None
+
+        text = module.get("draft_education_text")
+        if not isinstance(text, str) or not text.strip():
+            return None
+
+        return (
+            text
+            if sha256(text.encode("utf-8")).hexdigest() == ref.get("sha256")
+            else None
+        )
 
     def _catalog_row(self, kid, module, mode, facts, conflicts):
         item = self.knowledge.get(kid)
@@ -200,7 +227,7 @@ class EducationContextBuilder:
                         section["withheld_evidence"].append({"knowledge_id": kid, "reason": "direct_lookup_disabled"})
                         continue
                     row, reason = self._catalog_row(kid, module, "direct_lookup", facts, conflicts)
-                    text = row.get("candidate_patient_education_text") if row else None
+                    text = self._direct_text(row, mid) if row else None
                     if isinstance(text, str) and text.strip():
                         current.append(self._evidence(row, text, "direct"))
                     else:

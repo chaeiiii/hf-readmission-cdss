@@ -69,7 +69,7 @@ class EducationGuideGenerator:
             raise _Blocked("unapproved_evidence")
         method = evidence.get("method")
         if method == "direct" and item.get("intended_use_after_approval") == "direct_lookup":
-            text = item.get("candidate_patient_education_text")
+            text = self.catalog._direct_text(item, module_id)
             if evidence.get("text") != text:
                 raise _Blocked("evidence_content_mismatch")
         elif method == "rag" and item.get("intended_use_after_approval") == "rag_detail":
@@ -103,9 +103,21 @@ class EducationGuideGenerator:
         if not isinstance(evidence.get("generation_constraints"), dict):
             raise _Blocked("missing_generation_constraints")
         constraints = {
-            "context": deepcopy(evidence["generation_constraints"]),
+           "context": deepcopy(evidence["generation_constraints"]),
             "knowledge": deepcopy(item["limitations"]),
-            "sources": {sid: deepcopy(source.get("additional_restrictions", [])) for sid, source in sources.items()},
+            "sources": {
+                sid: deepcopy(source.get("additional_restrictions", []))
+                for sid, source in sources.items()
+            },
+            "source_support_scopes": [
+                {
+                    "source_id": ref["source_id"],
+                    "locator": deepcopy(ref["locator"]),
+                    "support_scope": ref["support_scope"]
+                }
+                for ref in refs
+                if ref.get("support_scope")
+            ],
         }
         return {"knowledge_id": kid, "text": text, "sources": deepcopy(cited), "generation_constraints": constraints}
 
