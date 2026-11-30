@@ -1,0 +1,25 @@
+{
+  "model": "M4_All_MLP",
+  "seed": 42,
+  "input_dim": 104,
+  "hidden_dims": [
+    64,
+    32
+  ],
+  "activation": "ReLU",
+  "dropout": 0.2,
+  "optimizer": "AdamW",
+  "learning_rate": 0.001,
+  "weight_decay": 0.0001,
+  "batch_size": 64,
+  "max_epochs": 100,
+  "patience": 10,
+  "best_epoch": 3,
+  "selection_metric": "Validation AUPRC",
+  "loss": "BCEWithLogitsLoss",
+  "class_weight": null,
+  "device": "cuda",
+  "test_evaluated": false,
+  "qrs_invalid_threshold": 1000,
+  "preprocessor": "results/deep_learning/dl_preprocessor.joblib"
+}

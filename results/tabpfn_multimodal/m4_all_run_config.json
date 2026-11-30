@@ -1,0 +1,27 @@
+{
+  "algorithm": "TabPFNClassifier",
+  "n_estimators": 4,
+  "device": "cuda",
+  "fit_mode": "low_memory",
+  "memory_saving_mode": "auto",
+  "predict_batch_size": 32,
+  "seed": 42,
+  "test_evaluated": false,
+  "experiments": {
+    "M4_All": [
+      "heart_rate",
+      "qrs_duration",
+      "qtc_bazett",
+      "ecg_af_status",
+      "ecg_lbbb_status",
+      "ecg_lvh_status",
+      "cxr_cardiomegaly",
+      "cxr_pleural_effusion",
+      "cxr_edema",
+      "echo_lvef",
+      "echo_lvedd",
+      "echo_la_dimen"
+    ]
+  },
+  "base_feature_count": 54
+}
