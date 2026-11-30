@@ -1,0 +1,365 @@
+"""Generate an internal DEMO-001 report using independently documented source permissions."""
+
+import argparse
+from hashlib import sha256
+import json
+from pathlib import Path
+import sys
+from time import perf_counter
+
+RAG = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(RAG))
+
+from build_patient_education_index import BGE_CONFIG, BGE_INPUT, BGE_INTERNAL_OUTPUT, _internal_chunks
+from education_context_builder import EducationContextBuilder, _review_only
+from education_evidence_planner import CASE_DIR, EducationEvidencePlanner
+from education_guide_generator import CODE_ONLY_MODULES, EducationGuideGenerator
+from education_guide_review import EducationGuideReview
+from education_planner import DEFAULT_MODULES, EducationPlanner
+from patient_education_retriever import PatientEducationRetriever, _applicable, _result
+
+
+MODEL = "gemma4:12b"
+SCOPE = "demo001_internal_education_generation"
+OPERATIONS = {"direct_lookup": "direct_lookup", "rag_detail": "rag_search"}
+RESTRICTED_SOURCES = set()
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def elapsed(start):
+    return (perf_counter() - start) * 1000
+
+
+def offline_plan(plan):
+    return (plan.get("status") == "offline_candidates_only"
+            and plan.get("runtime_use_enabled") is False
+            and plan.get("patient_release_enabled") is False)
+
+
+class SourcePermissions:
+    def __init__(self, path, modules, chunks):
+        self.artifacts = {"catalog_sha256": sha256(modules.read_bytes()).hexdigest(),
+                          "chunks_sha256": sha256(chunks.read_bytes()).hexdigest()}
+        self.grants = {}
+        if path is None:
+            return
+        record = read(path)
+        if (not isinstance(record, dict) or record.get("scope") != SCOPE
+                or any(record.get(key) != value for key, value in self.artifacts.items())
+                or not isinstance(record.get("sources"), list)):
+            raise ValueError("Permission record must match the experiment scope and artifact SHA-256 hashes")
+        for grant in record["sources"]:
+            if not isinstance(grant, dict):
+                raise ValueError("Each source grant must be an object")
+            sid = grant.get("source_id")
+            reference = grant.get("permission_reference")
+            permissions = grant.get("permissions")
+            if (not isinstance(sid, str) or not sid.strip() or sid in self.grants
+                    or not isinstance(reference, str) or not reference.strip()
+                    or not isinstance(permissions, list)
+                    or any(op not in (*OPERATIONS.values(), "local_llm_generation") for op in permissions)):
+                raise ValueError("Each source grant requires a unique ID, documented authorization and explicit operations")
+            self.grants[sid] = set(permissions)
+
+    def source_reason(self, sid, mode):
+        if sid in RESTRICTED_SOURCES:
+            return "source_restricted_to_reference_or_candidate_storage"
+        grants = self.grants.get(sid)
+        if grants is None:
+            return "internal_use_permission_unverified"
+        if not {OPERATIONS[mode], "local_llm_generation"} <= grants:
+            return "required_operations_not_permitted"
+        return None
+
+    def item_reasons(self, row, mode):
+        refs = row.get("evidence_refs")
+        if _review_only(row) or row.get("id", row.get("knowledge_id")) == "KN_042":
+            return [{"reason": "conflict_or_review_only"}]
+        if row.get("patient_release_enabled") is not False or row.get("runtime_use_enabled") is not False:
+            return [{"reason": "unexpected_release_or_runtime_state"}]
+        if (not isinstance(refs, list) or not refs
+                or any(not isinstance(ref, dict) or not isinstance(ref.get("source_id"), str)
+                       or not ref["source_id"] or not isinstance(ref.get("locator"), dict)
+                       or not ref["locator"] for ref in refs)):
+            return [{"reason": "missing_source_or_locator"}]
+        return [{"source_id": sid, "reason": reason}
+                for sid in dict.fromkeys(ref["source_id"] for ref in refs)
+                if (reason := self.source_reason(sid, mode))]
+
+
+class ExperimentContext(EducationContextBuilder):
+    """Authorize the experiment locally and leave service approval flags intact."""
+
+    def __init__(self, path, permissions, retriever):
+        super().__init__(path, retriever=retriever)
+        self.permissions = permissions
+        self.direct_ms = 0
+
+    def _access(self, plan):
+        if not offline_plan(plan):
+            raise ValueError("Expected the offline experiment plan")
+        return True, True, True
+
+    def _catalog_allowed(self, mode):
+        return mode in OPERATIONS
+
+    def _module_allowed(self, module, *, rag=False):
+        return (module.get("runtime_use_enabled") is False and module.get("patient_release_enabled") is False
+                and (not rag or module["retrieval"].get("rag_allowed_after_approval") is True))
+
+    def _knowledge_allowed(self, item, mode):
+        return item["id"] not in self.conflict_ids and not self.permissions.item_reasons(item, mode)
+
+    def _source_allowed(self, source, mode):
+        return self.permissions.source_reason(source["id"], mode) is None
+
+    def _indexed_allowed(self, chunk):
+        return not self.permissions.item_reasons(chunk, "rag_detail")
+
+    def _catalog_row(self, kid, module, mode, facts, conflicts):
+        start = perf_counter()
+        try:
+            return super()._catalog_row(kid, module, mode, facts, conflicts)
+        finally:
+            if mode == "direct_lookup":
+                self.direct_ms += elapsed(start)
+
+
+class ExperimentRetriever(PatientEducationRetriever):
+    def __init__(self, index_dir, chunks, permissions, *, device=None):
+        super().__init__(index_dir, encoder="bge-m3", device=device)
+        self.chunks = chunks
+        self.permissions = permissions
+        self.trace = []
+        self.metadata = None
+
+    def _load_metadata(self):
+        manifest = read(self.index_dir / "manifest.json")
+        metadata = read(self.index_dir / "metadata.json")
+        if (manifest.get("format_version") != 1 or manifest.get("input_version") != "v3"
+                or manifest.get("encoder") != BGE_CONFIG or manifest.get("chunk_count") != len(self.chunks)
+                or manifest.get("purpose") != "internal_education_only"
+                or manifest.get("internal_education_approved") is not True
+                or manifest.get("patient_release_enabled") is not False or metadata != self.chunks):
+            raise ValueError("Index does not match the internal BGE-M3 v3 artifact")
+        self.metadata = metadata
+
+    def search(self, plan, module_id, query, *, confirmed_facts=None, direct_sufficient=None, top_k=1):
+        start = perf_counter()
+        try:
+            result = self._search(plan, module_id, query, confirmed_facts, direct_sufficient, top_k)
+        except FileNotFoundError:
+            result = _result("unavailable", "index_not_found")
+        except ValueError:
+            result = _result("failed", "incompatible_index_or_vectors")
+        except Exception:
+            result = _result("failed", "search_failed")
+        self.trace.append({"module_id": module_id, "query": query, "top_k": top_k,
+                           "elapsed_ms": elapsed(start), **result})
+        return result
+
+    def _search(self, plan, module_id, query, facts, direct_sufficient, top_k):
+        if direct_sufficient is True:
+            return _result("skipped", "direct_lookup_sufficient")
+        if not offline_plan(plan) or direct_sufficient is not False or top_k not in (1, 2):
+            return _result("skipped", "experiment_search_conditions_unmet")
+        modules = [row for row in plan["selected"] if row["module_id"] == module_id]
+        if len(modules) != 1 or modules[0].get("rag_allowed_by_module_policy") is not True:
+            return _result("skipped", "module_search_disabled")
+        module = modules[0]
+        ids = set(module["rag_candidate_ids"]) - set(module["direct_candidate_ids"])
+        eligible = [i for i, row in enumerate(self.chunks)
+                    if row["knowledge_id"] in ids and _applicable(row, module_id, facts or {})
+                    and not self.permissions.item_reasons(row, "rag_detail")]
+        if not eligible:
+            return _result("skipped", "no_permitted_applicable_candidates")
+        if self.metadata is None:
+            self._load_metadata()
+        hits = self._search_index(query, self.metadata, eligible, top_k)
+        chunk_ids = {self.metadata[i]["knowledge_id"]: self.metadata[i]["chunk_id"] for i in eligible}
+        hits = [dict(hit, chunk_id=chunk_ids[hit["knowledge_id"]]) for hit in hits]
+        return _result("ok", "matched", hits) if hits else _result("unavailable", "no_search_hits")
+
+
+class ExperimentGenerator(EducationGuideGenerator):
+    def __init__(self, builder, llm):
+        self.catalog = builder
+        self._llm = llm
+
+
+class TimedPlanner(EducationPlanner):
+    elapsed_ms = 0
+
+    def plan(self, *args, **kwargs):
+        start = perf_counter()
+        try:
+            return super().plan(*args, **kwargs)
+        finally:
+            self.elapsed_ms += elapsed(start)
+
+
+class TimedReview(EducationGuideReview):
+    def __init__(self, generator, llm, timings):
+        super().__init__(generator, semantic_llm=llm, repair_llm=llm)
+        self.timings = timings
+
+    def _measure(self, stage, method, *args):
+        start = perf_counter()
+        try:
+            return method(*args)
+        finally:
+            self.timings[stage] += elapsed(start)
+
+    def _inspect(self, *args):
+        return self._measure("rule_validation_ms", super()._inspect, *args)
+
+    def _repair_once(self, *args):
+        return self._measure("repair_ms", super()._repair_once, *args)
+
+    def _verify_repair_proposal(self, *args):
+        return self._measure("repair_ms", super()._verify_repair_proposal, *args)
+
+    def _semantic(self, *args):
+        return self._measure("semantic_validation_ms", super()._semantic, *args)
+
+
+def generation_context(context, planned):
+    decisions = {item["module_id"]: item for item in planned["modules"]}
+    sections, withheld = [], []
+    for section in context["sections"]:
+        mid = section["module_id"]
+        decision = decisions[mid]
+        if section["missing_evidence_ids"] or section["evidence_conflicts"]:
+            reason = "missing_or_conflicting_required_evidence"
+        elif mid in CODE_ONLY_MODULES and not section["patient_slot_keys"]:
+            reason = "confirmed_plan_missing"
+        elif decision["route"] == "review_required":
+            reason = "evidence_planner_requires_review"
+        elif mid not in CODE_ONLY_MODULES and not section["evidence_keys"]:
+            reason = "no_permitted_education_evidence"
+        else:
+            sections.append(section)
+            continue
+        withheld.append({"module_id": mid, "reason": reason,
+                         "missing_evidence_ids": section["missing_evidence_ids"],
+                         "uncovered_test_codes": decision["uncovered_test_codes"]})
+    keys = {key for section in sections for key in section["evidence_keys"]}
+    return dict(context, sections=sections, evidence={key: context["evidence"][key] for key in sorted(keys)}), withheld
+
+
+def organize_categories(builder, context, draft, withheld):
+    categories = {f"EDU_{i:02}": {"sections": [], "confirmed_plan_module_ids": [],
+                                "withheld_modules": [], "shared_module_ids": []} for i in range(1, 12)}
+    for section in (draft or {}).get("sections", []):
+        mid = section["module_id"]
+        parent, *other = builder.modules[mid]["parent_education_ids"]
+        categories[parent]["sections"].append(section)
+        for category in other:
+            categories[category]["shared_module_ids"].append(mid)
+    for section in context["sections"] if draft else ():
+        mid = section["module_id"]
+        if mid in CODE_ONLY_MODULES:
+            parent = builder.modules[mid]["parent_education_ids"][0]
+            categories[parent]["confirmed_plan_module_ids"].append(mid)
+    for item in withheld:
+        for parent in builder.modules[item["module_id"]]["parent_education_ids"]:
+            categories[parent]["withheld_modules"].append(item)
+    return categories
+
+
+def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=None, prepare_only=False,
+        llm_factory=None):
+    start = perf_counter()
+    chunks = _internal_chunks(read(chunks_path))
+    permissions = SourcePermissions(permission_path, modules, chunks_path)
+    retriever = ExperimentRetriever(index, chunks, permissions, device=device)
+    builder = ExperimentContext(modules, permissions, retriever)
+    if set(permissions.grants) - builder.sources.keys():
+        raise ValueError("Unknown source ID in permission record")
+    inventory = []
+    for mode, rows in (("direct_lookup", (item for item in builder.knowledge.values()
+                                          if item["intended_use_after_approval"] == "direct_lookup")),
+                       ("rag_detail", chunks)):
+        for row in rows:
+            inventory.append({"knowledge_id": row.get("id", row.get("knowledge_id")), "method": mode,
+                              "withheld_reasons": permissions.item_reasons(row, mode)})
+    timings = {"permission_and_inventory_ms": elapsed(start)}
+    start = perf_counter()
+    planner = EducationEvidencePlanner(modules)
+    planner.planner = TimedPlanner(modules)
+    planned, facts, data = planner.plan_fixture(fixtures, extended=True)
+    timings["planner_and_evidence_planner_ms"] = elapsed(start)
+    timings["education_planner_ms"] = planner.planner.elapsed_ms
+
+    start = perf_counter()
+    if prepare_only:
+        builder.retriever = None
+    context = planner.build_context(planned, facts, data, builder=builder)
+    timings["context_builder_including_lookup_and_search_ms"] = elapsed(start)
+    timings["direct_lookup_ms"] = builder.direct_ms
+    timings["rag_search_ms"] = sum(entry["elapsed_ms"] for entry in retriever.trace)
+    ready, withheld = generation_context(context, planned)
+    draft, review = None, None
+    status = "prepared_only" if prepare_only else "blocked_no_permitted_complete_education"
+    timings.update(generator_ms=None, validator_repair_and_priority_ms=None,
+                   rule_validation_ms=None, repair_ms=None, semantic_validation_ms=None)
+    if not prepare_only and ready["evidence"]:
+        if llm_factory is None:
+            from llm_client import OllamaClient
+            llm_factory = lambda: OllamaClient(model=MODEL)
+        llm = llm_factory()
+        generator = ExperimentGenerator(builder, llm)
+        start = perf_counter()
+        draft = generator.generate(ready)
+        timings["generator_ms"] = elapsed(start)
+        prediction = read(fixtures / "DEMO-001_prediction_response.json")
+        timings.update(rule_validation_ms=0, repair_ms=0, semantic_validation_ms=0)
+        workflow = TimedReview(generator, llm, timings)
+        start = perf_counter()
+        review = workflow.review(draft, ready, prediction=prediction)
+        timings["validator_repair_and_priority_ms"] = elapsed(start)
+        if review["status"] == "clinician_confirmation_required":
+            status = review["status"]
+        else:
+            status = "partial_internal_draft" if withheld else "internal_draft"
+
+    reviewed = review["draft"] if review and status != "clinician_confirmation_required" else None
+    return {
+        "case_id": "DEMO-001", "scope": SCOPE, "synthetic_test_only": True, "status": status,
+        "runtime_use_enabled": False, "patient_release_enabled": False, "requires_clinician_review": True,
+        "model": MODEL, "encoder": BGE_CONFIG, "artifact_hashes": permissions.artifacts,
+        "evidence_inventory": inventory, "plan": planned, "context_sections": context["sections"],
+        "withheld_modules": withheld, "retrieval_trace": retriever.trace, "generated_draft": draft,
+        "validation": review, "priority_education": review["priority_education"] if reviewed else [],
+        "education_categories": organize_categories(builder, ready, reviewed, withheld),
+        "confirmed_clinical_plan": reviewed["confirmed_clinical_plan"] if reviewed else None,
+        "timings_ms": timings,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "Permission JSON: scope=demo001_internal_education_generation, catalog_sha256 and chunks_sha256 "
+        "from a prepare-only report, and sources=[{source_id, permission_reference, permissions}]. "
+        "Permission values: direct_lookup, rag_search, local_llm_generation. Record only documented grants."))
+    parser.add_argument("--out", type=Path, required=True, help="New report path; never overwritten")
+    parser.add_argument("--permissions", type=Path, help="Separate source-rights record for this experiment")
+    parser.add_argument("--index", type=Path, default=BGE_INTERNAL_OUTPUT)
+    parser.add_argument("--device")
+    parser.add_argument("--prepare-only", action="store_true", help="Report inventory/gaps without offline model calls")
+    args = parser.parse_args()
+    if args.out.exists():
+        parser.error("--out already exists; use a new report path")
+    report = run(CASE_DIR, DEFAULT_MODULES, BGE_INPUT, args.index, permission_path=args.permissions,
+                 device=args.device, prepare_only=args.prepare_only)
+    with args.out.open("x", encoding="utf-8") as handle:
+        json.dump(report, handle, ensure_ascii=False, indent=2, allow_nan=False)
+        handle.write("\n")
+    print(f'{report["status"]}: {args.out}')
+
+
+if __name__ == "__main__":
+    main()

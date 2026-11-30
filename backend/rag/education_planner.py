@@ -1,0 +1,283 @@
+"""Offline HeartLink education selection from clinician-confirmed inputs.
+
+Pass confirmed_facts as v4 condition names mapped to True, False or None.
+Pass confirmed_data as confirmed slots only. Supported structured inputs include
+confirmed_hf_type (HFrEF/HFmrEF/HFpEF/HFimpEF), confirmed_discharge_medications
+(name, formulation, optional drug_class), and confirmed_followup_tests (code).
+Drug classes and test codes are normalized by the caller. Unstructured chart
+text, inpatient drugs and raw lab values do not establish eligibility.
+"""
+
+import json
+from pathlib import Path
+
+
+DEFAULT_MODULES = Path(__file__).resolve().parent / "data" / "education_modules_v4.json"
+
+# Each tuple corresponds to one of the module's Korean confirmation labels.
+# A group is satisfied by at least one of its listed confirmed conditions.
+MODULE_CONFIRMATIONS = {
+    "EDU_01c": (("confirmed_supported_hf_type",),),
+    "EDU_02b": (("confirmed_discharge_medications",),),
+    "EDU_02c": (("confirmed_discharge_medication_details",), ("confirmed_prescription_education_context",)),
+    "EDU_04b": (("confirmed_worsening_response_plan",),),
+    "EDU_04c": (("confirmed_emergency_response_plan",),),
+    "EDU_05b": (("confirmed_diet_instructions_and_comorbidities_review",),),
+    "EDU_06b": (("clinician_confirmed_fluid_tracking_need",),),
+    "EDU_07a": (("confirmed_activity_instructions_and_current_status",),),
+    "EDU_07b": (("confirmed_activity_symptom_response_plan",),),
+    "EDU_07c": (("confirmed_cardiac_rehabilitation_plan",),),
+    "EDU_08c": (("confirmed_explainable_test_plan",),),
+    "EDU_09a": (("confirmed_renal_followup_plan",),),
+    "EDU_09b": (("confirmed_ckd_education_need",),),
+    "EDU_10a": (("confirmed_discharge_medications", "clinician_confirmed_electrolyte_management_need"),),
+    "EDU_11a": (("confirmed_prior_admission_history",),),
+    "EDU_11b": (("confirmed_execution_barrier_or_support_need",),),
+    "EDU_SHARED_LAB_01": (("confirmed_renal_followup_plan", "confirmed_electrolyte_followup_plan"),),
+}
+
+TEST_CONDITIONS = {
+    "serum_creatinine": "confirmed_serum_creatinine_test",
+    "bun": "confirmed_bun_test",
+    "egfr": "confirmed_egfr_result_or_test_plan",
+    "serum_sodium": "confirmed_serum_sodium_test",
+    "serum_potassium": "confirmed_serum_potassium_test",
+    "serum_albumin": "confirmed_serum_albumin_test",
+    "uacr": "confirmed_uacr_test",
+}
+
+EXECUTION_BARRIERS = (
+    "confirmed_medication_management_barrier", "confirmed_visit_access_barrier",
+    "confirmed_weight_recording_barrier", "confirmed_caregiver_support_need",
+    "confirmed_education_access_need", "confirmed_food_preparation_barrier",
+)
+
+REQUIRED_DATA_SLOTS = {
+    "EDU_02b": "confirmed_discharge_medications",
+    "EDU_05b": "confirmed_diet_instructions",
+    "EDU_07a": "confirmed_activity_instructions",
+    "EDU_07c": "confirmed_cardiac_rehabilitation_plan",
+}
+
+SHAP_EMPHASIS = {
+    "creatinine": ("EDU_09a", "EDU_SHARED_LAB_01"),
+    "bun": ("EDU_09a", "EDU_SHARED_LAB_01"),
+    "egfr": ("EDU_09a", "EDU_SHARED_LAB_01"),
+    "sodium": ("EDU_10a", "EDU_SHARED_LAB_01"),
+    "potassium": ("EDU_10a", "EDU_SHARED_LAB_01"),
+    "prior_admissions": ("EDU_11a",),
+}
+
+
+def _normalized(value):
+    return value.strip().casefold() if isinstance(value, str) else ""
+
+
+def _available(value):
+    if isinstance(value, str):
+        return bool(value.strip())
+    return value is not None and value is not False and value != {} and value != []
+
+
+def _records(value, key):
+    if isinstance(value, list) and all(isinstance(row, dict) and _normalized(row.get(key)) for row in value):
+        return value
+    return None
+
+
+def _available_slots(data, slots):
+    present = {slot for slot in slots if _available(data.get(slot))}
+    for slot, key in (("confirmed_discharge_medications", "name"), ("confirmed_followup_tests", "code")):
+        if _records(data.get(slot), key) is None:
+            present.discard(slot)
+        else:
+            present.add(slot)
+    return present
+
+
+def _conditions(confirmed_facts, data, slots):
+    if any(value is not None and type(value) is not bool for value in confirmed_facts.values()):
+        raise ValueError("Confirmed facts must be True, False or None")
+    facts = dict(confirmed_facts)
+
+    def record(name, value=True):
+        if facts.get(name) is None:
+            facts[name] = value
+
+    medications = _records(data.get("confirmed_discharge_medications"), "name")
+    tests = _records(data.get("confirmed_followup_tests"), "code")
+    for slot in slots:
+        record(slot)
+
+    if medications is not None and facts.get("confirmed_discharge_medications") is True:
+        names = {_normalized(row["name"]) for row in medications}
+        classes = {_normalized(row.get("drug_class")) for row in medications}
+        details = bool(medications) and all(_normalized(row.get("formulation")) for row in medications)
+        record("confirmed_discharge_medication_details", details)
+        for group, condition in {
+            "acei": "ACEi", "arni": "ARNI", "beta_blocker": "beta_blocker",
+            "mra": "MRA", "sglt2i": "SGLT2i", "diuretic": "diuretic",
+        }.items():
+            if group in classes:
+                record(f"confirmed_discharge_medication_matches_{condition}")
+        ace_arb = bool(classes & {"acei", "arb"})
+        arni_ace_arb = ace_arb or "arni" in classes
+        if ace_arb:
+            record("confirmed_discharge_medication_matches_ACEi_or_ARB")
+        if arni_ace_arb:
+            record("confirmed_discharge_medication_matches_ARNI_ACEi_or_ARB")
+        if arni_ace_arb or "mra" in classes:
+            record("confirmed_discharge_acei_arni_arb_or_mra")
+        if arni_ace_arb or "beta_blocker" in classes:
+            record("confirmed_discharge_medication_matches_listed_BP_lowering_class")
+        for name in ("furosemide", "empagliflozin"):
+            if name in names:
+                record(f"confirmed_discharge_{name}")
+        if "digoxin" in names:
+            record("confirmed_discharge_medication_is_digoxin")
+        if "digoxin" in names or "beta_blocker" in classes:
+            record("confirmed_discharge_medication_matches_beta_blocker_or_digoxin")
+        if details and (classes & {"acei", "arb", "arni", "mra", "beta_blocker", "sglt2i", "diuretic"}
+                        or names & {"digoxin", "furosemide", "empagliflozin"}):
+            record("confirmed_prescription_education_context")
+    if tests is not None and facts.get("confirmed_followup_tests") is True:
+        codes = {_normalized(row["code"]) for row in tests}
+        if codes:
+            record("confirmed_explainable_test_plan")
+        if codes & {"bun", "egfr", "serum_creatinine", "uacr"}:
+            record("confirmed_renal_followup_plan")
+        if codes & {"serum_sodium", "serum_potassium", "electrolyte_panel"}:
+            record("confirmed_electrolyte_followup_plan")
+        for code in codes & TEST_CONDITIONS.keys():
+            record(TEST_CONDITIONS[code])
+        if "cmp" in codes or (codes & {"bun", "serum_creatinine"} and codes & {"serum_sodium", "serum_potassium"}):
+            record("confirmed_relevant_tests_or_cmp")
+
+    hf_type = _normalized(data.get("confirmed_hf_type"))
+    if hf_type in {"hfref", "hfmref", "hfpef", "hfimpef"}:
+        record("confirmed_supported_hf_type")
+        record("confirmed_LVEF_or_clinician_confirmed_HF_type")
+        for suffix in ("hfref", "hfmref", "hfpef", "hfimpef"):
+            facts[f"confirmed_hf_type_{suffix}"] = hf_type == suffix
+    if facts.get("confirmed_ckd") is True or facts.get("clinician_confirmed_renal_diet_need") is True:
+        record("confirmed_ckd_or_clinician_confirmed_renal_diet_need")
+    if any(facts.get(name) is True for name in EXECUTION_BARRIERS):
+        record("confirmed_execution_barrier_or_support_need")
+    if type(data.get("confirmed_dialysis_status")) is bool:
+        record("confirmed_dialysis_status")
+    return facts
+
+
+def _unmet_groups(facts, groups):
+    return [list(group) for group in groups if not any(facts.get(key) is True for key in group)]
+
+
+def _requirements(applicability):
+    for condition in applicability.get("all_of", ()):
+        yield (condition,)
+    if applicability.get("any_of"):
+        yield tuple(applicability["any_of"])
+
+
+def _pending_risk_policy():
+    return {"status": "pending_confirmation",
+            "general": {"active": False}, "intensive": {"active": False},
+            "assigned_group": None}
+
+
+class EducationPlanner:
+    """Select module and candidate IDs; this planner has no delivery or search path."""
+
+    def __init__(self, modules_path=DEFAULT_MODULES):
+        document = json.loads(Path(modules_path).read_text(encoding="utf-8-sig"))
+        if document.get("version") != "v4":
+            raise ValueError("Expected education modules v4")
+        self.modules = document["modules"]
+        self.knowledge = {item["id"]: item for item in document["knowledge_items"]}
+        self.slots = {slot for module in self.modules for slot in module["confirmed_data_slots"]}
+
+    def plan(self, confirmed_facts=None, confirmed_data=None, *, shap_top_features=()):
+        data = confirmed_data if confirmed_data is not None else {}
+        present = _available_slots(data, self.slots)
+        facts = _conditions(confirmed_facts if confirmed_facts is not None else {}, data, present)
+        selected, excluded, shared = [], [], set()
+        by_id, matches = {}, {}
+        for module in self.modules:
+            mid = module["id"]
+            applicability = module["applicability"]
+            labels = applicability["required_confirmations"]
+            gates = MODULE_CONFIRMATIONS.get(mid, ())
+            if len(labels) != len(gates):
+                raise ValueError(f"Unmapped required confirmation: {mid}")
+            missing_conditions = _unmet_groups(facts, _requirements(applicability))
+            missing_confirmations = [
+                label for label, group in zip(labels, gates) if _unmet_groups(facts, [group])
+            ]
+            slots = module["confirmed_data_slots"]
+            available_slots = [slot for slot in slots if slot in present and facts.get(slot) is True]
+            entry = {"module_id": mid, "baseline": module["required_in_baseline_plan"],
+                     "available_slots": available_slots,
+                     "missing_slots": [slot for slot in slots if slot not in available_slots]}
+            required_slot = REQUIRED_DATA_SLOTS.get(mid)
+            if missing_conditions or missing_confirmations or required_slot in entry["missing_slots"]:
+                excluded.append(dict(entry, reason="applicability_not_met" if any(
+                    all(facts.get(key) is False for key in group) for group in missing_conditions
+                ) else "confirmation_required", unmet_condition_groups=missing_conditions,
+                    missing_confirmations=missing_confirmations))
+                continue
+
+            retrieval = module["retrieval"]
+            entry.update(reason="baseline_applicable" if entry["baseline"] else "confirmed_context_matches",
+                         planned_retrieval_mode=retrieval["planned_mode"],
+                         rag_allowed_by_module_policy=retrieval["rag_allowed_after_approval"],
+                         direct_candidate_ids=[], rag_candidate_ids=[], excluded_candidates=[])
+            selected.append(entry)
+            by_id[mid] = entry
+            shared.update(module["shared_module_ids"])
+            linkage = module["v4_knowledge_linkage"]
+            for kind, field in (("direct", "direct_lookup_candidate_knowledge_ids"),
+                                ("rag", "rag_detail_candidate_knowledge_ids")):
+                for kid in dict.fromkeys(linkage[field]):
+                    item = self.knowledge[kid]
+                    if (kid == "KN_042" or item.get("review_only_conflict_record") is True
+                            or item.get("patient_generation_allowed_after_review") is False
+                            or item.get("intended_retrieval_audience") == "clinician_review_only"):
+                        entry["excluded_candidates"].append({"id": kid, "reason": "review_only"})
+                        continue
+                    missing = _unmet_groups(facts, _requirements(item["applicability"]))
+                    if missing:
+                        entry["excluded_candidates"].append(
+                            {"id": kid, "reason": "conditions_unmet", "condition_groups": missing})
+                        continue
+                    key = item["deduplication"]["canonical_render_key"]
+                    matches.setdefault(key, []).append((mid, kid, kind, item["canonical_owner_module_id"]))
+
+        for alternatives in matches.values():
+            # Assign a shared item once, independent of its later emphasis rank.
+            def ownership(match):
+                mid, _, kind, owner = match
+                return (kind == "rag" and not by_id[mid]["rag_allowed_by_module_policy"],
+                        mid not in shared, mid != owner)
+
+            best = min(alternatives, key=ownership)
+            mid, kid, kind, _ = best
+            by_id[mid][f"{kind}_candidate_ids"].append(kid)
+            for alternate in alternatives:
+                if alternate != best:
+                    by_id[alternate[0]]["excluded_candidates"].append(
+                        {"id": alternate[1], "reason": "shared_candidate", "assigned_module_id": mid})
+
+        emphasis = {}
+        for feature in shap_top_features or ():
+            for mid in SHAP_EMPHASIS.get(_normalized(feature), ()):
+                if mid in by_id:
+                    emphasis.setdefault(mid, len(emphasis))
+        order = sorted(by_id, key=lambda mid: emphasis.get(mid, len(emphasis)))
+        return {
+            "selected": selected, "excluded": excluded, "emphasis_order": order,
+            "shared_module_ids": [mid for mid in by_id if mid in shared],
+            "risk_policy": _pending_risk_policy(),
+            "status": "offline_candidates_only",
+            "direct_lookup_enabled": False, "rag_search_enabled": False,
+            "runtime_use_enabled": False, "patient_release_enabled": False,
+        }

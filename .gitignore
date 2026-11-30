@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Internal data and evidence
+data/
+vectorstore/
+results/
+*.pdf
+*.faiss
+*.csv
+*.json
+*.tar.gz
+
+# Internal guideline documents
+guideline_chunks_20.md
+
+# Logs
+*.log
+
+# Environment and credentials
+.env
+.env.*
+*.pem
+*.key
+.vscode/

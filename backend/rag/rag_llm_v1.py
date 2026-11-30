@@ -1,0 +1,191 @@
+
+import json
+from pathlib import Path
+
+import faiss
+import numpy as np
+import requests
+from sentence_transformers import SentenceTransformer, CrossEncoder
+
+# 1. 통합 RAG 인덱스 불러오기
+BASE = Path(__file__).resolve().parent / "vectorstore/combined_v2"
+OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
+
+index = faiss.read_index(str(BASE / "documents.faiss"))
+docs = json.loads(
+    (BASE / "metadata.json").read_text(encoding="utf-8")
+)
+
+embedder = SentenceTransformer("intfloat/multilingual-e5-small")
+reranker = CrossEncoder(
+    "BAAI/bge-reranker-v2-m3",
+    device="cuda",
+    max_length=512
+)
+
+# 2. 질문에 관련된 근거 검색
+question = "심부전 환자 퇴원 후 신장기능과 전해질은 어떻게 관리해야 하나요?"
+
+vector = embedder.encode(
+    ["query: " + question],
+    normalize_embeddings=True,
+    convert_to_numpy=True
+).astype("float32")
+
+_, indices = index.search(vector, min(10, len(docs)))
+candidates = [docs[int(i)] for i in indices[0] if i >= 0]
+
+# 3. Reranker 재정렬
+pairs = [(question, d["text"]) for d in candidates]
+scores = reranker.predict(pairs)
+order = np.argsort(-np.asarray(scores))
+selected = [candidates[int(i)] for i in order[:3]]
+
+# 4. LLM에 전달할 근거 생성
+context = "\n\n".join(
+    f"[{i}] 출처: {d['source']}, "
+    f"페이지: {d.get('page')}, 표: {d.get('table')}\n"
+    f"{d['text']}"
+    for i, d in enumerate(selected, 1)
+)
+
+
+
+prompt = f"""
+당신은 심부전 퇴원 관리 CDSS의 의료진용 문서 정리 시스템입니다.
+
+[목표]
+제공된 가이드라인에서 확인되는 관리 항목만 JSON으로 정리합니다.
+
+[필수 규칙]
+1. 제공된 근거에 명시된 내용만 사용하세요.
+2. 근거에 없는 검사 시점, 주기, 수치, 약물 용량을 생성하지 마세요.
+3. 약물 증량, 감량, 중단을 지시하지 마세요.
+4. 환자의 검사 결과나 처방 정보를 임의로 가정하지 마세요.
+5. 근거가 부족하면 "의료진 확인 필요"라고 작성하세요.
+6. 반드시 JSON 객체만 출력하세요. 설명이나 마크다운은 출력하지 마세요.
+
+[출력 형식]
+{{
+  "management_items": [
+    {{
+      "item": "관리 항목",
+      "action": "근거에 명시된 확인 사항",
+      "evidence_id": "근거 번호",
+      "review_required": true
+    }}
+  ]
+}}
+
+[질문]
+{question}
+
+[가이드라인 근거]
+{context}
+"""
+
+
+# 5. Ollama LLM 호출
+response = requests.post(
+    OLLAMA_URL,
+    json={
+        "model": "qwen2.5vl:7b",
+        "messages": [
+            {"role": "user", "content": prompt}
+        ],
+        "stream": False,
+        "keep_alive": "1m",
+        "options": {
+            "num_ctx": 4096,
+            "num_predict": 1200,
+            "temperature": 0
+        }
+    },
+    timeout=300
+)
+
+response.raise_for_status()
+result = response.json()
+
+print("\n===== 검색된 근거 =====")
+for i, doc in enumerate(selected, 1):
+    print(
+        f"[{i}] {doc['source']} | "
+        f"page: {doc.get('page')} | id: {doc['id']}"
+    )
+    print(doc["text"][:500])
+    print()
+
+print("\n===== LLM 답변 =====")
+print(result["message"]["content"])
+print("\n종료 이유:", result.get("done_reason"))
+
+# 6. JSON 형식 및 필수 필드 검증
+print("\n===== JSON 검증 =====")
+
+try:
+    output = json.loads(result["message"]["content"])
+
+    items = output["management_items"]
+    if not isinstance(items, list):
+        raise ValueError("management_items는 리스트여야 합니다.")
+
+    required_fields = {
+        "item", "action", "evidence_id", "review_required"
+    }
+
+    for i, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"{i}번 항목이 객체가 아닙니다.")
+
+        missing = required_fields - set(item.keys())
+        if missing:
+            raise ValueError(f"{i}번 항목 필드 누락: {missing}")
+
+        if not isinstance(item["review_required"], bool):
+            raise ValueError(f"{i}번 review_required는 boolean이어야 합니다.")
+
+    print("JSON 구조 검증 통과")
+    print("관리 항목 수:", len(items))
+
+except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
+    print("JSON 구조 검증 실패:", e)
+
+# 7. 근거 ID 검증
+import re
+
+print("\n===== 근거 ID 검증 =====")
+
+if "items" in locals() and isinstance(items, list):
+    for i, item in enumerate(items, 1):
+        evidence = item["evidence_id"]
+
+        # [1], [2] 등의 근거 번호 추출
+        numbers = [
+            int(n) for n in re.findall(r"\[(\d+)\]", evidence)
+        ]
+
+        if not numbers:
+            print(f"{i}번 항목: 근거 번호 없음")
+            continue
+
+        # 존재하지 않는 근거 번호 확인
+        invalid = [
+            n for n in numbers
+            if n < 1 or n > len(selected)
+        ]
+
+        if invalid:
+            print(f"{i}번 항목: 존재하지 않는 근거 {invalid}")
+            continue
+
+        # 실제 가이드라인 청크 ID로 변환
+        evidence_ids = [
+            selected[n - 1]["id"] for n in numbers
+        ]
+
+        item["source_ids"] = evidence_ids
+
+        print(f"{i}번 항목: {item['item']}")
+        print(f"  근거 번호: {evidence}")
+        print(f"  실제 문서 ID: {evidence_ids}")

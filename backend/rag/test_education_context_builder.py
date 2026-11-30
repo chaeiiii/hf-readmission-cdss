@@ -1,0 +1,208 @@
+"""Planner, context and FAISS connection tests with synthetic materials only."""
+
+from copy import deepcopy
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import faiss
+import numpy as np
+
+from education_context_builder import EducationContextBuilder
+from education_planner import EducationPlanner
+from patient_education_retriever import PatientEducationRetriever
+
+
+MID = "EDU_08c"
+FACTS = {"confirmed_heart_failure": True}
+DATA = {"confirmed_followup_tests": [{"code": "serum_creatinine", "scheduled_date": "2030-01-02"}]}
+APPROVED = {"runtime_use_enabled": True, "source_licensing_status": "approved_for_AI_ingestion",
+            "medical_review_status": "approved", "review_status": "approved", "ingestion_enabled": True}
+TEST_SOURCE = dict(APPROVED, id="SYN", document="Synthetic evidence", official_url="https://example.test",
+                   additional_restrictions=["source restriction"])
+MODULE_RULES = {"all_of": ["confirmed_heart_failure"], "any_of": [], "required_confirmations": ["test plan"]}
+
+
+def module(mid, direct, rag, *, rules=None, slots=()):
+    return dict(APPROVED, id=mid, applicability=rules or {"all_of": ["confirmed_heart_failure"],
+        "any_of": [], "required_confirmations": []}, confirmed_data_slots=list(slots),
+        required_in_baseline_plan=True, shared_module_ids=[],
+        generation_constraints={"module_specific": ["module restriction"]},
+        retrieval={"planned_mode": "direct_lookup_then_rag_if_gap", "rag_allowed_after_approval": True,
+                   "runtime_enabled": True},
+        v4_knowledge_linkage={"direct_lookup_candidate_knowledge_ids": direct, "rag_detail_candidate_knowledge_ids": rag})
+
+
+def knowledge(kid, mode):
+    return dict(APPROVED, id=kid, canonical_owner_module_id=MID, related_module_ids=[MID],
+                intended_use_after_approval=mode, applicability={"all_of": ["confirmed_serum_creatinine_test"]},
+                deduplication={"canonical_render_key": kid}, candidate_patient_education_text="Synthetic direct text",
+                limitations=["knowledge restriction"], evidence_refs=[{"source_id": "SYN", "locator": {"page": 1}}])
+
+
+class ContextBuilderTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.catalog_path = self.root / "catalog.json"
+        self.catalog = dict(APPROVED, version="v4", global_generation_constraints=["global restriction"],
+            retrieval_policy={"runtime_enabled": True},
+            source_registry=[TEST_SOURCE], v4_source_conflicts=[{"id": "CONFLICT_SYN"}],
+            modules=[module("EDU_08a", [], [], slots=["confirmed_followup_tests"]),
+                     module(MID, ["KN_001"], ["KN_002"], rules=MODULE_RULES)],
+            knowledge_items=[knowledge("KN_001", "direct_lookup"), knowledge("KN_002", "rag_detail")])
+
+    def components(self, *, active=True):
+        self.catalog_path.write_text(json.dumps(self.catalog), encoding="utf-8")
+        plan = EducationPlanner(self.catalog_path).plan(FACTS, DATA)
+        if active:
+            plan.update(status="synthetic_approved", runtime_use_enabled=True,
+                        direct_lookup_enabled=True, rag_search_enabled=True)
+        self.retriever = PatientEducationRetriever(self.root, encoder="e5")
+        return plan, EducationContextBuilder(self.catalog_path, retriever=self.retriever)
+
+    def write_index(self):
+        chunks = [
+            dict(item, knowledge_id=item["id"], chunk_id="SYN_" + item["id"], embedding_enabled=True,
+                 module_ids=[MID], module_applicability={MID: MODULE_RULES}, source_records=[TEST_SOURCE],
+                 embedding_text="Synthetic indexed education", limitations=["indexed restriction"],
+                 generation_constraints={"global": ["index global restriction"]})
+            for item in self.catalog["knowledge_items"] if item["intended_use_after_approval"] == "rag_detail"
+        ]
+        (self.root / "metadata.json").write_text(json.dumps(chunks), encoding="utf-8")
+        index = faiss.IndexFlatIP(2)
+        index.add(np.array([[1, 0], [.8, .6], [.6, .8]][:len(chunks)], dtype="float32"))
+        faiss.write_index(index, str(self.root / "documents.faiss"))
+
+    def add_candidates(self):
+        self.catalog["knowledge_items"].extend(knowledge(kid, "rag_detail") for kid in ("KN_003", "KN_004"))
+        linkage = self.catalog["modules"][1]["v4_knowledge_linkage"]
+        linkage["rag_detail_candidate_knowledge_ids"].extend(["KN_003", "KN_004"])
+        self.write_index()
+
+    @staticmethod
+    def section(result):
+        return next(row for row in result["sections"] if row["module_id"] == MID)
+
+    def test_direct_coverage_skips_search_and_keeps_confirmed_schedule_separate(self):
+        plan, builder = self.components()
+        with patch.object(self.retriever, "search") as search:
+            result = builder.build(plan, FACTS, dict(DATA, unconfirmed_lab=100),
+                                   required_evidence={MID: ["KN_001", "KN_001"]})
+        search.assert_not_called()
+        self.assertEqual(self.section(result)["rag_status"], "direct_lookup_sufficient")
+        self.assertEqual(list(result["evidence"]), ["KN_001"])
+        self.assertEqual(result["confirmed_patient_data"]["slots"], DATA)
+        self.assertEqual(result["evidence"]["KN_001"]["sources"][0]["locator"], {"page": 1})
+        self.assertFalse(result["patient_release_enabled"])
+
+    def test_planner_to_faiss_to_verified_context(self):
+        plan, builder = self.components()
+        self.write_index()
+        with patch.object(self.retriever, "_encode_query", return_value=[[1, 0]]) as encode:
+            result = builder.build(plan, FACTS, DATA, queries={MID: "Synthetic topic"},
+                                   required_evidence={MID: ["KN_001", "KN_002"]})
+        encode.assert_called_once_with("Synthetic topic")
+        self.assertEqual(self.section(result)["rag_status"], "matched")
+        self.assertEqual(self.section(result)["missing_evidence_ids"], [])
+        rag = result["evidence"]["KN_002"]
+        self.assertEqual(rag["text"], "Synthetic indexed education")
+        self.assertEqual(rag["similarity"], 1)
+        self.assertEqual(rag["generation_constraints"]["knowledge"], ["knowledge restriction"])
+        self.assertEqual(rag["generation_constraints"]["indexed"]["limitations"], ["indexed restriction"])
+        self.assertEqual(rag["generation_constraints"]["sources"]["SYN"], ["source restriction"])
+
+    def test_offline_plan_or_source_revocation_blocks_evidence_and_search(self):
+        plan, builder = self.components(active=False)
+        with patch.object(self.retriever, "search") as search:
+            self.assertEqual(builder.build(plan, FACTS, DATA)["evidence"], {})
+        search.assert_not_called()
+        self.catalog["source_registry"] = [dict(TEST_SOURCE, medical_review_status="not_reviewed")]
+        plan, builder = self.components()
+        with patch.object(self.retriever, "search") as search:
+            result = builder.build(plan, FACTS, DATA, queries={MID: "Synthetic topic"})
+        search.assert_not_called()
+        self.assertEqual(result["evidence"], {})
+        self.assertEqual(self.section(result)["withheld_evidence"][0]["reason"], "source_not_approved")
+
+    def test_catalog_search_switch_cannot_be_overridden_by_plan(self):
+        self.catalog["retrieval_policy"]["runtime_enabled"] = False
+        plan, builder = self.components()
+        with patch.object(self.retriever, "search") as search:
+            result = builder.build(plan, FACTS, DATA, queries={MID: "topic"}, required_evidence={MID: ["KN_002"]})
+        search.assert_not_called()
+        self.assertEqual(self.section(result)["rag_status"], "approval_or_runtime_blocked")
+        self.assertEqual(self.section(result)["missing_evidence_ids"], ["KN_002"])
+
+    def test_conflicts_missing_context_and_missing_index_are_withheld(self):
+        plan, builder = self.components()
+        result = builder.build(plan, FACTS, DATA, queries={MID: "topic"},
+                               required_evidence={MID: ["KN_001", "KN_002"]})
+        self.assertEqual(self.section(result)["rag_status"], "index_not_found")
+        self.assertEqual(self.section(result)["missing_evidence_ids"], ["KN_002"])
+        with patch.object(self.retriever, "search") as search:
+            result = builder.build(plan, FACTS, DATA, queries={MID: "topic"},
+                                   required_evidence={MID: ["KN_001", "KN_002"]},
+                                   conflicted_knowledge_ids=["KN_002"], conflicted_slots=["confirmed_followup_tests"])
+        search.assert_not_called()
+        self.assertEqual(result["confirmed_patient_data"]["slots"], {})
+        self.assertEqual(self.section(result)["missing_evidence_ids"], ["KN_001", "KN_002"])
+        self.assertIn({"knowledge_id": "KN_002", "reason": "conflict_or_review_only"},
+                      self.section(result)["withheld_evidence"])
+
+    def test_search_hit_is_verified(self):
+        plan, builder = self.components()
+        self.write_index()
+        good = {"knowledge_id": "KN_002", "similarity": .9,
+                "sources": [{"source_id": "SYN", "document": "Synthetic evidence",
+                             "official_url": "https://example.test", "locator": {"page": 1}}]}
+        bad = deepcopy(good)
+        bad["sources"][0]["locator"] = {"page": 2}
+        with patch.object(self.retriever, "search", return_value={"status": "ok", "hits": [bad]}):
+            result = builder.build(plan, FACTS, DATA, queries={MID: "Synthetic topic"},
+                                   required_evidence={MID: ["KN_002"]})
+        self.assertNotIn("KN_002", result["evidence"])
+        self.assertIn({"knowledge_id": "KN_002", "reason": "stale_or_ambiguous_search_hit"},
+                      self.section(result)["withheld_evidence"])
+
+    def test_second_candidate_only_searches_when_required_coverage_remains(self):
+        self.add_candidates()
+        plan, builder = self.components()
+        with patch.object(self.retriever, "_encode_query", return_value=[[1, 0]]):
+            with patch.object(self.retriever, "search", wraps=self.retriever.search) as search:
+                result = builder.build(plan, FACTS, DATA, queries={MID: "topic"},
+                                       required_evidence={MID: ["KN_001", "KN_002", "KN_003"]})
+        self.assertEqual([call.kwargs["top_k"] for call in search.call_args_list], [1, 2])
+        self.assertTrue(all(call.args[0]["selected"][0]["rag_candidate_ids"] == ["KN_002", "KN_003", "KN_004"]
+                            for call in search.call_args_list))
+        self.assertEqual(self.section(result)["missing_evidence_ids"], [])
+        self.assertEqual(list(result["evidence"]), ["KN_001", "KN_002", "KN_003"])
+
+    def test_top_one_suffices_and_irrelevant_second_candidate_is_not_added(self):
+        self.add_candidates()
+        plan, builder = self.components()
+        for needed, calls, missing in [("KN_002", [1], []), ("KN_004", [1, 2], ["KN_004"])]:
+            with self.subTest(required=needed):
+                with patch.object(self.retriever, "_encode_query", return_value=[[1, 0]]):
+                    with patch.object(self.retriever, "search", wraps=self.retriever.search) as search:
+                        result = builder.build(plan, FACTS, DATA, queries={MID: "topic"}, required_evidence={MID: [needed]})
+                self.assertEqual([call.kwargs["top_k"] for call in search.call_args_list], calls)
+                self.assertEqual(self.section(result)["missing_evidence_ids"], missing)
+                self.assertEqual(list(result["evidence"]), ["KN_001", "KN_002"])
+
+    def test_no_declared_requirements_returns_only_top_one_when_direct_is_unavailable(self):
+        self.catalog["knowledge_items"][0]["runtime_use_enabled"] = False
+        self.add_candidates()
+        plan, builder = self.components()
+        with patch.object(self.retriever, "_encode_query", return_value=[[1, 0]]):
+            with patch.object(self.retriever, "search", wraps=self.retriever.search) as search:
+                result = builder.build(plan, FACTS, DATA, queries={MID: "topic"})
+        self.assertEqual([call.kwargs["top_k"] for call in search.call_args_list], [1])
+        self.assertEqual(list(result["evidence"]), ["KN_002"])
+
+
+if __name__ == "__main__":
+    unittest.main()

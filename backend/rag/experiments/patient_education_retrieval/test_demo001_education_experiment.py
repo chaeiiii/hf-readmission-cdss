@@ -1,0 +1,176 @@
+"""Exercise the experiment using mocked inference and immutable input fixtures."""
+
+from copy import deepcopy
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+from run_demo001_education_experiment import (
+    BGE_CONFIG, BGE_INPUT, CASE_DIR, DEFAULT_MODULES, SCOPE, ExperimentContext, ExperimentRetriever,
+    SourcePermissions, read, run,
+)
+from education_planner import EducationPlanner
+from test_education_context_builder import DATA, FACTS, MID, MODULE_RULES, TEST_SOURCE, knowledge, module
+
+
+class DemoExperimentTests(unittest.TestCase):
+    def setUp(self):
+        workspace = TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.temp = Path(workspace.name)
+
+    def permissions(self, modules, sources):
+        path = self.temp / "grants.json"
+        hashes = SourcePermissions(None, modules, BGE_INPUT).artifacts
+        path.write_text(json.dumps({"scope": SCOPE, **hashes, "sources": sources}), encoding="utf-8")
+        return path
+
+    def test_no_permission_blocks_all_live_search_and_generation(self):
+        factory = Mock()
+        report = run(CASE_DIR, DEFAULT_MODULES, BGE_INPUT, self.temp, llm_factory=factory)
+        factory.assert_not_called()
+        self.assertEqual(report["status"], "blocked_no_permitted_complete_education")
+        inventory = report["evidence_inventory"]
+        self.assertEqual(sum(row["method"] == "direct_lookup" for row in inventory), 40)
+        self.assertEqual(sum(row["method"] == "rag_detail" for row in inventory), 42)
+        self.assertTrue(all(row["withheld_reasons"] for row in inventory))
+        reasons = {reason["reason"] for row in inventory for reason in row["withheld_reasons"]}
+        self.assertIn("source_restricted_to_reference_or_candidate_storage", reasons)
+        self.assertIn("internal_use_permission_unverified", reasons)
+        self.assertEqual(len(report["education_categories"]), 11)
+        self.assertTrue(report["withheld_modules"])
+        self.assertFalse(report["retrieval_trace"])
+        self.assertFalse(report["patient_release_enabled"])
+        self.assertIsNone(report["generated_draft"])
+
+    def test_mock_generation_and_review_use_only_synthetic_permitted_evidence(self):
+        modules = self.temp / "modules.json"
+        catalog = read(DEFAULT_MODULES)
+        source_id = "SRC_SYNTHETIC_APPROVED_FOR_TEST"
+        citation = {"source_id": source_id, "locator": {"section": "Synthetic example"}}
+        text = "궁금한 점은 의료진에게 물어보세요."
+        item = next(row for row in catalog["knowledge_items"] if row["id"] == "KN_037")
+        item.update(evidence_refs=[citation], candidate_patient_education_text=text)
+        catalog["source_registry"].append({"id": source_id, "document": "Synthetic example",
+                                           "runtime_use_enabled": False})
+        modules.write_text(json.dumps(catalog), encoding="utf-8")
+        permissions = self.permissions(modules, [{
+            "source_id": source_id, "permission_reference": "Synthetic unit test only",
+            "permissions": ["direct_lookup", "local_llm_generation"],
+        }])
+        llm = Mock()
+        llm.generate.side_effect = [
+            json.dumps({"sections": [{"module_id": "EDU_01a", "text": f"{text} {text}",
+                                      "evidence_ids": ["KN_037"]}]}),
+            json.dumps({"sections": [{"module_id": "EDU_01a", "keep_sentence_indices": [1]}]}),
+            json.dumps({"verdict": "supported", "supported_evidence_ids": ["KN_037"]}),
+        ]
+        report = run(CASE_DIR, modules, BGE_INPUT, self.temp, permission_path=permissions,
+                     llm_factory=lambda: llm)
+        self.assertEqual(report["status"], "partial_internal_draft")
+        self.assertEqual(llm.generate.call_count, 3)
+        self.assertEqual(report["validation"]["rule_validation"]["status"], "checks_passed")
+        self.assertEqual(report["validation"]["semantic_validation"]["status"], "assisted_support")
+        self.assertEqual(report["validation"]["repair"]["attempts"], 1)
+        self.assertTrue(report["validation"]["repair"]["accepted"])
+        sections = report["education_categories"]["EDU_01"]["sections"]
+        self.assertEqual([row["text"] for row in sections], [text])
+        self.assertEqual(sections[0]["evidence"][0]["sources"][0]["source_id"], source_id)
+        self.assertFalse(report["priority_education"])
+        self.assertFalse(report["patient_release_enabled"])
+        self.assertFalse(read(modules)["runtime_use_enabled"])
+        self.assertNotIn("readmission_probability", json.dumps(report))
+        self.assertNotIn("shap_value", json.dumps(report))
+
+    def test_bound_permissions_and_rag_filter(self):
+        permissions = self.permissions(DEFAULT_MODULES, [{
+            "source_id": "SYN_ALLOWED", "permission_reference": "Synthetic unit test only",
+            "permissions": ["rag_search", "local_llm_generation"],
+        }, {
+            "source_id": "SYN_RETRIEVAL_ONLY", "permission_reference": "Synthetic unit test only",
+            "permissions": ["rag_search"],
+        }])
+        scope = SourcePermissions(permissions, DEFAULT_MODULES, BGE_INPUT)
+        reference = {"source_id": "SYN_ALLOWED", "locator": {"section": "Synthetic example"}}
+        row = {"knowledge_id": "KN_SYN", "chunk_id": "PE_SYN", "module_ids": ["EDU_01a"],
+               "module_applicability": {"EDU_01a": {}}, "applicability": {},
+               "patient_release_enabled": False, "runtime_use_enabled": False, "evidence_refs": [reference]}
+        blocked = dict(row, knowledge_id="KN_BLOCKED", evidence_refs=[
+            reference, dict(reference, source_id="SYN_RETRIEVAL_ONLY")])
+        not_applicable = dict(row, knowledge_id="KN_INAPPLICABLE", applicability={"all_of": ["missing_fact"]})
+        unplanned = dict(row, knowledge_id="KN_UNPLANNED")
+        retriever = ExperimentRetriever(self.temp, [row, blocked, not_applicable, unplanned], scope)
+        retriever.metadata = deepcopy(retriever.chunks)
+        plan = {"status": "offline_candidates_only", "runtime_use_enabled": False,
+                "patient_release_enabled": False, "selected": [{
+                    "module_id": "EDU_01a", "direct_candidate_ids": [],
+                    "rag_candidate_ids": ["KN_SYN", "KN_BLOCKED", "KN_INAPPLICABLE"],
+                    "rag_allowed_by_module_policy": True,
+                }]}
+        with patch.object(retriever, "_search_index", return_value=[{"knowledge_id": "KN_SYN"}]) as rank:
+            result = retriever.search(plan, "EDU_01a", "test question", direct_sufficient=False)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(rank.call_args.args[2:], ([0], 1))
+            retriever.search(plan, "EDU_01a", "test question", direct_sufficient=True, top_k=2)
+            rank.assert_called_once()
+        different = self.temp / "different.json"
+        different.write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            SourcePermissions(permissions, different, BGE_INPUT)
+
+    def test_internal_faiss_expands_only_when_required_evidence_is_missing(self):
+        import faiss
+        import numpy as np
+
+        def offline(row):
+            return dict(row, runtime_use_enabled=False, patient_release_enabled=False,
+                        source_licensing_status="unverified_for_AI_ingestion", medical_review_status="not_reviewed",
+                        review_status="draft_requires_clinician_review", ingestion_enabled=False)
+
+        ids = ["KN_SYN_FIRST", "KN_SYN_SECOND"]
+        source = offline(TEST_SOURCE)
+        items = [offline(knowledge(kid, "rag_detail")) for kid in ids]
+        section = offline(module(MID, [], ids, rules=MODULE_RULES, slots=["confirmed_followup_tests"]))
+        catalog = offline({"version": "v4", "global_generation_constraints": [], "modules": [section],
+                           "knowledge_items": items, "source_registry": [source]})
+        modules = self.temp / "modules.json"
+        modules.write_text(json.dumps(catalog), encoding="utf-8")
+        permissions_path = self.permissions(modules, [{
+            "source_id": "SYN", "permission_reference": "Synthetic unit test only",
+            "permissions": ["rag_search", "local_llm_generation"],
+        }])
+        permissions = SourcePermissions(permissions_path, modules, BGE_INPUT)
+        chunks = [dict(item, knowledge_id=item["id"], chunk_id="CHUNK_" + item["id"],
+                       module_ids=[MID], module_applicability={MID: section["applicability"]},
+                       embedding_text="Synthetic example", source_records=[source], generation_constraints={})
+                  for item in items]
+        (self.temp / "metadata.json").write_text(json.dumps(chunks), encoding="utf-8")
+        manifest = {"encoder": BGE_CONFIG, "chunk_count": 2, "format_version": 1, "input_version": "v3",
+                    "purpose": "internal_education_only", "internal_education_approved": True,
+                    "patient_release_enabled": False}
+        (self.temp / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        vectors = np.eye(2, BGE_CONFIG["dimension"], dtype="float32")
+        index = faiss.IndexFlatIP(BGE_CONFIG["dimension"])
+        index.add(vectors)
+        faiss.write_index(index, str(self.temp / "documents.faiss"))
+        plan = EducationPlanner(modules).plan(FACTS, DATA)
+        retriever = ExperimentRetriever(self.temp, chunks, permissions)
+        builder = ExperimentContext(modules, permissions, retriever)
+        for required, top_ks in ((ids, [1, 2]), (ids[:1], [1]), (["KN_MISSING"], [1])):
+            with self.subTest(required=required), patch.object(retriever, "_encode_query", return_value=vectors[:1]):
+                retriever.trace.clear()
+                context = builder.build(plan, FACTS, DATA, queries={MID: "Synthetic test question"},
+                                        required_evidence={MID: required})
+                self.assertEqual([entry["top_k"] for entry in retriever.trace], top_ks)
+                self.assertEqual(context["sections"][0]["missing_evidence_ids"],
+                                 ["KN_MISSING"] if "KN_MISSING" in required else [])
+                hits = retriever.trace[-1]["hits"]
+                self.assertEqual([entry["knowledge_id"] for entry in hits], ids[:top_ks[-1]])
+                self.assertEqual(hits[0]["chunk_id"], "CHUNK_KN_SYN_FIRST")
+                self.assertEqual(hits[0]["similarity"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
