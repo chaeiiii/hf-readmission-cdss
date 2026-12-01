@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from run_demo001_education_experiment import (
-    BGE_CONFIG, BGE_INPUT, CASE_DIR, DEFAULT_MODULES, SCOPE, ExperimentContext, ExperimentRetriever,
+    BGE_CONFIG, BGE_INPUT, CASE_DIR, DEFAULT_MODULES, SCOPE, ExperimentContext, ExperimentGenerator,
+    ExperimentRetriever, TimedReview,
     SourcePermissions, read, run,
 )
 from education_planner import EducationPlanner
@@ -43,6 +44,7 @@ class DemoExperimentTests(unittest.TestCase):
         self.assertFalse(report["retrieval_trace"])
         self.assertFalse(report["patient_release_enabled"])
         self.assertIsNone(report["generated_draft"])
+        self.assertEqual(report["internal_diagnostics"], {"generation_failures": [], "semantic_evaluation_failures": []})
         self.assertTrue(report["confirmed_clinical_plan"]["discharge_medications"])
         self.assertTrue(any(row["outcome"] == "medical_review_hold" for row in report["objective_validation"]))
 
@@ -68,8 +70,27 @@ class DemoExperimentTests(unittest.TestCase):
             json.dumps({"sections": [{"module_id": "EDU_01a", "keep_sentence_indices": [1]}]}),
             json.dumps({"verdict": "supported", "supported_evidence_ids": ["KN_037"]}),
         ]
-        report = run(CASE_DIR, modules, BGE_INPUT, self.temp, permission_path=permissions,
-                     llm_factory=lambda: llm)
+        generate = ExperimentGenerator.generate
+        review = TimedReview.review
+
+        def diagnostic_generation(generator, context, *, diagnostics):
+            diagnostics.append({"generated_text": "mock rejected text", "scoped_evidence_text": "mock source",
+                                "reason": "medication_text_outside_scoped_evidence"})
+            return generate(generator, context, diagnostics=diagnostics)
+
+        def diagnostic_review(workflow, draft, context, *, prediction, diagnostics):
+            diagnostics.append({"reason": "mock semantic failure"})
+            return review(workflow, draft, context, prediction=prediction, diagnostics=diagnostics)
+
+        with patch.object(ExperimentGenerator, "generate", diagnostic_generation), \
+                patch.object(TimedReview, "review", diagnostic_review):
+            report = run(CASE_DIR, modules, BGE_INPUT, self.temp, permission_path=permissions,
+                         llm_factory=lambda: llm)
+        diagnostics = report.pop("internal_diagnostics")
+        self.assertEqual(diagnostics["generation_failures"][0]["generated_text"], "mock rejected text")
+        self.assertEqual(diagnostics["semantic_evaluation_failures"][0]["reason"], "mock semantic failure")
+        self.assertNotIn("mock rejected text", json.dumps(report))
+        self.assertNotIn("mock semantic failure", json.dumps(report))
         self.assertEqual(report["status"], "clinician_confirmation_required")
         self.assertTrue(any(row["outcome"] == "medical_review_hold" for row in report["objective_validation"]))
         self.assertTrue(report["confirmed_clinical_plan"]["followup_tests"])

@@ -11,12 +11,14 @@ if __package__:
     from .education_planner import SHAP_EMPHASIS
     from .evaluate_rag_grounding import VERDICTS, make_prompt
     from .guide_orchestrator import repair_draft, target_warnings
+    from .llm_client import OllamaGenerationError
     from .patient_guide_validator import validate_patient_guide
 else:
     from education_guide_generator import _Blocked, _test_binding_matches, _unique_json_object
     from education_planner import SHAP_EMPHASIS
     from evaluate_rag_grounding import VERDICTS, make_prompt
     from guide_orchestrator import repair_draft, target_warnings
+    from llm_client import OllamaGenerationError
     from patient_guide_validator import validate_patient_guide
 
 
@@ -351,7 +353,7 @@ class EducationGuideReview:
         except Exception:
             return False
 
-    def _semantic(self, draft, objectives=(), blueprints=None):
+    def _semantic(self, draft, objectives=(), blueprints=None, *, diagnostics=None):
         hybrid = draft.get("composition", {}).get("mode") == "hybrid"
         if self.semantic_llm is None and not hybrid:
             return {"status": "not_run", "sections": [], "requires_clinician_review": True}
@@ -384,6 +386,7 @@ class EducationGuideReview:
             projection = {"id": mid, "patient_specific_text": text,
                           "patient_data": {"confirmed_scope_by_evidence": bindings} if bindings else {}}
             mentions = None
+            failure = "prompt_construction_failed"
             try:
                 prompt = make_prompt(projection, evidence)
                 if relevant:
@@ -397,25 +400,54 @@ class EducationGuideReview:
                             for oid, row in relevant.items()
                         }, ensure_ascii=False)
                     )
-                result = json.loads(self.semantic_llm.generate(prompt),
-                                    object_pairs_hook=_unique_json_object)
+                failure = "llm_call_failed"
+                raw = self.semantic_llm.generate(prompt)
+                failure = "invalid_response_json"
+                result = json.loads(raw, object_pairs_hook=_unique_json_object)
+                failure = "missing_or_invalid_verdict_field"
                 verdict = result["verdict"]
+                failure = "missing_or_invalid_supported_evidence_ids_field"
                 supported_ids = result["supported_evidence_ids"]
-                if (verdict not in VERDICTS or not isinstance(supported_ids, list)
+                failure = "invalid_verdict"
+                if verdict not in VERDICTS:
+                    raise ValueError(failure)
+                failure = "invalid_supported_evidence_ids"
+                if (not isinstance(supported_ids, list)
                         or any(not isinstance(kid, str) or kid not in ids for kid in supported_ids)
                         or (verdict == "supported" and not supported_ids)):
-                    raise ValueError("Invalid semantic assessment")
+                    raise ValueError(failure)
                 if relevant and "objective_mentions" in result:
                     candidate = result["objective_mentions"]
-                    if not isinstance(candidate, dict) or any(
-                            oid not in relevant or not isinstance(quote, str) or not quote.strip()
-                            or quote not in text or relevant[oid]["knowledge_id"] not in supported_ids
-                            or not _test_binding_matches(quote, relevant[oid].get("confirmed_tests", []))
-                            for oid, quote in candidate.items()):
-                        raise ValueError("Invalid objective inclusion assessment")
+                    failure = "invalid_objective_mentions_type"
+                    if not isinstance(candidate, dict):
+                        raise ValueError(failure)
+                    for oid, quote in candidate.items():
+                        if oid not in relevant:
+                            failure = "unknown_objective_id"
+                        elif not isinstance(quote, str) or not quote.strip():
+                            failure = "invalid_objective_quote"
+                        elif quote not in text:
+                            failure = "objective_quote_not_in_draft"
+                        elif relevant[oid]["knowledge_id"] not in supported_ids:
+                            failure = "objective_evidence_not_supported"
+                        elif not _test_binding_matches(quote, relevant[oid].get("confirmed_tests", [])):
+                            failure = "objective_test_binding_mismatch"
+                        else:
+                            continue
+                        raise ValueError(failure)
                     mentions = candidate
-            except Exception:
+            except Exception as exc:
                 verdict, supported_ids, mentions = "evaluation_failed", [], None
+                if diagnostics is not None:
+                    detail = {"module_id": mid, "reason": failure, "error_type": type(exc).__name__}
+                    if failure == "llm_call_failed" and isinstance(exc, OllamaGenerationError):
+                        detail["client_reason"] = exc.reason
+                    elif failure == "invalid_response_json":
+                        if isinstance(exc, json.JSONDecodeError):
+                            detail.update(line=exc.lineno, column=exc.colno, parser_reason=exc.msg)
+                        elif isinstance(exc, ValueError) and str(exc) == "Duplicate JSON key":
+                            detail["reason"] = "duplicate_response_json_key"
+                    diagnostics.append(detail)
             check = {"module_id": mid, "verdict": verdict, "supported_evidence_ids": [*direct, *supported_ids]}
             if hybrid:
                 check["verified_direct"] = direct
@@ -481,9 +513,10 @@ class EducationGuideReview:
             findings.append(row)
         return findings
 
-    def review(self, draft, context, *, prediction=None):
+    def review(self, draft, context, *, prediction=None, diagnostics=None):
+        """Review a draft and optionally collect failures in an internal-only sink."""
         report = []
-        result = self._review(draft, context, prediction, report)
+        result = self._review(draft, context, prediction, report, diagnostics)
         if report:
             result["objective_validation"] = self._objective_findings(
                 report, result["draft"] or (draft if isinstance(draft, dict) else None),
@@ -494,7 +527,7 @@ class EducationGuideReview:
                 result["priority_education"] = []
         return result
 
-    def _review(self, draft, context, prediction, report):
+    def _review(self, draft, context, prediction, report, diagnostics):
         result = {"status": "clinician_confirmation_required", "patient_release_enabled": False,
                   "draft": None, "priority_education": [],
                   "rule_validation": {"status": "blocked", "issues": [],
@@ -544,10 +577,7 @@ class EducationGuideReview:
             return result
 
         result["rule_validation"]["status"] = "checks_passed"
-        if hybrid:
-            result["semantic_validation"] = self._semantic(draft, report, blueprints)
-        else:
-            result["semantic_validation"] = self._semantic(draft, report) if report else self._semantic(draft)
+        result["semantic_validation"] = self._semantic(draft, report, blueprints, diagnostics=diagnostics)
         result["semantic_validation"]["scope"] = "assistive evidence support review; clinician review required"
         missing = set()
         if hybrid:

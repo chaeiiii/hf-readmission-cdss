@@ -367,6 +367,28 @@ class EducationGuideGeneratorTests(unittest.TestCase):
             self.assertEqual(draft["composition"]["failed_evidence"][0]["reason"], reason)
             self.assertEqual(draft["confirmed_clinical_plan"]["discharge_medications"][0]["name"], "carvedilol")
 
+    def test_hybrid_validation_diagnostics_stay_outside_draft(self):
+        generator = self.hybrid_medication_context()
+        sentence = "Unverified generated sentence."
+        self.llm.generate.return_value = json.dumps({"sections": [{
+            "module_id": "EDU_02c.SUPPLEMENT", "text": sentence, "evidence_ids": ["SUPPLEMENT"],
+        }]})
+        diagnostics = []
+        draft = generator.generate(self.context, diagnostics=diagnostics)
+        row = json.loads(self.llm.generate.call_args.args[0].splitlines()[-1])["sections"][0]
+        self.assertEqual(diagnostics, [{
+            "module_id": "EDU_02c", "knowledge_id": "SUPPLEMENT",
+            "reason": "medication_text_outside_scoped_evidence", "generated_text": sentence,
+            "scoped_evidence_text": row["evidence"][0]["text"],
+        }])
+        self.assertEqual(draft["composition"]["failed_evidence"][0]["reason"], diagnostics[0]["reason"])
+        self.assertNotIn(sentence, json.dumps(draft))
+        self.assertNotIn("scoped_evidence_text", json.dumps(draft))
+        default = generator.generate(self.context)
+        self.assertEqual(default["sections"], draft["sections"])
+        self.assertEqual(default["composition"]["failed_evidence"], draft["composition"]["failed_evidence"])
+        self.assertFalse(draft["patient_release_enabled"])
+
     def test_hybrid_falls_back_to_module_batches_without_dividing_evidence(self):
         generator = self.hybrid_medication_context(("carvedilol", "furosemide"))
         prepared, clinical = generator._prepare(self.context)

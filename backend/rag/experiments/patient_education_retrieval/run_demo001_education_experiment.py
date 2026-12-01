@@ -206,10 +206,10 @@ class TimedReview(EducationGuideReview):
         super().__init__(generator, semantic_llm=llm, repair_llm=llm)
         self.timings = timings
 
-    def _measure(self, stage, method, *args):
+    def _measure(self, stage, method, *args, **kwargs):
         start = perf_counter()
         try:
-            return method(*args)
+            return method(*args, **kwargs)
         finally:
             self.timings[stage] += elapsed(start)
 
@@ -222,8 +222,8 @@ class TimedReview(EducationGuideReview):
     def _verify_repair_proposal(self, *args):
         return self._measure("repair_ms", super()._verify_repair_proposal, *args)
 
-    def _semantic(self, *args):
-        return self._measure("semantic_validation_ms", super()._semantic, *args)
+    def _semantic(self, *args, **kwargs):
+        return self._measure("semantic_validation_ms", super()._semantic, *args, **kwargs)
 
 
 def generation_context(context, planned):
@@ -318,6 +318,7 @@ def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=N
     timings["rag_search_ms"] = sum(entry["elapsed_ms"] for entry in retriever.trace)
     ready, withheld = generation_context(context, planned)
     draft, review = None, None
+    diagnostics = {"generation_failures": [], "semantic_evaluation_failures": []}
     generator = ExperimentGenerator(builder, None)
     status = "prepared_only" if prepare_only else "blocked_no_permitted_complete_education"
     timings.update(generator_ms=None, validator_repair_and_priority_ms=None,
@@ -329,13 +330,14 @@ def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=N
         llm = llm_factory()
         generator = ExperimentGenerator(builder, llm)
         start = perf_counter()
-        draft = generator.generate(ready)
+        draft = generator.generate(ready, diagnostics=diagnostics["generation_failures"])
         timings["generator_ms"] = elapsed(start)
         prediction = read(fixtures / "DEMO-001_prediction_response.json")
         timings.update(rule_validation_ms=0, repair_ms=0, semantic_validation_ms=0)
         workflow = TimedReview(generator, llm, timings)
         start = perf_counter()
-        review = workflow.review(draft, ready, prediction=prediction)
+        review = workflow.review(draft, ready, prediction=prediction,
+                                 diagnostics=diagnostics["semantic_evaluation_failures"])
         timings["validator_repair_and_priority_ms"] = elapsed(start)
         if review["status"] == "clinician_confirmation_required":
             status = review["status"]
@@ -359,7 +361,7 @@ def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=N
             if review else generator._clinical_plan(ready)
         ),
         "objective_validation": review.get("objective_validation", []) if review else [],
-        "timings_ms": timings,
+        "timings_ms": timings, "internal_diagnostics": diagnostics,
     }
 
 

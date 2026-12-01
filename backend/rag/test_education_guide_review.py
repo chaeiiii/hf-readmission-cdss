@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from education_guide_generator import EducationGuideGenerator
 from education_guide_review import EducationGuideReview
 from guide_orchestrator import repair_draft
+from llm_client import OllamaGenerationError
 import test_education_guide_generator as fixtures
 
 
@@ -71,6 +72,43 @@ class EducationGuideReviewTests(unittest.TestCase):
                                     "supplement": "evidence_withheld"})
         self.assertEqual(result["status"], "draft_requires_clinician_review")
 
+
+    def test_semantic_diagnostics_explain_failures_without_changing_review_output(self):
+        generator = self.fixture.configure_objectives()
+        context = self.fixture.context
+        draft = generator.generate(context)
+        semantic = Mock()
+        workflow = EducationGuideReview(generator, semantic_llm=semantic)
+        sensitive_marker = "PRIVATE MOCK RESPONSE"
+        cases = [
+            ("{broken", None, "invalid_response_json", "JSONDecodeError"),
+            ('{"verdict":"supported","verdict":"supported"}', None, "duplicate_response_json_key", "ValueError"),
+            (json.dumps({"verdict": "supported"}), None, "missing_or_invalid_supported_evidence_ids_field", "KeyError"),
+            (json.dumps({"verdict": "supported", "supported_evidence_ids": ["unknown"]}),
+             None, "invalid_supported_evidence_ids", "ValueError"),
+            (json.dumps({"verdict": "supported", "supported_evidence_ids": ["KN_001"],
+                         "objective_mentions": {"role": sensitive_marker}}),
+             None, "objective_quote_not_in_draft", "ValueError"),
+            (None, OllamaGenerationError("llm_response_truncated"), "llm_call_failed", "OllamaGenerationError"),
+            (None, RuntimeError(sensitive_marker), "llm_call_failed", "RuntimeError"),
+        ]
+        for response, error, reason, error_type in cases:
+            with self.subTest(reason=reason, error_type=error_type):
+                semantic.generate.return_value = response
+                semantic.generate.side_effect = error
+                diagnostics = []
+                result = workflow.review(draft, context, diagnostics=diagnostics)
+                detail = next(row for row in diagnostics
+                              if row["module_id"] == draft["sections"][0]["module_id"])
+                self.assertEqual((detail["reason"], detail["error_type"]), (reason, error_type))
+                if reason == "invalid_response_json":
+                    self.assertEqual((detail["line"], detail["column"]), (1, 2))
+                if error_type == "OllamaGenerationError":
+                    self.assertEqual(detail["client_reason"], "llm_response_truncated")
+                self.assertEqual(result["semantic_validation"]["sections"][0]["verdict"], "evaluation_failed")
+                self.assertEqual(result, workflow.review(draft, context))
+                self.assertNotIn(sensitive_marker, json.dumps(diagnostics))
+                self.assertFalse(result["patient_release_enabled"])
 
     def test_kn025_binds_confirmed_egfr_name_in_generation_and_review(self):
         generator = self.fixture.configure_test_objectives("EDU_09a", "KN_025", ["egfr"], "direct_lookup")

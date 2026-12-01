@@ -751,7 +751,7 @@ class EducationGuideGenerator:
                                                           "text": text, "evidence_ids": [kid]}]}), [projected])
         return self._component(entry, text)
 
-    def _generate_hybrid(self, prepared, clinical, context, report, constraints):
+    def _generate_hybrid(self, prepared, clinical, context, report, constraints, diagnostics):
         blueprints, exclusions = self._hybrid_sections(prepared, clinical, context, report)
         sections_by_id = {section["module_id"]: section for section in prepared}
         entries = {f"{mid}.{entry['record']['knowledge_id']}": (mid, entry)
@@ -818,6 +818,12 @@ class EducationGuideGenerator:
                         continue
                     except _Blocked as exc:
                         failure = str(exc)
+                        generated_text = returned[slot].get("text")
+                        if diagnostics is not None and isinstance(generated_text, str):
+                            diagnostics.append({
+                                "module_id": mid, "knowledge_id": kid, "reason": failure,
+                                "generated_text": generated_text, "scoped_evidence_text": entry["source"],
+                            })
                 else:
                     failure = "model_omitted_supplement"
                 failures.append({"module_id": mid, "knowledge_id": kid, "reason": failure})
@@ -846,8 +852,8 @@ class EducationGuideGenerator:
                 "composition": {"mode": "hybrid", "omitted_evidence": exclusions, "failed_evidence": failures,
                                 "batches": batch_metrics}}
 
-    def generate(self, context):
-        """Return protected instructions even when the teaching prose cannot be generated."""
+    def generate(self, context, *, diagnostics=None):
+        """Return protected instructions. The optional diagnostics sink is internal-only."""
         objective_report = []
         protected = None
 
@@ -879,7 +885,7 @@ class EducationGuideGenerator:
         global_constraints = {"catalog": deepcopy(self.catalog.global_constraints),
                               "context": deepcopy(context["global_generation_constraints"])}
         if self._hybrid_enabled():
-            return self._generate_hybrid(prepared, clinical, context, objective_report, global_constraints)
+            return self._generate_hybrid(prepared, clinical, context, objective_report, global_constraints, diagnostics)
         result = {"status": "draft_requires_clinician_review", "patient_release_enabled": False,
                   "confirmed_clinical_plan": clinical, "sections": [],
                   "global_generation_constraints": global_constraints}
