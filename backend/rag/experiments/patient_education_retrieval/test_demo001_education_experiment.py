@@ -37,8 +37,7 @@ class DemoExperimentTests(unittest.TestCase):
         self.assertEqual(sum(row["method"] == "rag_detail" for row in inventory), 42)
         self.assertTrue(all(row["withheld_reasons"] for row in inventory))
         reasons = {reason["reason"] for row in inventory for reason in row["withheld_reasons"]}
-        self.assertIn("source_restricted_to_reference_or_candidate_storage", reasons)
-        self.assertIn("internal_use_permission_unverified", reasons)
+        self.assertEqual(reasons, {"internal_use_permission_unverified"})
         self.assertEqual(len(report["education_categories"]), 11)
         self.assertTrue(report["withheld_modules"])
         self.assertFalse(report["retrieval_trace"])
