@@ -232,6 +232,19 @@ def generation_context(context, planned):
     for section in context["sections"]:
         mid = section["module_id"]
         decision = decisions[mid]
+        if "objective_coverage" in section:
+            sections.append(section)
+            pending = [row for row in section["objective_coverage"]
+                       if row["kind"] != "optional" and row["status"] in {"unmet", "withheld"}]
+            cmp_acquired = any(row.get("knowledge_id") == "KN_065" and row["status"] == "satisfied"
+                               for row in section["objective_coverage"])
+            uncovered = [code for code in decision["uncovered_test_codes"] if code != "cmp" or not cmp_acquired]
+            if pending or uncovered:
+                withheld.append({"module_id": mid, "reason": "required_objectives_need_review",
+                                 "missing_evidence_ids": section["missing_evidence_ids"],
+                                 "uncovered_test_codes": uncovered,
+                                 "objectives": pending})
+            continue
         if section["missing_evidence_ids"] or section["evidence_conflicts"]:
             reason = "missing_or_conflicting_required_evidence"
         elif mid in CODE_ONLY_MODULES and not section["patient_slot_keys"]:
@@ -247,6 +260,8 @@ def generation_context(context, planned):
                          "missing_evidence_ids": section["missing_evidence_ids"],
                          "uncovered_test_codes": decision["uncovered_test_codes"]})
     keys = {key for section in sections for key in section["evidence_keys"]}
+    keys.update(row["evidence_key"] for section in sections
+                for row in section.get("objective_coverage", []) if row.get("evidence_key") in context["evidence"])
     return dict(context, sections=sections, evidence={key: context["evidence"][key] for key in sorted(keys)}), withheld
 
 
@@ -303,6 +318,7 @@ def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=N
     timings["rag_search_ms"] = sum(entry["elapsed_ms"] for entry in retriever.trace)
     ready, withheld = generation_context(context, planned)
     draft, review = None, None
+    generator = ExperimentGenerator(builder, None)
     status = "prepared_only" if prepare_only else "blocked_no_permitted_complete_education"
     timings.update(generator_ms=None, validator_repair_and_priority_ms=None,
                    rule_validation_ms=None, repair_ms=None, semantic_validation_ms=None)
@@ -326,7 +342,10 @@ def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=N
         else:
             status = "partial_internal_draft" if withheld else "internal_draft"
 
-    reviewed = review["draft"] if review and status != "clinician_confirmation_required" else None
+    if review is None and not prepare_only:
+        blocked = {"status": "blocked", "reason": "no_permitted_education_evidence"}
+        review = EducationGuideReview(generator).review(blocked, ready)
+    reviewed = review["draft"] if review else None
     return {
         "case_id": "DEMO-001", "scope": SCOPE, "synthetic_test_only": True, "status": status,
         "runtime_use_enabled": False, "patient_release_enabled": False, "requires_clinician_review": True,
@@ -335,7 +354,11 @@ def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=N
         "withheld_modules": withheld, "retrieval_trace": retriever.trace, "generated_draft": draft,
         "validation": review, "priority_education": review["priority_education"] if reviewed else [],
         "education_categories": organize_categories(builder, ready, reviewed, withheld),
-        "confirmed_clinical_plan": reviewed["confirmed_clinical_plan"] if reviewed else None,
+        "confirmed_clinical_plan": (
+            review.get("confirmed_clinical_plan") or (reviewed or {}).get("confirmed_clinical_plan")
+            if review else generator._clinical_plan(ready)
+        ),
+        "objective_validation": review.get("objective_validation", []) if review else [],
         "timings_ms": timings,
     }
 

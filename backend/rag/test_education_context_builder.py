@@ -87,6 +87,130 @@ class ContextBuilderTests(unittest.TestCase):
     def section(result):
         return next(row for row in result["sections"] if row["module_id"] == MID)
 
+
+
+    def test_required_direct_owns_same_knowledge_even_if_optional_rag_runs_first_in_plan(self):
+        supplement = "EDU_01a"
+        self.catalog["modules"].insert(0, module(supplement, [], ["KN_002"]))
+        self.catalog["knowledge_items"][1]["related_module_ids"].append(supplement)
+        for row in self.catalog["modules"]:
+            if row["id"] not in {MID, supplement}:
+                continue
+            required = row["id"] == MID
+            row["v4_knowledge_linkage"]["evidence_objectives"] = [{
+                "objective_id": f"{row['id']}.KN_002",
+                "kind": "fixed_required" if required else "optional",
+                "candidates": [{"knowledge_id": "KN_002",
+                                "lookup_mode": "direct_lookup" if required else "rag_detail"}],
+            }]
+        plan, builder = self.components()
+
+        def acquire(_plan, _selected, mid, _facts, _needs, _query, found, _rejected, rows):
+            self.assertEqual(mid, supplement)
+            found.append(builder._evidence(rows["KN_002"], "Indexed synthetic supplement", "rag"))
+            return "matched"
+
+        queries = {supplement: [{"objective_id": f"{supplement}.KN_002", "query": "Supplement"}]}
+        for order in (plan["selected"], list(reversed(plan["selected"]))):
+            with self.subTest(order=[row["module_id"] for row in order]), patch.object(
+                    builder, "_search_rag", side_effect=acquire) as search:
+                result = builder.build(dict(plan, selected=order), FACTS, DATA, queries=queries)
+            search.assert_called_once()
+            sections = {row["module_id"]: row for row in result["sections"]}
+            self.assertEqual(sections[MID]["evidence_keys"], ["KN_002"])
+            self.assertEqual(sections[MID]["objective_coverage"][0]["render_mode"], "inline")
+            self.assertEqual(sections[supplement]["evidence_keys"], [])
+            self.assertEqual(sections[supplement]["objective_coverage"][0]["reason"], "covered_by_required_direct")
+            self.assertEqual(result["evidence"]["KN_002"]["method"], "direct")
+
+    def test_objective_optional_search_failure_keeps_required_direct_and_source_scope(self):
+        linkage = self.catalog["modules"][1]["v4_knowledge_linkage"]
+        linkage["evidence_objectives"] = [
+            {"objective_id": "required", "kind": "fixed_required",
+             "candidates": [{"knowledge_id": "KN_001", "lookup_mode": "direct_lookup"}]},
+            {"objective_id": "supplement", "kind": "optional",
+             "candidates": [{"knowledge_id": "KN_002", "lookup_mode": "rag_detail"}]},
+        ]
+        self.catalog["knowledge_items"][0]["direct_lookup_support_scope"] = {"SYN": "Confirmed test only"}
+        plan, builder = self.components()
+        query = {MID: [{"objective_id": "supplement", "query": "Synthetic detail"}]}
+        with patch.object(self.retriever, "search", return_value={
+            "status": "unavailable", "reason": "no_search_hits", "hits": [],
+        }) as search:
+            result = builder.build(plan, FACTS, DATA, queries=query)
+        search.assert_called_once()
+        self.assertEqual(search.call_args.args[0]["selected"][0]["rag_candidate_ids"], ["KN_002"])
+        section = self.section(result)
+        self.assertEqual(section["missing_evidence_ids"], [])
+        self.assertEqual(section["required_evidence_ids"], ["KN_001"])
+        self.assertEqual([row["status"] for row in section["objective_coverage"]], ["satisfied", "unmet"])
+        self.assertEqual(result["evidence"]["KN_001"]["generation_constraints"]["source_support_scope"],
+                         {"SYN": "Confirmed test only"})
+
+    def test_objective_alternative_reuses_scoped_faiss_search_and_requires_one_match(self):
+        self.add_candidates()
+        linkage = self.catalog["modules"][1]["v4_knowledge_linkage"]
+        linkage["evidence_objectives"] = [
+            {"objective_id": "alternative", "kind": "alternative_required",
+             "candidates": [{"knowledge_id": kid, "lookup_mode": "rag_detail"} for kid in ("KN_003", "KN_004")]},
+        ]
+        plan, builder = self.components()
+        with patch.object(self.retriever, "_encode_query", return_value=[[1, 0]]) as encode:
+            result = builder.build(plan, FACTS, DATA,
+                                   queries={MID: [{"objective_id": "alternative", "query": "Synthetic choice"}]})
+        encode.assert_called_once()
+        section = self.section(result)
+        state, = section["objective_coverage"]
+        self.assertEqual((state["status"], state["knowledge_id"]), ("satisfied", "KN_003"))
+        self.assertEqual(section["required_evidence_ids"], ["KN_003"])
+        self.assertEqual(section["missing_evidence_ids"], [])
+
+    def test_objective_shared_reference_requires_actual_owner_evidence_and_displays_once(self):
+        owner = "EDU_01a"
+        self.catalog["modules"].append(module(owner, ["KN_001"], []))
+        item = self.catalog["knowledge_items"][0]
+        item.update(canonical_owner_module_id=owner, related_module_ids=[MID, owner])
+        self.catalog["modules"][1]["v4_knowledge_linkage"]["evidence_objectives"] = [
+            {"objective_id": "shared", "kind": "fixed_required",
+             "candidates": [{"knowledge_id": "KN_001", "lookup_mode": "direct_lookup",
+                             "render_mode": "shared_ref", "shared_from": owner}]},
+        ]
+        plan, builder = self.components()
+        result = builder.build(plan, FACTS, DATA)
+        consumer = self.section(result)
+        state, = consumer["objective_coverage"]
+        self.assertEqual((state["status"], state["shared_from"], state["evidence_key"]),
+                         ("satisfied", owner, "KN_001"))
+        self.assertEqual(consumer["evidence_keys"], [])
+        self.assertEqual(consumer["missing_evidence_ids"], [])
+        self.assertEqual(sum(len(row["evidence_keys"]) for row in result["sections"]), 1)
+
+        # Keep the approved link selected but remove the evidence from its emitting module.
+        emitting = next(row for row in plan["selected"] if row["module_id"] == owner)
+        emitting["direct_candidate_ids"] = []
+        result = builder.build(plan, FACTS, DATA)
+        state, = self.section(result)["objective_coverage"]
+        self.assertEqual((state["status"], state["reason"]), ("unmet", "shared_evidence_not_acquired"))
+        self.assertEqual(self.section(result)["missing_evidence_ids"], ["KN_001"])
+
+    def test_explicit_lookup_override_cannot_bypass_source_permission(self):
+        self.catalog["modules"][1]["v4_knowledge_linkage"]["evidence_objectives"] = [
+            {"objective_id": "override", "kind": "fixed_required",
+             "candidates": [{"knowledge_id": "KN_002", "lookup_mode": "direct_lookup"}]},
+        ]
+        plan, builder = self.components()
+        with patch.object(builder, "_source_allowed", side_effect=lambda _, mode: mode == "rag_detail") as allowed:
+            result = builder.build(plan, FACTS, DATA)
+        allowed.assert_called_once_with(TEST_SOURCE, "direct_lookup")
+        state, = self.section(result)["objective_coverage"]
+        self.assertEqual((state["status"], state["reason"]), ("withheld", "source_not_approved"))
+        self.assertNotIn("KN_002", result["evidence"])
+        self.assertFalse(result["patient_release_enabled"])
+
+        result = builder.build(plan, FACTS, DATA)
+        self.assertEqual(result["evidence"]["KN_002"]["method"], "direct")
+        self.assertEqual(self.section(result)["missing_evidence_ids"], [])
+
     def test_direct_coverage_skips_search_and_keeps_confirmed_schedule_separate(self):
         plan, builder = self.components()
         with patch.object(self.retriever, "search") as search:

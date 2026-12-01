@@ -7,13 +7,13 @@ import re
 from types import SimpleNamespace
 
 if __package__:
-    from .education_guide_generator import _Blocked, _unique_json_object
+    from .education_guide_generator import _Blocked, _test_binding_matches, _unique_json_object
     from .education_planner import SHAP_EMPHASIS
     from .evaluate_rag_grounding import VERDICTS, make_prompt
     from .guide_orchestrator import repair_draft, target_warnings
     from .patient_guide_validator import validate_patient_guide
 else:
-    from education_guide_generator import _Blocked, _unique_json_object
+    from education_guide_generator import _Blocked, _test_binding_matches, _unique_json_object
     from education_planner import SHAP_EMPHASIS
     from evaluate_rag_grounding import VERDICTS, make_prompt
     from guide_orchestrator import repair_draft, target_warnings
@@ -127,7 +127,8 @@ class EducationGuideReview:
         if draft.get("status") != "draft_requires_clinician_review" or draft.get("patient_release_enabled") is not False:
             issue("invalid_draft_or_release_state")
         if draft.keys() != {"status", "patient_release_enabled", "confirmed_clinical_plan",
-                            "sections", "global_generation_constraints"}:
+                            "sections", "global_generation_constraints"} | (
+                                {"objective_validation"} if "objective_validation" in draft else set()):
             issue("unexpected_draft_fields")
         if not _same_json(draft.get("confirmed_clinical_plan"), clinical):
             issue("confirmed_clinical_plan_changed")
@@ -210,7 +211,8 @@ class EducationGuideReview:
                 issue("legacy_rule_warning", mid)
 
         for mid in expected.keys() - visited:
-            issue("required_module_missing", mid)
+            if not expected[mid].get("allow_omission"):
+                issue("required_module_missing", mid)
         return issues, legacy_views
 
     @staticmethod
@@ -279,17 +281,36 @@ class EducationGuideReview:
         except Exception:
             return False
 
-    def _semantic(self, draft):
+    def _semantic(self, draft, objectives=()):
         if self.semantic_llm is None:
             return {"status": "not_run", "sections": [], "requires_clinician_review": True}
         checks = []
         for section in draft["sections"]:
             mid = section["module_id"]
             ids = set(section["evidence_ids"])
-            evidence = [{"id": item["knowledge_id"], "text": item["text"]} for item in section["evidence"]]
+            evidence = [
+                {"id": item["knowledge_id"], "text": item["text"],
+                 "support_scopes": item["generation_constraints"].get("source_support_scopes", [])}
+                for item in section["evidence"]
+            ]
+            relevant = {row["objective_id"]: row for row in objectives
+                        if row.get("rendered_in") == mid and row["knowledge_id"] in ids}
             projection = {"id": mid, "patient_specific_text": section["text"], "patient_data": {}}
+            mentions = None
             try:
-                result = json.loads(self.semantic_llm.generate(make_prompt(projection, evidence)),
+                prompt = make_prompt(projection, evidence)
+                if relevant:
+                    prompt += (
+                        "\n아래 목적별 근거가 초안에 실제 설명된 경우에만 objective_mentions 객체에 "
+                        "목적 ID를 키로 넣고, 초안의 연속된 원문 구절을 값으로 넣으세요. "
+                        "인용 ID만 포함되거나 그 구절이 목적을 설명하지 않으면 생략하세요. "
+                        "하나도 없으면 빈 객체를 반환하세요.\n"
+                        + json.dumps({
+                            oid: {"knowledge_id": row["knowledge_id"], "confirmed_tests": row.get("confirmed_tests", [])}
+                            for oid, row in relevant.items()
+                        }, ensure_ascii=False)
+                    )
+                result = json.loads(self.semantic_llm.generate(prompt),
                                     object_pairs_hook=_unique_json_object)
                 verdict = result["verdict"]
                 supported_ids = result["supported_evidence_ids"]
@@ -297,14 +318,91 @@ class EducationGuideReview:
                         or any(not isinstance(kid, str) or kid not in ids for kid in supported_ids)
                         or (verdict == "supported" and not supported_ids)):
                     raise ValueError("Invalid semantic assessment")
+                if relevant and "objective_mentions" in result:
+                    candidate = result["objective_mentions"]
+                    if not isinstance(candidate, dict) or any(
+                            oid not in relevant or not isinstance(quote, str) or not quote.strip()
+                            or quote not in section["text"] or relevant[oid]["knowledge_id"] not in supported_ids
+                            or not _test_binding_matches(quote, relevant[oid].get("confirmed_tests", []))
+                            for oid, quote in candidate.items()):
+                        raise ValueError("Invalid objective inclusion assessment")
+                    mentions = candidate
             except Exception:
-                verdict, supported_ids = "evaluation_failed", []
-            checks.append({"module_id": mid, "verdict": verdict, "supported_evidence_ids": supported_ids})
+                verdict, supported_ids, mentions = "evaluation_failed", [], None
+            check = {"module_id": mid, "verdict": verdict, "supported_evidence_ids": supported_ids}
+            if relevant:
+                check["objective_mentions"] = mentions
+            checks.append(check)
         status = "assisted_support" if all(check["verdict"] == "supported" for check in checks) else "needs_review"
         return {"status": status if checks else "not_applicable", "sections": checks,
                 "requires_clinician_review": True}
 
+
+    @staticmethod
+    def _objective_findings(report, draft, checks, rules_passed):
+        rows = (draft or {}).get("sections")
+        sections = {row["module_id"]: row for row in (rows if isinstance(rows, list) else [])
+                    if isinstance(row, dict) and isinstance(row.get("module_id"), str)}
+        reported = (draft or {}).get("objective_validation")
+        generation_missing = {row["objective_id"] for row in reported
+                              if isinstance(row, dict) and isinstance(row.get("objective_id"), str)
+                              and row.get("content_status") == "missing"} if isinstance(reported, list) else set()
+        assessments = {row["module_id"]: row for row in checks.get("sections", [])}
+        findings = []
+        for entry in report:
+            row = dict(entry)
+            if entry["evidence_status"] == "not_applicable":
+                row["outcome"] = "not_applicable"
+            elif entry.get("medical_review_required"):
+                row["outcome"] = "medical_review_hold"
+            elif entry["evidence_status"] != "satisfied":
+                row["outcome"] = ("evidence_withheld" if entry["evidence_status"] == "withheld"
+                                  else "insufficient_evidence")
+            else:
+                owner = entry["rendered_in"]
+                section = sections.get(owner, {})
+                citations = section.get("evidence_ids")
+                assessment = assessments.get(owner, {})
+                mentions = assessment.get("objective_mentions")
+                if entry["content_status"] == "omitted_context_budget":
+                    row["outcome"] = "optional_content_omitted_context_budget"
+                elif not draft or draft.get("status") == "blocked":
+                    if entry["objective_id"] in generation_missing:
+                        row.update(content_status="missing", outcome="required_content_missing")
+                    else:
+                        row.update(content_status="not_generated", outcome="generation_blocked")
+                elif not isinstance(citations, list) or entry["knowledge_id"] not in citations:
+                    row.update(content_status="missing", outcome=(
+                        "optional_content_omitted" if entry["kind"] == "optional" else "required_content_missing"))
+                elif (rules_passed and assessment.get("verdict") == "supported"
+                      and mentions is not None and entry["objective_id"] in mentions):
+                    row.update(content_status="included", outcome="supported_inclusion",
+                               supporting_excerpt=mentions[entry["objective_id"]])
+                elif rules_passed and mentions is not None and assessment.get("verdict") == "supported":
+                    row.update(content_status="missing", outcome=(
+                        "optional_content_omitted" if entry["kind"] == "optional" else "required_content_missing"))
+                elif rules_passed and assessment.get("verdict") in {"insufficient_evidence", "not_supported",
+                                                                   "partially_supported"}:
+                    row.update(content_status="not_verified", outcome="insufficient_evidence")
+                else:
+                    row.update(content_status="not_verified", outcome="inclusion_not_verified")
+            findings.append(row)
+        return findings
+
     def review(self, draft, context, *, prediction=None):
+        report = []
+        result = self._review(draft, context, prediction, report)
+        if report:
+            result["objective_validation"] = self._objective_findings(
+                report, result["draft"] or (draft if isinstance(draft, dict) else None),
+                result["semantic_validation"], result["rule_validation"]["status"] == "checks_passed")
+            if any(row["kind"] != "optional" and row["outcome"] not in {"not_applicable", "supported_inclusion"}
+                   for row in result["objective_validation"]):
+                result["status"] = "clinician_confirmation_required"
+                result["priority_education"] = []
+        return result
+
+    def _review(self, draft, context, prediction, report):
         result = {"status": "clinician_confirmation_required", "patient_release_enabled": False,
                   "draft": None, "priority_education": [],
                   "rule_validation": {"status": "blocked", "issues": [],
@@ -312,10 +410,17 @@ class EducationGuideReview:
                   "repair": {"attempts": 0, "accepted": False},
                   "semantic_validation": {"status": "not_run", "requires_clinician_review": True}}
         try:
-            prepared, clinical = self.generator._prepare(context)
+            if isinstance(context, dict) and "confirmed_discharge_instructions" in context:
+                result["confirmed_clinical_plan"] = self.generator._clinical_plan(context)
+            prepared, clinical, _ = self.generator._prepare_generation(context, report)
+            if "confirmed_clinical_plan" in result:
+                result["confirmed_clinical_plan"] = clinical
             if not isinstance(draft, dict) or draft.get("status") == "blocked":
                 code = draft.get("reason", "invalid_draft") if isinstance(draft, dict) else "invalid_draft"
                 raise _Blocked(code)
+            if report or "objective_validation" in draft:
+                if not _same_json(draft.get("objective_validation"), report):
+                    raise _Blocked("objective_validation_changed")
             global_constraints = {"catalog": self.generator.catalog.global_constraints,
                                   "context": context["global_generation_constraints"]}
             facts = context["confirmed_patient_data"].get("facts", {})
@@ -343,7 +448,7 @@ class EducationGuideReview:
             return result
 
         result["rule_validation"]["status"] = "checks_passed"
-        result["semantic_validation"] = self._semantic(draft)
+        result["semantic_validation"] = self._semantic(draft, report) if report else self._semantic(draft)
         result["semantic_validation"]["scope"] = "assistive evidence support review; clinician review required"
         if result["semantic_validation"]["status"] != "needs_review":
             result["status"] = "draft_requires_clinician_review"

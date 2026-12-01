@@ -26,19 +26,21 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         self.assertEqual(routes["EDU_08a"]["route"], "confirmed_data_only")
         self.assertEqual(routes["EDU_01c"]["required_evidence_ids"], ["KN_056"])
         self.assertEqual(routes["EDU_01c"]["route"], "direct_sufficient_if_approved")
+        # The grouped lab explanation supplements the four fixed test purposes.
         self.assertEqual(routes["EDU_08c"]["required_evidence_ids"],
-                         ["KN_059", "KN_060", "KN_062", "KN_063", "KN_065"])
-        self.assertEqual(routes["EDU_08c"]["route"], "rag_needed_if_approved")
+                         ["KN_059", "KN_060", "KN_062", "KN_063"])
+        self.assertEqual(routes["EDU_08c"]["route"], "objective_based")
         self.assertEqual(routes["EDU_04a"]["route"], "direct_sufficient_if_approved")
         self.assertEqual(routes["EDU_04a"]["required_evidence_ids"], ["KN_083"])
-        self.assertEqual(routes["EDU_09a"]["route"], "review_required")
+        self.assertEqual(routes["EDU_09a"]["required_evidence_ids"], ["KN_024"])
         self.assertEqual(routes["EDU_09a"]["shared_module_ids"], ["EDU_SHARED_LAB_01"])
         self.assertEqual(list(self.result["queries"]), ["EDU_08c"])
-        query = self.result["queries"]["EDU_08c"]
+        query, = self.result["queries"]["EDU_08c"]
+        self.assertEqual(query["objective_id"], "EDU_08c.KN_065")
         for term in ("크레아티닌", "BUN", "나트륨", "칼륨"):
-            self.assertIn(term, query)
+            self.assertIn(term, query["query"])
         for token in ("DEMO-001", "ADM-001", "2026-12-04", "SHAP"):
-            self.assertNotIn(token, query)
+            self.assertNotIn(token, query["query"])
 
     def test_shap_changes_order_only(self):
         baseline = self.planner.plan(self.facts, self.data)
@@ -49,28 +51,68 @@ class EducationEvidencePlannerTests(unittest.TestCase):
             self.assertEqual(self.result[key], baseline[key])
         self.assertEqual(_shap_topics({"shap_status": "unavailable", "top_features": [{"feature": "bun_first"}]}), [])
 
-    def test_extended_medication_plan_splits_applicable_curriculum_evidence(self):
+    def test_extended_medication_objectives_separate_required_direct_and_optional_rag(self):
         result, facts, data = self.planner.plan_fixture(extended=True)
         mid = "EDU_02c"
-        groups = result["queries"][mid]
-        required = result["required_evidence"][mid]
-        self.assertEqual(len(groups), 9)
-        self.assertEqual(len({row["query"] for row in groups}), len(groups))
-        self.assertEqual({kid for row in groups for kid in row["required_evidence_ids"]}, set(required))
-        self.assertTrue(all(1 <= len(group["required_evidence_ids"]) <= 2 for group in groups))
-        self.assertTrue(all(not token in row["query"] for row in groups for token in ("KN_", "DEMO-001", "디곡신", "엠파글리플로진")))
-        self.assertEqual({row["topic"] for row in groups}, {
-            "medication_overview", "arni_purpose", "beta_blocker_purpose", "mra_purpose",
-            "diuretic_purpose", "raas_potassium_monitoring", "postural_dizziness",
-            "diuretic_dehydration", "slow_pulse",
-        })
+        required = ["KN_008", "KN_009", "KN_010", "KN_012"]
+        self.assertEqual(result["required_evidence"][mid], required)
+        queries = result["queries"][mid]
+        self.assertEqual([row["objective_id"] for row in queries], [
+            f"{mid}.{kid}" for kid in ("KN_006", "KN_047", "KN_048", "KN_049", "KN_051")
+        ])
+        self.assertTrue(all(not token in row["query"] for row in queries
+                            for token in ("KN_", "DEMO-001", "디곡신", "엠파글리플로진")))
         context = self.planner.build_context(result, facts, data)
         section = next(row for row in context["sections"] if row["module_id"] == mid)
+        self.assertEqual(section["missing_evidence_ids"], required)
         self.assertEqual(section["rag_status"], "approval_or_runtime_blocked")
-        self.assertEqual(set(section["missing_evidence_ids"]), set(required))
-        self.assertTrue(all(topic["missing_evidence_ids"] == topic["required_evidence_ids"]
-                            for topic in section["topic_searches"]))
+        states = {row["objective_id"]: row["status"] for row in section["objective_coverage"]}
+        self.assertEqual(states[f"{mid}.KN_007"], "not_applicable")
+        self.assertEqual(states[f"{mid}.KN_008"], "withheld")
         self.assertFalse(context["patient_release_enabled"])
+
+    def test_digoxin_objectives_require_confirmed_medication_and_lab(self):
+        def check(catalog_plan, expected):
+            for mid in ("EDU_02c", "EDU_08c"):
+                module = next(row for row in catalog_plan["modules"] if row["module_id"] == mid)
+                objective = next(row for row in module["evidence_objectives"]
+                                 if row["objective_id"] == f"{mid}.KN_013")
+                link, = objective["candidates"]
+                self.assertEqual(link["applicable"], expected)
+                self.assertEqual(link["confirmed_test_codes"], ["digoxin_level"] if expected else [])
+
+        _, facts, data = self.planner.plan_fixture(extended=True)
+        digoxin = {"name": "digoxin", "formulation": "tablet"}
+        tests = data["confirmed_followup_tests"] + [{"code": "digoxin_level"}]
+        meds = data["confirmed_discharge_medications"] + [digoxin]
+        check(self.planner.plan(facts, dict(data, confirmed_discharge_medications=meds)), False)
+        # The affirmative fact alone cannot replace the documented medication.
+        result = self.planner.plan(dict(facts, confirmed_discharge_medication_is_digoxin=True),
+                                   dict(data, confirmed_followup_tests=tests))
+        section = next(row for row in result["modules"] if row["module_id"] == "EDU_08c")
+        self.assertIn("digoxin_level", section["uncovered_test_codes"])
+        for mid in ("EDU_02c", "EDU_08c"):
+            selected = next(row for row in result["modules"] if row["module_id"] == mid)
+            link = next(row["candidates"][0] for row in selected["evidence_objectives"]
+                        if row["objective_id"] == f"{mid}.KN_013")
+            self.assertFalse(link["applicable"])
+        check(self.planner.plan(facts, dict(data, confirmed_followup_tests=tests,
+                                            confirmed_discharge_medications=meds)), True)
+
+    def test_extended_diet_instructions_survive_and_emergency_remains_withheld(self):
+        result, facts, data = self.planner.plan_fixture(extended=True)
+        context = self.planner.build_context(result, facts, data)
+        instructions = context["confirmed_discharge_instructions"]
+        self.assertEqual(instructions["confirmed_diet_instructions"], data["confirmed_diet_instructions"])
+        self.assertEqual(instructions["confirmed_activity_instructions"], data["confirmed_activity_instructions"])
+        self.assertEqual(instructions["confirmed_contact_information"], data["confirmed_contact_information"])
+        self.assertIsNone(instructions["confirmed_fluid_instructions"])
+        self.assertFalse(context["evidence"])
+        sections = {row["module_id"]: row for row in context["sections"]}
+        self.assertFalse(sections["EDU_05b"]["missing_evidence_ids"])
+        state, = sections["EDU_04c"]["objective_coverage"]
+        self.assertEqual((state["status"], state["reason"]),
+                         ("withheld", "emergency_wording_requires_clinician_review"))
 
     def test_null_and_false_remain_distinct(self):
         self.assertIsNone(self.facts["confirmed_prior_admission_history"])
@@ -93,13 +135,19 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         self.assertEqual(row["route"], "review_required")
         self.assertEqual(row["uncovered_test_codes"], ["ecg"])
 
-    def test_confirmed_egfr_enables_result_trend_query_without_uacr(self):
+    def test_confirmed_egfr_enables_only_the_matching_optional_direct_explanation(self):
         data = deepcopy(self.data)
         data["confirmed_followup_tests"].append({"code": "egfr"})
         result = self.planner.plan(self.facts, data)
-        self.assertEqual(result["required_evidence"]["EDU_09a"], ["KN_025"])
-        self.assertIn("eGFR", result["queries"]["EDU_09a"])
-        self.assertNotIn("소변", result["queries"]["EDU_09a"])
+        self.assertEqual(result["required_evidence"]["EDU_09a"], ["KN_024"])
+        self.assertNotIn("EDU_09a", result["queries"])
+        row = next(row for row in result["modules"] if row["module_id"] == "EDU_09a")
+        objective = next(row for row in row["evidence_objectives"]
+                         if row["objective_id"] == "EDU_09a.KN_025")
+        link, = objective["candidates"]
+        self.assertEqual(objective["kind"], "optional")
+        self.assertEqual(link["lookup_mode"], "direct_lookup")
+        self.assertEqual(link["confirmed_test_codes"], ["egfr"])
 
     def test_context_preserves_confirmed_slots_and_blocks_unapproved_evidence(self):
         result = self.planner.build_context(self.result, self.facts, self.data)

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from education_context_builder import EducationContextBuilder
 from education_guide_generator import EducationGuideGenerator
@@ -70,6 +70,201 @@ class EducationGuideGeneratorTests(unittest.TestCase):
 
     def generate(self):
         return EducationGuideGenerator(self.path, llm=self.llm).generate(self.context)
+
+
+    def configure_objectives(self, supplement_mode="rag_detail"):
+        owner, consumer = self.catalog["modules"][:2]
+        self.catalog["knowledge_items"][0]["intended_use_after_approval"] = "rag_detail"
+        self.catalog["knowledge_items"][0]["related_module_ids"] = ["EDU_01a", "EDU_03a"]
+        self.catalog["knowledge_items"][0]["direct_lookup_support_scope"] = {"SYN": "Synthetic claim scope"}
+        self.catalog["education_objective_policy"] = {"confirmed_instructions": {
+            "assembly": "independent_of_evidence",
+            "data_keys": [*CLINICAL, "confirmed_diet_instructions"],
+        }}
+        owner["v4_knowledge_linkage"] = {"evidence_objectives": [
+            {"objective_id": "role", "kind": "fixed_required",
+             "candidates": [{"knowledge_id": "KN_001", "lookup_mode": "direct_lookup"}]},
+        ]}
+        consumer["v4_knowledge_linkage"] = {"evidence_objectives": [
+            {"objective_id": "shared", "kind": "fixed_required",
+             "candidates": [{"knowledge_id": "KN_001", "lookup_mode": "direct_lookup",
+                             "render_mode": "shared_ref", "shared_from": "EDU_01a"}]},
+            {"objective_id": "supplement", "kind": "optional",
+             "candidates": [{"knowledge_id": "KN_002", "lookup_mode": supplement_mode}]},
+        ]}
+        self.write_catalog()
+        plan = {"status": "synthetic_approved", "runtime_use_enabled": True, "direct_lookup_enabled": True,
+                "selected": [selected("EDU_01a"), selected("EDU_03a")]}
+        self.context = EducationContextBuilder(self.path).build(
+            plan, {"confirmed_heart_failure": True}, dict(CLINICAL, confirmed_diet_instructions="Test diet")
+        )
+        self.llm.generate.return_value = json.dumps({"sections": self.output["sections"][:1]})
+        return EducationGuideGenerator(self.path, llm=self.llm)
+
+    def test_objective_direct_override_shared_once_and_optional_failure_does_not_block(self):
+        gen = self.configure_objectives()
+        draft = gen.generate(self.context)
+        self.assertEqual(draft["status"], "draft_requires_clinician_review")
+        self.assertEqual([row["module_id"] for row in draft["sections"]], ["EDU_01a"])
+        ledger = {row["objective_id"]: row for row in draft["objective_validation"]}
+        self.assertEqual(ledger["shared"]["rendered_in"], "EDU_01a")
+        self.assertEqual(ledger["shared"]["evidence_status"], "satisfied")
+        self.assertEqual(ledger["supplement"]["evidence_status"], "withheld")
+        prompt = self.llm.generate.call_args.args[0]
+        payload = json.loads(prompt.splitlines()[-1])
+        section, = payload["sections"]
+        self.assertEqual(section["required_evidence_ids"], ["KN_001"])
+        self.assertEqual(payload["global_generation_constraints"], ["SYNTHETIC_GLOBAL"])
+        self.assertEqual(prompt.count("Synthetic claim scope"), 1)
+        self.assertNotIn("https://example.test", prompt)
+        self.assertNotIn("SYNTHETIC_DRUG", prompt)
+
+    def test_objective_reference_requires_real_verified_owner_and_current_scope(self):
+        self.configure_objectives()
+        self.context["sections"][0]["evidence_keys"] = []
+        result = self.generate()
+        self.llm.generate.assert_not_called()
+        ledger = {row["objective_id"]: row for row in result["objective_validation"]}
+        self.assertEqual(ledger["role"]["reason"], "objective_evidence_mismatch")
+        self.assertEqual(ledger["shared"]["reason"], "shared_evidence_not_verified")
+        self.configure_objectives()
+        self.context["evidence"]["KN_001"]["generation_constraints"]["source_support_scope"]["SYN"] = "Forged"
+        result = self.generate()
+        self.llm.generate.assert_not_called()
+        self.assertEqual(result["objective_validation"][0]["reason"], "evidence_support_scope_mismatch")
+
+    def test_objective_rechecks_source_permission_and_confirmed_test_codes(self):
+        self.configure_objectives()
+        self.catalog["source_registry"][0]["medical_review_status"] = "not_reviewed"
+        self.write_catalog()
+        result = self.generate()
+        self.llm.generate.assert_not_called()
+        self.assertEqual(result["objective_validation"][0]["reason"], "source_not_approved")
+        self.catalog["source_registry"][0]["medical_review_status"] = "approved"
+        self.catalog["modules"][0]["v4_knowledge_linkage"]["evidence_objectives"][0]["candidates"][0][
+            "confirmed_test_codes_any_of"] = ["digoxin_level"]
+        self.write_catalog()
+        result = self.generate()
+        self.llm.generate.assert_not_called()
+        self.assertEqual(result["objective_validation"][0]["evidence_status"], "not_applicable")
+
+
+    def configure_test_objectives(self, mid, kid, codes, mode):
+        target = module(mid, ["confirmed_followup_tests"])
+        target["v4_knowledge_linkage"] = {"evidence_objectives": [{
+            "objective_id": f"{mid}.{kid}", "kind": "optional",
+            "candidates": [{"knowledge_id": kid, "lookup_mode": mode,
+                            "confirmed_test_codes_any_of": ["egfr", "uacr"] if kid == "KN_025" else []}],
+        }]}
+        item = dict(knowledge("KN_001", mid), id=kid,
+                    deduplication={"canonical_render_key": kid},
+                    candidate_patient_education_text="Synthetic test purpose",
+                    candidate_knowledge_summary_ko="Synthetic test purpose")
+        self.catalog["modules"] = [target]
+        self.catalog["knowledge_items"] = [item]
+        self.catalog["education_objective_policy"] = {"confirmed_instructions": {
+            "assembly": "independent_of_evidence", "data_keys": ["confirmed_followup_tests"],
+        }}
+        self.write_catalog()
+        plan = {"status": "synthetic_approved", "runtime_use_enabled": True,
+                "direct_lookup_enabled": True, "rag_search_enabled": False,
+                "selected": [selected(mid, slots=["confirmed_followup_tests"])]}
+        self.context = EducationContextBuilder(self.path).build(
+            plan, {"confirmed_heart_failure": True, "confirmed_ckd": True},
+            {"confirmed_followup_tests": [{"code": code} for code in codes]})
+        return EducationGuideGenerator(self.path, llm=self.llm)
+
+    def test_confirmed_cmp_and_unsupported_test_report_unmet_until_evidence_is_acquired(self):
+        generator = self.configure_test_objectives("EDU_08c", "KN_065", ["cmp", "ecg"], "rag_detail")
+        result = generator.generate(self.context)
+        self.llm.generate.assert_not_called()
+        ledger = {row["objective_id"]: row for row in result["objective_validation"]}
+        for code in ("cmp", "ecg"):
+            entry = ledger[f"EDU_08c.test_purpose.{code}"]
+            self.assertEqual(entry["evidence_status"], "unmet")
+            self.assertEqual(entry["reason"], "confirmed_test_purpose_evidence_missing")
+            self.assertEqual(entry["confirmed_test_codes"], [code])
+
+        # Exercise the authorized retrieval path with a synthetic acquired passage.
+        builder = EducationContextBuilder(self.path)
+        plan = {"status": "synthetic_approved", "runtime_use_enabled": True,
+                "direct_lookup_enabled": True, "rag_search_enabled": True,
+                "selected": [dict(selected("EDU_08c", slots=["confirmed_followup_tests"]),
+                                  rag_allowed_by_module_policy=True)]}
+
+        def acquire(_plan, _selected, _mid, _facts, _needs, _query, found, _rejected, rows):
+            hit = builder._evidence(rows["KN_065"], "Index passage", "rag")
+            hit["chunk_id"] = "SYN_CMP"
+            found.append(hit)
+            return "matched"
+
+        with patch.object(builder, "_search_rag", side_effect=acquire) as search:
+            self.context = builder.build(
+                plan, {"confirmed_heart_failure": True, "confirmed_ckd": True},
+                {"confirmed_followup_tests": [{"code": "cmp"}, {"code": "ecg"}]},
+                queries={"EDU_08c": [{"objective_id": "EDU_08c.KN_065", "query": "CMP purpose"}]})
+        search.assert_called_once()
+        self.llm.generate.return_value = json.dumps({"sections": [
+            {"module_id": "EDU_08c", "text": "종합대사검사(CMP)의 목적을 확인하세요.", "evidence_ids": ["KN_065"]}
+        ]})
+        result = self.generate()
+        ledger = {row["objective_id"]: row for row in result["objective_validation"]}
+        self.assertEqual(ledger["EDU_08c.test_purpose.cmp"]["evidence_status"], "satisfied")
+        self.assertEqual(ledger["EDU_08c.test_purpose.cmp"]["content_status"], "not_verified")
+        self.assertEqual(ledger["EDU_08c.test_purpose.ecg"]["evidence_status"], "unmet")
+
+    def test_context_budget_discards_only_supplements_before_explicit_required_hold(self):
+        generator = self.configure_objectives(supplement_mode="direct_lookup")
+        prepared, _ = generator._prepare(self.context)
+        constraints = {"catalog": self.catalog["global_generation_constraints"],
+                       "context": self.context["global_generation_constraints"]}
+        first, supplement = prepared
+        self.assertTrue(supplement["allow_omission"])
+        required_bytes = len(generator._prompt([first], constraints).encode("utf-8"))
+        self.assertGreater(len(generator._prompt(prepared, constraints).encode("utf-8")), required_bytes)
+        with patch("education_guide_generator.MAX_PROMPT_BYTES", required_bytes):
+            result = generator.generate(self.context)
+        self.assertEqual(result["status"], "draft_requires_clinician_review")
+        self.assertEqual([row["evidence_ids"] for row in result["sections"]], [["KN_001"]])
+        self.assertNotIn("KN_002", self.llm.generate.call_args.args[0])
+        self.assertEqual(result["objective_validation"][-1]["content_status"], "omitted_context_budget")
+
+        self.llm.reset_mock()
+        with patch("education_guide_generator.MAX_PROMPT_BYTES", required_bytes - 1):
+            result = generator.generate(self.context)
+        self.llm.generate.assert_not_called()
+        self.assertEqual(result["reason"], "prompt_context_budget_exceeded")
+        self.assertEqual(result["confirmed_clinical_plan"]["followup_tests"], CLINICAL["confirmed_followup_tests"])
+
+    def test_objective_generation_failure_and_context_budget_keep_protected_plan(self):
+        self.configure_objectives()
+        self.llm.generate.side_effect = RuntimeError("synthetic")
+        result = self.generate()
+        self.assertEqual(result["reason"], "llm_call_failed")
+        self.assertEqual(result["confirmed_clinical_plan"]["followup_tests"], CLINICAL["confirmed_followup_tests"])
+        self.assertEqual(result["objective_validation"][0]["content_status"], "not_generated")
+        self.llm.reset_mock()
+        with patch("education_guide_generator.MAX_PROMPT_BYTES", 30):
+            result = self.generate()
+        self.llm.generate.assert_not_called()
+        self.assertEqual(result["reason"], "prompt_context_budget_exceeded")
+        self.assertEqual(result["confirmed_clinical_plan"]["other_confirmed_instructions"],
+                         {"confirmed_diet_instructions": "Test diet"})
+
+    def test_objective_optional_only_section_can_be_omitted_by_model(self):
+        self.configure_objectives(supplement_mode="direct_lookup")
+        result = self.generate()
+        self.assertEqual(result["status"], "draft_requires_clinician_review")
+        self.assertEqual(len(result["sections"]), 1)
+        self.assertEqual(result["objective_validation"][-1]["evidence_status"], "satisfied")
+
+    def test_generation_records_required_omission_for_agent(self):
+        self.configure_objectives()
+        self.llm.generate.return_value = '{"sections":[]}'
+        result = self.generate()
+        self.assertEqual(result["reason"], "missing_model_section")
+        self.assertEqual([row["content_status"] for row in result["objective_validation"]],
+                         ["missing", "missing", "not_generated"])
 
     def test_one_call_preserves_order_ids_sources_and_code_owned_clinical_fields(self):
         result = self.generate()

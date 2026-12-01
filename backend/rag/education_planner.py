@@ -179,6 +179,53 @@ def _requirements(applicability):
         yield tuple(applicability["any_of"])
 
 
+def _objective_plan(module, knowledge, facts, data):
+    definitions = module["v4_knowledge_linkage"]["evidence_objectives"]
+    raw_tests = _records(data.get("confirmed_followup_tests"), "code") or ()
+    tests = ({_normalized(row["code"]) for row in raw_tests}
+             if facts.get("confirmed_followup_tests") is True else set())
+    raw_medications = _records(data.get("confirmed_discharge_medications"), "name") or ()
+    medications = ([row for row in raw_medications if row.get("education_applicability_confirmed") is not False]
+                   if facts.get("confirmed_discharge_medications") is True else [])
+    prescription_facts = _conditions({}, {"confirmed_discharge_medications": medications},
+                                     {"confirmed_discharge_medications"})
+    # Affirmative flags cannot substitute for the actual medication on an objective path.
+    confirmed = dict(facts)
+    applicable = module["applicability"]
+    module_applies = not _unmet_groups(facts, (*_requirements(applicable),
+                                               *MODULE_CONFIRMATIONS.get(module["id"], ())))
+    objectives = []
+    for definition in definitions:
+        candidates = []
+        for link in definition["candidates"]:
+            kid = link["knowledge_id"]
+            item = knowledge[kid]
+            groups = [*_requirements(item["applicability"]),
+                      *_requirements(link.get("additional_applicability", {}))]
+            for group in groups:
+                for key in group:
+                    if key.startswith(("confirmed_discharge_medication_matches_", "confirmed_discharge_medication_is_",
+                                       "confirmed_discharge_acei_", "confirmed_discharge_empagliflozin",
+                                       "confirmed_discharge_furosemide")):
+                        confirmed[key] = facts.get(key) is True and prescription_facts.get(key) is True
+            codes = link.get("confirmed_test_codes_any_of", [])
+            if kid == "KN_013":
+                codes = ["digoxin_level"]
+            matching_codes = [code for code in codes if code in tests]
+            if kid == "KN_065":
+                has_combination = bool(tests & {"bun", "serum_creatinine"}
+                                       and tests & {"serum_sodium", "serum_potassium"})
+                confirmed["confirmed_relevant_tests_or_cmp"] = (
+                    facts.get("confirmed_relevant_tests_or_cmp") is True
+                    and ("cmp" in tests or has_combination)
+                )
+            applies = (module_applies and (module["id"] != "EDU_02c" or bool(medications))
+                       and not _unmet_groups(confirmed, groups) and (not codes or bool(matching_codes)))
+            candidates.append(dict(link, lookup_mode=link.get("lookup_mode", item["intended_use_after_approval"]),
+                                   applicable=applies, confirmed_test_codes=matching_codes))
+        objectives.append(dict(definition, candidates=candidates))
+    return objectives
+
 def _pending_risk_policy():
     return {"status": "pending_confirmation",
             "general": {"active": False}, "intensive": {"active": False},
@@ -235,6 +282,8 @@ class EducationPlanner:
             by_id[mid] = entry
             shared.update(module["shared_module_ids"])
             linkage = module["v4_knowledge_linkage"]
+            if "evidence_objectives" in linkage:
+                entry["evidence_objectives"] = _objective_plan(module, self.knowledge, facts, data)
             for kind, field in (("direct", "direct_lookup_candidate_knowledge_ids"),
                                 ("rag", "rag_detail_candidate_knowledge_ids")):
                 for kid in dict.fromkeys(linkage[field]):

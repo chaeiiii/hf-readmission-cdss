@@ -43,6 +43,8 @@ class DemoExperimentTests(unittest.TestCase):
         self.assertFalse(report["retrieval_trace"])
         self.assertFalse(report["patient_release_enabled"])
         self.assertIsNone(report["generated_draft"])
+        self.assertTrue(report["confirmed_clinical_plan"]["discharge_medications"])
+        self.assertTrue(any(row["outcome"] == "medical_review_hold" for row in report["objective_validation"]))
 
     def test_mock_generation_and_review_use_only_synthetic_permitted_evidence(self):
         modules = self.temp / "modules.json"
@@ -68,7 +70,9 @@ class DemoExperimentTests(unittest.TestCase):
         ]
         report = run(CASE_DIR, modules, BGE_INPUT, self.temp, permission_path=permissions,
                      llm_factory=lambda: llm)
-        self.assertEqual(report["status"], "partial_internal_draft")
+        self.assertEqual(report["status"], "clinician_confirmation_required")
+        self.assertTrue(any(row["outcome"] == "medical_review_hold" for row in report["objective_validation"]))
+        self.assertTrue(report["confirmed_clinical_plan"]["followup_tests"])
         self.assertEqual(llm.generate.call_count, 3)
         self.assertEqual(report["validation"]["rule_validation"]["status"], "checks_passed")
         self.assertEqual(report["validation"]["semantic_validation"]["status"], "assisted_support")

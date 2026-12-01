@@ -158,6 +158,33 @@ def _coverage(selected, facts, test_codes, catalog):
     return "review_required", requirements, [], uncovered
 
 
+def _objective_coverage(selected, tests, catalog):
+    mid = selected["module_id"]
+    requirements, queries, covered_tests = [], [], set()
+    for objective in selected["evidence_objectives"]:
+        candidates = [link for link in objective["candidates"] if link["applicable"]]
+        if objective["kind"] == "fixed_required":
+            requirements.extend(link["knowledge_id"] for link in candidates)
+        if objective["kind"] != "optional":
+            for link in candidates:
+                covered_tests.update(link["confirmed_test_codes"])
+        topics = []
+        for link in candidates:
+            if (link["lookup_mode"] != "rag_detail" or link.get("render_mode") == "shared_ref"
+                    or link.get("review_hold_reason") or link.get("render_mode") == "withheld"):
+                continue
+            kid = link["knowledge_id"]
+            item = catalog[kid]
+            question = (MEDICATION_QUESTIONS.get(item.get("medication_education_topic"))
+                        if mid == "EDU_02c" else TOPIC_QUESTIONS.get(kid))
+            topics.append(question or f"확정된 환자 상황에서 {item['title']}을 어떻게 설명하나요?")
+        if topics and selected["rag_allowed_by_module_policy"]:
+            queries.append({"objective_id": objective["objective_id"],
+                            "query": " ".join(dict.fromkeys(topics))})
+    uncovered = [code for code in tests if code not in covered_tests] if mid == "EDU_08c" else []
+    return ("review_required" if uncovered else "objective_based",
+            list(dict.fromkeys(requirements)), queries, uncovered)
+
 class EducationEvidencePlanner:
     def __init__(self, modules_path=DEFAULT_MODULES):
         self.modules_path = modules_path
@@ -173,16 +200,22 @@ class EducationEvidencePlanner:
         catalog_modules = {row["id"]: row for row in self.planner.modules}
         for row in education_plan["selected"]:
             mid = row["module_id"]
-            route, ids, questions, uncovered = _coverage(row, confirmed_facts, tests, self.planner.knowledge)
+            objective_based = "evidence_objectives" in row
+            if objective_based:
+                route, ids, questions, uncovered = _objective_coverage(row, tests, self.planner.knowledge)
+            else:
+                route, ids, questions, uncovered = _coverage(row, confirmed_facts, tests, self.planner.knowledge)
             if ids:
                 requirements[mid] = ids
             if questions:
-                queries[mid] = questions if mid == "EDU_02c" else " ".join(questions)
+                queries[mid] = questions if objective_based or mid == "EDU_02c" else " ".join(questions)
             modules.append({
                 "module_id": mid, "route": route, "required_evidence_ids": ids,
                 "missing_slots": row["missing_slots"], "uncovered_test_codes": uncovered,
                 "shared_module_ids": [key for key in catalog_modules[mid]["shared_module_ids"] if key in selected_ids],
             })
+            if objective_based:
+                modules[-1]["evidence_objectives"] = row["evidence_objectives"]
         return {
             "education_plan": education_plan, "modules": modules,
             "required_evidence": requirements, "queries": queries,

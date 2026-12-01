@@ -43,6 +43,69 @@ class EducationGuideReviewTests(unittest.TestCase):
         self.assertTrue({"evidence_content_or_source_changed", "required_module_missing"} <= self.codes(result))
         self.assertEqual(result["repair"]["attempts"], 0)
 
+
+    def test_objective_review_separates_acquired_evidence_from_verified_inclusion(self):
+        generator = self.fixture.configure_objectives()
+        context = self.fixture.context
+        draft = generator.generate(context)
+        text = draft["sections"][0]["text"]
+        self.assertTrue(text)
+        semantic = Mock()
+        workflow = EducationGuideReview(generator, semantic_llm=semantic)
+        semantic.generate.return_value = json.dumps({
+            "verdict": "supported", "supported_evidence_ids": ["KN_001"], "objective_mentions": {},
+        })
+        result = workflow.review(draft, context)
+        outcomes = {row["objective_id"]: row for row in result["objective_validation"]}
+        self.assertEqual(outcomes["role"]["evidence_status"], "satisfied")
+        self.assertEqual(outcomes["role"]["outcome"], "required_content_missing")
+        self.assertEqual(outcomes["shared"]["outcome"], "required_content_missing")
+        self.assertEqual(result["status"], "clinician_confirmation_required")
+        semantic.generate.return_value = json.dumps({
+            "verdict": "supported", "supported_evidence_ids": ["KN_001"],
+            "objective_mentions": {"role": text, "shared": text},
+        })
+        result = workflow.review(draft, context)
+        outcomes = {row["objective_id"]: row["outcome"] for row in result["objective_validation"]}
+        self.assertEqual(outcomes, {"role": "supported_inclusion", "shared": "supported_inclusion",
+                                    "supplement": "evidence_withheld"})
+        self.assertEqual(result["status"], "draft_requires_clinician_review")
+
+
+    def test_kn025_binds_confirmed_egfr_name_in_generation_and_review(self):
+        generator = self.fixture.configure_test_objectives("EDU_09a", "KN_025", ["egfr"], "direct_lookup")
+        context = self.fixture.context
+        llm = self.fixture.llm
+        wrong = "소변 알부민/크레아티닌 비율(UACR) 검사 결과를 의료진에게 물어보세요."
+        correct = "eGFR 검사 결과의 뜻을 물어보세요. 이전 결과와 비교해 주세요."
+        output = {"sections": [{"module_id": "EDU_09a", "text": wrong, "evidence_ids": ["KN_025"]}]}
+        llm.generate.return_value = json.dumps(output)
+        self.assertEqual(generator.generate(context)["reason"], "confirmed_test_binding_mismatch")
+        output["sections"][0]["text"] = correct
+        llm.generate.return_value = json.dumps(output)
+        draft = generator.generate(context)
+        self.assertEqual(draft["status"], "draft_requires_clinician_review")
+        payload = json.loads(llm.generate.call_args.args[0].splitlines()[-1])
+        self.assertEqual(payload["sections"][0]["evidence"][0]["confirmed_tests"],
+                         [{"code": "egfr", "name": "eGFR 검사"}])
+
+        semantic = Mock()
+        semantic.generate.return_value = json.dumps({
+            "verdict": "supported", "supported_evidence_ids": ["KN_025"],
+            "objective_mentions": {"EDU_09a.KN_025": "이전 결과와 비교해 주세요."},
+        })
+        workflow = EducationGuideReview(generator, semantic_llm=semantic)
+        result = workflow.review(draft, context)
+        self.assertIn('"code": "egfr"', semantic.generate.call_args.args[0])
+        self.assertEqual(result["objective_validation"][0]["outcome"], "inclusion_not_verified")
+
+        semantic.generate.return_value = json.dumps({
+            "verdict": "supported", "supported_evidence_ids": ["KN_025"],
+            "objective_mentions": {"EDU_09a.KN_025": correct},
+        })
+        result = workflow.review(draft, context)
+        self.assertEqual(result["objective_validation"][0]["outcome"], "supported_inclusion")
+
     def test_foreign_citation_and_unconfirmed_clinical_claim_are_blocked(self):
         self.draft["sections"][0]["evidence_ids"] = ["KN_UNKNOWN"]
         self.draft["sections"][1]["text"] = "환자분은 당뇨병이 있습니다. 외래 일정이 예약되었습니다."
