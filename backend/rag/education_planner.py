@@ -179,6 +179,27 @@ def _requirements(applicability):
         yield tuple(applicability["any_of"])
 
 
+
+def _medication_condition(key):
+    return key.startswith(("confirmed_discharge_medication_matches_", "confirmed_discharge_medication_is_",
+                           "confirmed_discharge_acei_", "confirmed_discharge_empagliflozin",
+                           "confirmed_discharge_furosemide"))
+
+
+def _matching_medications(medications, groups, facts):
+    """Apply the same confirmed prescription facts to each actual prescription."""
+    names = {}
+    for row in _records(medications, "name") or ():
+        if row.get("education_applicability_confirmed") is False:
+            continue
+        derived = _conditions({}, {"confirmed_discharge_medications": [row]},
+                              {"confirmed_discharge_medications"})
+        if all(any(facts.get(key) is True and (not _medication_condition(key) or derived.get(key) is True)
+                   for key in group) for group in groups):
+            names.setdefault(_normalized(row["name"]), row["name"].strip())
+    return list(names.values())
+
+
 def _objective_plan(module, knowledge, facts, data):
     definitions = module["v4_knowledge_linkage"]["evidence_objectives"]
     raw_tests = _records(data.get("confirmed_followup_tests"), "code") or ()
@@ -204,9 +225,7 @@ def _objective_plan(module, knowledge, facts, data):
                       *_requirements(link.get("additional_applicability", {}))]
             for group in groups:
                 for key in group:
-                    if key.startswith(("confirmed_discharge_medication_matches_", "confirmed_discharge_medication_is_",
-                                       "confirmed_discharge_acei_", "confirmed_discharge_empagliflozin",
-                                       "confirmed_discharge_furosemide")):
+                    if _medication_condition(key):
                         confirmed[key] = facts.get(key) is True and prescription_facts.get(key) is True
             codes = link.get("confirmed_test_codes_any_of", [])
             if kid == "KN_013":

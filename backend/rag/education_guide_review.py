@@ -117,7 +117,7 @@ class EducationGuideReview:
     def generate(self, context, *, prediction=None):
         return self.review(self.generator.generate(context), context, prediction=prediction)
 
-    def _inspect(self, draft, prepared, clinical, global_constraints, facts):
+    def _inspect(self, draft, prepared, clinical, global_constraints, facts, blueprints=None, omitted=None):
         issues, legacy_views, seen_text = [], {}, set()
         expected = {section["module_id"]: section for section in prepared}
 
@@ -128,7 +128,8 @@ class EducationGuideReview:
             issue("invalid_draft_or_release_state")
         if draft.keys() != {"status", "patient_release_enabled", "confirmed_clinical_plan",
                             "sections", "global_generation_constraints"} | (
-                                {"objective_validation"} if "objective_validation" in draft else set()):
+                                {"objective_validation"} if "objective_validation" in draft else set()) | (
+                                {"composition"} if blueprints is not None else set()):
             issue("unexpected_draft_fields")
         if not _same_json(draft.get("confirmed_clinical_plan"), clinical):
             issue("confirmed_clinical_plan_changed")
@@ -139,7 +140,8 @@ class EducationGuideReview:
             issue("invalid_sections")
             return issues, legacy_views
 
-        visited = set()
+        failures = self._hybrid_failures(draft, blueprints, omitted) if blueprints is not None else set()
+        visited, present = set(), set()
         for section in sections:
             if not isinstance(section, dict) or not isinstance(section.get("module_id"), str):
                 issue("invalid_section")
@@ -159,7 +161,11 @@ class EducationGuideReview:
             if not isinstance(ids, list) or not ids or any(not isinstance(kid, str) for kid in ids):
                 issue("required_citations_missing_or_invalid", mid)
                 continue
-            if not set(trusted["required_evidence_ids"]) <= set(ids):
+            required = set(trusted["required_evidence_ids"])
+            if blueprints is not None:
+                required &= {entry["record"]["knowledge_id"] for entry in blueprints[mid]}
+                required -= {kid for owner, kid in failures if owner == mid}
+            if not required <= set(ids):
                 issue("required_evidence_missing", mid)
             if not set(ids) <= allowed.keys():
                 issue("unsupported_citation", mid)
@@ -168,12 +174,19 @@ class EducationGuideReview:
                 issue("evidence_content_or_source_changed", mid)
             if not _same_json(section.get("generation_constraints"), trusted["generation_constraints"]):
                 issue("module_constraints_changed", mid)
-            if section.keys() != {"module_id", "text", "evidence_ids", "evidence", "generation_constraints"}:
+            expected_fields = {"module_id", "text", "evidence_ids", "evidence", "generation_constraints"}
+            if blueprints is not None:
+                expected_fields.add("components")
+            if section.keys() != expected_fields:
                 issue("unexpected_section_fields", mid)
 
-            model_shape = {"sections": [{"module_id": mid, "text": text, "evidence_ids": ids}]}
             try:
-                self.generator._validated_sections(json.dumps(model_shape), [trusted])
+                if blueprints is not None:
+                    self._check_hybrid_components(section, trusted, blueprints[mid])
+                    present.update((mid, kid) for kid in ids)
+                else:
+                    model_shape = {"sections": [{"module_id": mid, "text": text, "evidence_ids": ids}]}
+                    self.generator._validated_sections(json.dumps(model_shape), [trusted])
             except _Blocked as exc:
                 issue(str(exc), mid)
             if PROHIBITED_INSTRUCTION.search(text):
@@ -210,10 +223,67 @@ class EducationGuideReview:
             if any(warning not in scheduling for warning in report["warnings"]):
                 issue("legacy_rule_warning", mid)
 
-        for mid in expected.keys() - visited:
-            if not expected[mid].get("allow_omission"):
-                issue("required_module_missing", mid)
+        if blueprints is None:
+            for mid in expected.keys() - visited:
+                if not expected[mid].get("allow_omission"):
+                    issue("required_module_missing", mid)
+        else:
+            for mid, entries in blueprints.items():
+                for entry in entries:
+                    record = entry["record"]
+                    key = (mid, record["knowledge_id"])
+                    if key not in present and record["method"] == "direct":
+                        issue("direct_component_missing", mid)
+                    if record["method"] == "rag" and (key in present) == (key in failures):
+                        issue("hybrid_failure_trace_mismatch", mid)
         return issues, legacy_views
+
+
+    def _check_hybrid_components(self, section, trusted, entries):
+        components = section.get("components")
+        if not isinstance(components, list) or len(components) != len(section["evidence_ids"]):
+            raise _Blocked("invalid_hybrid_components")
+        lookup = {entry["record"]["knowledge_id"]: entry for entry in entries}
+        seen = []
+        verified = []
+        for part in components:
+            if not isinstance(part, dict) or part.get("knowledge_id") not in lookup:
+                raise _Blocked("unscoped_hybrid_component")
+            kid = part["knowledge_id"]
+            entry = lookup[kid]
+            body = part.get("body")
+            if not isinstance(body, str) or not body.strip():
+                raise _Blocked("invalid_hybrid_components")
+            expected = (self.generator._component(entry) if entry["record"]["method"] == "direct"
+                        else self.generator._supplement_component(trusted, entry, body))
+            if not _same_json(part, expected):
+                raise _Blocked("hybrid_content_or_binding_changed")
+            seen.append(kid)
+            verified.append(part["text"])
+        if seen != section["evidence_ids"] or "\n".join(verified) != section["text"]:
+            raise _Blocked("hybrid_section_text_changed")
+
+    @staticmethod
+    def _hybrid_failures(draft, blueprints, omitted):
+        composition = draft.get("composition")
+        if not isinstance(composition, dict) or composition.get("mode") != "hybrid":
+            raise _Blocked("invalid_hybrid_composition")
+        if not _same_json(composition.get("omitted_evidence"), omitted):
+            raise _Blocked("hybrid_exclusions_changed")
+        rows = composition.get("failed_evidence")
+        if not isinstance(rows, list):
+            raise _Blocked("invalid_hybrid_failures")
+        possible = {(mid, entry["record"]["knowledge_id"]) for mid, entries in blueprints.items()
+                    for entry in entries if entry["record"]["method"] == "rag"}
+        failures = set()
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("reason"), str) or not row["reason"].strip():
+                raise _Blocked("invalid_hybrid_failures")
+            key = (row.get("module_id"), row.get("knowledge_id"))
+            if key not in possible or key in failures:
+                raise _Blocked("invalid_hybrid_failures")
+            failures.add(key)
+        return failures
 
     @staticmethod
     def _repair_once(draft, issues, legacy_views):
@@ -281,21 +351,38 @@ class EducationGuideReview:
         except Exception:
             return False
 
-    def _semantic(self, draft, objectives=()):
-        if self.semantic_llm is None:
+    def _semantic(self, draft, objectives=(), blueprints=None):
+        hybrid = draft.get("composition", {}).get("mode") == "hybrid"
+        if self.semantic_llm is None and not hybrid:
             return {"status": "not_run", "sections": [], "requires_clinician_review": True}
         checks = []
         for section in draft["sections"]:
             mid = section["module_id"]
-            ids = set(section["evidence_ids"])
+            direct = {part["knowledge_id"]: part["text"] for part in section.get("components", [])
+                      if part["method"] == "direct"}
+            ids = set(section["evidence_ids"]) - direct.keys()
+            if hybrid and not ids:
+                checks.append({"module_id": mid, "verdict": "supported", "supported_evidence_ids": list(direct),
+                               "verified_direct": direct})
+                continue
+            if self.semantic_llm is None:
+                checks.append({"module_id": mid, "verdict": "not_run", "supported_evidence_ids": list(direct),
+                               "verified_direct": direct})
+                continue
+            scoped = {entry["record"]["knowledge_id"]: entry for entry in (blueprints or {}).get(mid, [])}
             evidence = [
-                {"id": item["knowledge_id"], "text": item["text"],
+                {"id": item["knowledge_id"], "text": scoped.get(item["knowledge_id"], {}).get("source", item["text"]),
                  "support_scopes": item["generation_constraints"].get("source_support_scopes", [])}
-                for item in section["evidence"]
+                for item in section["evidence"] if item["knowledge_id"] in ids
             ]
             relevant = {row["objective_id"]: row for row in objectives
                         if row.get("rendered_in") == mid and row["knowledge_id"] in ids}
-            projection = {"id": mid, "patient_specific_text": section["text"], "patient_data": {}}
+            text = ("\n".join(part["text"] for part in section["components"] if part["method"] == "rag")
+                    if hybrid else section["text"])
+            bindings = {kid: {"medications": scoped[kid]["medications"], "tests": scoped[kid]["tests"]}
+                        for kid in ids if kid in scoped and (scoped[kid]["medications"] or scoped[kid]["tests"])}
+            projection = {"id": mid, "patient_specific_text": text,
+                          "patient_data": {"confirmed_scope_by_evidence": bindings} if bindings else {}}
             mentions = None
             try:
                 prompt = make_prompt(projection, evidence)
@@ -322,14 +409,16 @@ class EducationGuideReview:
                     candidate = result["objective_mentions"]
                     if not isinstance(candidate, dict) or any(
                             oid not in relevant or not isinstance(quote, str) or not quote.strip()
-                            or quote not in section["text"] or relevant[oid]["knowledge_id"] not in supported_ids
+                            or quote not in text or relevant[oid]["knowledge_id"] not in supported_ids
                             or not _test_binding_matches(quote, relevant[oid].get("confirmed_tests", []))
                             for oid, quote in candidate.items()):
                         raise ValueError("Invalid objective inclusion assessment")
                     mentions = candidate
             except Exception:
                 verdict, supported_ids, mentions = "evaluation_failed", [], None
-            check = {"module_id": mid, "verdict": verdict, "supported_evidence_ids": supported_ids}
+            check = {"module_id": mid, "verdict": verdict, "supported_evidence_ids": [*direct, *supported_ids]}
+            if hybrid:
+                check["verified_direct"] = direct
             if relevant:
                 check["objective_mentions"] = mentions
             checks.append(check)
@@ -374,6 +463,9 @@ class EducationGuideReview:
                 elif not isinstance(citations, list) or entry["knowledge_id"] not in citations:
                     row.update(content_status="missing", outcome=(
                         "optional_content_omitted" if entry["kind"] == "optional" else "required_content_missing"))
+                elif rules_passed and entry["knowledge_id"] in assessment.get("verified_direct", {}):
+                    row.update(content_status="included", outcome="supported_inclusion",
+                               supporting_excerpt=assessment["verified_direct"][entry["knowledge_id"]])
                 elif (rules_passed and assessment.get("verdict") == "supported"
                       and mentions is not None and entry["objective_id"] in mentions):
                     row.update(content_status="included", outcome="supported_inclusion",
@@ -424,10 +516,14 @@ class EducationGuideReview:
             global_constraints = {"catalog": self.generator.catalog.global_constraints,
                                   "context": context["global_generation_constraints"]}
             facts = context["confirmed_patient_data"].get("facts", {})
-            issues, views = self._inspect(draft, prepared, clinical, global_constraints, facts)
+            hybrid = self.generator._hybrid_enabled()
+            blueprints, omitted = (self.generator._hybrid_sections(prepared, clinical, context, report)
+                                   if hybrid else (None, None))
+            args = (draft, prepared, clinical, global_constraints, facts)
+            issues, views = self._inspect(*args, blueprints, omitted) if hybrid else self._inspect(*args)
             result["rule_validation"]["issues"] = issues
             if issues:
-                if not all(issue["repairable"] for issue in issues):
+                if hybrid or not all(issue["repairable"] for issue in issues):
                     return result
                 result["repair"]["attempts"] = 1
                 candidate = self._repair_once(draft, issues, views)
@@ -448,9 +544,21 @@ class EducationGuideReview:
             return result
 
         result["rule_validation"]["status"] = "checks_passed"
-        result["semantic_validation"] = self._semantic(draft, report) if report else self._semantic(draft)
+        if hybrid:
+            result["semantic_validation"] = self._semantic(draft, report, blueprints)
+        else:
+            result["semantic_validation"] = self._semantic(draft, report) if report else self._semantic(draft)
         result["semantic_validation"]["scope"] = "assistive evidence support review; clinician review required"
-        if result["semantic_validation"]["status"] != "needs_review":
+        missing = set()
+        if hybrid:
+            missing = {(row["module_id"], row["knowledge_id"])
+                       for key in ("omitted_evidence", "failed_evidence") for row in draft["composition"][key]}
+        required_missing = [{"module_id": section["module_id"], "knowledge_id": kid}
+                            for section in prepared for kid in section["required_evidence_ids"]
+                            if (section["module_id"], kid) in missing]
+        if required_missing:
+            result["required_generation_failures"] = required_missing
+        if result["semantic_validation"]["status"] != "needs_review" and not required_missing:
             result["status"] = "draft_requires_clinician_review"
         result["draft"] = deepcopy(draft)
         result["priority_education"] = _priority_education(draft, context, result["semantic_validation"], prediction)

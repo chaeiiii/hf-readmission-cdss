@@ -106,6 +106,42 @@ class EducationGuideReviewTests(unittest.TestCase):
         result = workflow.review(draft, context)
         self.assertEqual(result["objective_validation"][0]["outcome"], "supported_inclusion")
 
+
+    def test_hybrid_review_revalidates_binding_and_does_not_send_direct_prose_for_semantic_review(self):
+        generator = self.fixture.hybrid_medication_context()
+        context = self.fixture.context
+
+        def respond(prompt):
+            row, = json.loads(prompt.splitlines()[-1])["sections"]
+            item, = row["evidence"]
+            return json.dumps({"sections": [{"module_id": row["module_id"], "text": item["text"],
+                                              "evidence_ids": ["SUPPLEMENT"]}]})
+
+        self.fixture.llm.generate.side_effect = respond
+        draft = generator.generate(context)
+        supplement = draft["sections"][0]["components"][1]["text"]
+        semantic = Mock()
+        semantic.generate.return_value = json.dumps({
+            "verdict": "supported", "supported_evidence_ids": ["SUPPLEMENT"],
+            "objective_mentions": {"EDU_02c.SUPPLEMENT": supplement},
+        })
+        reviewer = EducationGuideReview(generator, semantic_llm=semantic)
+        result = reviewer.review(draft, context)
+        self.assertEqual(result["rule_validation"]["status"], "checks_passed")
+        prompt = semantic.generate.call_args.args[0]
+        self.assertNotIn("심장이 너무 빠르게", prompt)
+        self.assertNotIn("디곡신", prompt)
+        self.assertIn('"confirmed_scope_by_evidence"', prompt)
+        outcomes = {row["objective_id"]: row["outcome"] for row in result["objective_validation"]}
+        self.assertEqual(outcomes["EDU_02c.KN_001"], "supported_inclusion")
+        self.assertEqual(outcomes["EDU_02c.SUPPLEMENT"], "supported_inclusion")
+
+        draft["sections"][0]["components"][0]["confirmed_medications"] = ["digoxin"]
+        semantic.generate.reset_mock()
+        result = reviewer.review(draft, context)
+        semantic.generate.assert_not_called()
+        self.assertIn("hybrid_content_or_binding_changed", self.codes(result))
+
     def test_foreign_citation_and_unconfirmed_clinical_claim_are_blocked(self):
         self.draft["sections"][0]["evidence_ids"] = ["KN_UNKNOWN"]
         self.draft["sections"][1]["text"] = "환자분은 당뇨병이 있습니다. 외래 일정이 예약되었습니다."

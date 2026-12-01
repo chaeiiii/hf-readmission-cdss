@@ -6,11 +6,13 @@ import re
 
 if __package__:
     from .education_context_builder import EducationContextBuilder, _review_only
-    from .education_planner import DEFAULT_MODULES, _available_slots, _conditions, _normalized, _objective_plan, _records
+    from .education_planner import (DEFAULT_MODULES, _available_slots, _conditions, _matching_medications,
+                                    _medication_condition, _normalized, _objective_plan, _records, _requirements)
     from .patient_education_retriever import _citations
 else:
     from education_context_builder import EducationContextBuilder, _review_only
-    from education_planner import DEFAULT_MODULES, _available_slots, _conditions, _normalized, _objective_plan, _records
+    from education_planner import (DEFAULT_MODULES, _available_slots, _conditions, _matching_medications,
+                                  _medication_condition, _normalized, _objective_plan, _records, _requirements)
     from patient_education_retriever import _citations
 
 
@@ -43,6 +45,12 @@ TEST_LABELS = {
     "egfr": "eGFR 검사",
     "uacr": "소변 알부민/크레아티닌 비율(UACR) 검사",
     "cmp": "종합대사검사(CMP)",
+    "serum_creatinine": "혈청 크레아티닌 검사",
+    "bun": "BUN 검사",
+    "serum_sodium": "나트륨 검사",
+    "serum_potassium": "칼륨 검사",
+    "serum_albumin": "혈청 알부민 검사",
+    "digoxin_level": "디곡신 혈중 농도 검사",
 }
 TEST_ALIASES = {
     "egfr": r"(?<![a-z])egfr\b|사구체\s*여과율",
@@ -56,6 +64,60 @@ def _test_binding_matches(text, tests):
     return (all(row["name"].casefold() in text.casefold() for row in tests)
             and not any(re.search(TEST_ALIASES[code], text, re.IGNORECASE)
                         for code in ({"egfr", "uacr"} - expected if expected & {"egfr", "uacr"} else ())))
+
+
+
+_MEDICATION_ALIASES = {
+    "acei": r"ACE\s*(?:억제제|inhibitors?)",
+    "arb": r"ARBs?|안지오텐신\s*수용체\s*차단제",
+    "arni": r"ARNI|사쿠비트릴[·/\s]+발사르탄|sacubitril\s*/\s*valsartan",
+    "beta_blocker": r"베타\s*차단제|beta[\s-]*blockers?",
+    "diuretic": r"이뇨제|diuretics?",
+    "mra": r"MRAs?|알도스테론\s*(?:수용체\s*)?길항제",
+    "sglt2i": r"SGLT2(?:\s*(?:억제제|inhibitors?))?",
+    "digoxin": r"디곡신|digoxin",
+    "empagliflozin": r"엠파글리플로진|empagliflozin",
+    "furosemide": r"푸로세미드|furosemide",
+}
+_MEDICATION_TERMS = re.compile(
+    "|".join(f"(?P<{key}>(?<![A-Za-z])(?:{pattern})(?![A-Za-z]))"
+             for key, pattern in _MEDICATION_ALIASES.items()), re.IGNORECASE
+)
+
+
+def _mask_medications(text, drugs, prescriptions):
+    selected = {_normalized(name) for name in drugs}
+    keys = selected | {_normalized(row.get("drug_class")) for row in prescriptions
+                       if _normalized(row["name"]) in selected}
+    for row in prescriptions:
+        if _normalized(row["name"]) in selected:
+            match = _MEDICATION_TERMS.fullmatch(row["name"].strip())
+            if match:
+                keys.add(match.lastgroup)
+
+    def mask(sentence):
+        matches = list(_MEDICATION_TERMS.finditer(sentence))
+        groups = []
+        for match in matches:
+            if groups and re.fullmatch(r"\s*[·,/]\s*", sentence[groups[-1][-1].end():match.start()]):
+                groups[-1].append(match)
+            else:
+                groups.append([match])
+        if any(not any(match.lastgroup in keys for match in group) for group in groups):
+            return ""
+        for group in reversed(groups):
+            sentence = sentence[:group[0].start()] + "이 약" + sentence[group[-1].end():]
+        return sentence
+
+    phrases = [mask(sentence) for sentence in re.split(r"(?<=[.!?。])\s+|\n+", text)]
+    result = " ".join(sentence for sentence in phrases if sentence)
+    for row in sorted(prescriptions, key=lambda row: -len(row["name"])):
+        name = row["name"].strip()
+        if name and _normalized(name) not in selected and re.search(re.escape(name), result, re.IGNORECASE):
+            return ""
+        if name and _normalized(name) in selected:
+            result = re.sub(re.escape(name), "이 약", result, flags=re.IGNORECASE)
+    return result
 
 
 class _Blocked(ValueError):
@@ -78,11 +140,12 @@ def _unique_json_object(pairs):
 
 
 class EducationGuideGenerator:
-    """Call Ollama once for all education prose, then attach code-owned data."""
+    """Assemble trusted direct education and generate scoped supplemental education."""
 
-    def __init__(self, modules_path=DEFAULT_MODULES, *, llm=None):
+    def __init__(self, modules_path=DEFAULT_MODULES, *, llm=None, hybrid=None):
         self.catalog = EducationContextBuilder(modules_path)
         self._llm = llm
+        self._hybrid = hybrid
 
     def _verified_evidence(self, evidence, module_id, *, link=None, facts=None, text_module=None):
         kid = evidence.get("knowledge_id")
@@ -156,7 +219,8 @@ class EducationGuideGenerator:
                 if scope
             ],
         }
-        return {"knowledge_id": kid, "text": text, "sources": deepcopy(cited), "generation_constraints": constraints}
+        return {"knowledge_id": kid, "method": method, "text": text,
+                "sources": deepcopy(cited), "generation_constraints": constraints}
 
 
     def _clinical_plan(self, context, available=(), conflicts=()):
@@ -334,6 +398,8 @@ class EducationGuideGenerator:
 
     def _prepare_generation(self, context, report):
         prepared, clinical = self._prepare(context, report)
+        if self._hybrid_enabled():
+            return prepared, clinical, ""
         global_constraints = {"catalog": self.catalog.global_constraints,
                               "context": context["global_generation_constraints"]}
         prompt = self._prompt(prepared, global_constraints)
@@ -488,7 +554,7 @@ class EducationGuideGenerator:
 
 
     @staticmethod
-    def _prompt(prepared, global_constraints):
+    def _prompt(prepared, global_constraints, *, hybrid=False):
         def unique(values):
             return list({json.dumps(value, sort_keys=True, ensure_ascii=False): value
                          for value in values}.values())
@@ -505,19 +571,36 @@ class EducationGuideGenerator:
                     *(rule for source in constraints["sources"].values() for rule in source),
                     *(row["support_scope"] for row in scoped),
                     *[rule for rule in (extra,) if rule],
+                    *(section["generation_constraints"].values() if hybrid else ()),
                 ])
                 row = {"knowledge_id": item["knowledge_id"], "text": item["text"],
                        "generation_constraints": rules}
                 tests = section.get("test_bindings", {}).get(item["knowledge_id"])
                 if tests:
                     row["confirmed_tests"] = tests
+                if item.get("scoped_medications"):
+                    row["confirmed_medications"] = item["scoped_medications"]
                 rows.append(row)
             sections.append({
                 "module_id": section["module_id"], "evidence": rows,
                 "required_evidence_ids": section["required_evidence_ids"],
-                "generation_constraints": unique(section["generation_constraints"].values()),
+                "generation_constraints": [] if hybrid else unique(section["generation_constraints"].values()),
             })
         instructions = INSTRUCTIONS
+        common_rules = []
+        if hybrid:
+            rows = [item for section in sections for item in section["evidence"]]
+            shared = [rule for rule in rows[0]["generation_constraints"]
+                      if all(rule in row["generation_constraints"] for row in rows[1:])] if len(rows) > 1 else []
+            for row in rows:
+                row["generation_constraints"] = [rule for rule in row["generation_constraints"] if rule not in shared]
+            common_rules = shared
+            instructions += (
+                "These are supplemental passages only. If confirmed_medications is present, "
+                "select a literal complete explanatory passage from the evidence text, using its masked drug wording. "
+                "Never insert a drug name; the system supplies the confirmed labels. "
+                "If a safe passage is unavailable, omit that entry. Follow the common evidence rules.\n"
+            )
         if any(section.get("test_bindings") for section in prepared):
             instructions += "Use each named confirmed test exactly as supplied for its evidence. Do not add other tests.\n"
         if any(section.get("allow_omission") for section in prepared):
@@ -526,8 +609,211 @@ class EducationGuideGenerator:
         return instructions + "\n" + json.dumps({
             "sections": sections,
             "global_generation_constraints": unique(
-                rule for rules in global_constraints.values() for rule in rules),
+                [*(rule for rules in global_constraints.values() for rule in rules), *common_rules]),
         }, ensure_ascii=False, separators=(",", ":"))
+
+
+    def _hybrid_enabled(self):
+        override = getattr(self, "_hybrid", None)
+        return (self.catalog.instruction_policy.get("assembly") == "independent_of_evidence"
+                if override is None else override)
+
+    def _hybrid_sections(self, prepared, clinical, context, report):
+        medications = clinical["discharge_medications"] or []
+        data = dict(context["confirmed_patient_data"]["slots"])
+        data.update(clinical["other_confirmed_instructions"])
+        data.update({MEDICATION_SLOT: medications, TEST_SLOT: clinical["followup_tests"]})
+        facts = _conditions(context["confirmed_patient_data"].get("facts", {}), data,
+                            _available_slots(data, self.catalog.slots))
+        blueprints, exclusions = {}, []
+        for section in prepared:
+            mid = section["module_id"]
+            required = set(section["required_evidence_ids"])
+            items = []
+            for record in section["evidence"]:
+                kid = record["knowledge_id"]
+                item = self.catalog.knowledge[kid]
+                groups = list(_requirements(item["applicability"]))
+                definitions = self.catalog.modules[mid].get("v4_knowledge_linkage", {}).get("evidence_objectives", [])
+                mode = "direct_lookup" if record["method"] == "direct" else "rag_detail"
+                matching_links = [link for objective in definitions for link in objective["candidates"]
+                                  if link["knowledge_id"] == kid and link.get("lookup_mode") == mode]
+                groups_for_links = [groups + list(_requirements(link.get("additional_applicability", {})))
+                                    for link in matching_links] or [groups]
+
+                medication_scoped = (mid == "EDU_02c" or bool(item.get("medication_education_topic"))
+                                     or any(_medication_condition(key) for group in groups for key in group))
+                drugs = list(dict.fromkeys(
+                    name for rules in groups_for_links for name in _matching_medications(medications, rules, facts)
+                )) if medication_scoped and facts.get(MEDICATION_SLOT) is True else []
+                if medication_scoped and not drugs:
+                    exclusions.append({"module_id": mid, "knowledge_id": kid, "reason": "no_confirmed_medication_match"})
+                    continue
+                items.append((record, drugs, medication_scoped))
+
+            role_evidence = {}
+            for record, drugs, _ in items:
+                kid = record["knowledge_id"]
+                topic = self.catalog.knowledge[kid].get("medication_education_topic") or ""
+                if record["method"] == "direct" and kid in required and topic.endswith("_purpose"):
+                    role_evidence[kid] = {_normalized(name) for name in drugs}
+            covered = set().union(*role_evidence.values())
+            direct = [(record, {_normalized(name) for name in drugs}) for record, drugs, _ in items
+                      if record["method"] == "direct"]
+            blueprints[mid] = []
+            for record, drugs, medication_scoped in items:
+                kid = record["knowledge_id"]
+                topic = self.catalog.knowledge[kid].get("medication_education_topic")
+                if (record["method"] == "rag" and kid not in required and topic == "medication_overview"
+                        and drugs and {_normalized(name) for name in drugs} <= covered):
+                    exclusions.append({"module_id": mid, "knowledge_id": kid,
+                                       "reason": "medication_roles_already_covered",
+                                       "covered_by_evidence_ids": sorted(role_evidence)})
+                    continue
+                if record["method"] == "rag" and kid not in required:
+                    scope = {_normalized(name) for name in drugs}
+                    redundant = [item["knowledge_id"] for item, names in direct
+                                 if scope == names and " ".join(item["text"].split()).casefold()
+                                 == " ".join(record["text"].split()).casefold()]
+                    if redundant:
+                        exclusions.append({"module_id": mid, "knowledge_id": kid,
+                                           "reason": "direct_content_already_covered",
+                                           "covered_by_evidence_ids": redundant})
+                        continue
+                tests = section.get("test_bindings", {}).get(kid, [])
+                if record["method"] == "direct" and not tests:
+                    codes = dict.fromkeys(code for row in report
+                                        if row.get("rendered_in") == mid and row.get("knowledge_id") == kid
+                                        and row["evidence_status"] == "satisfied"
+                                        for code in row.get("confirmed_test_codes", []))
+                    tests = [{"code": code, "name": TEST_LABELS[code]} for code in codes if code in TEST_LABELS]
+                source = _mask_medications(record["text"], drugs, medications) if medication_scoped else record["text"]
+                if record["method"] == "rag" and not source.strip():
+                    exclusions.append({"module_id": mid, "knowledge_id": kid, "reason": "no_scoped_source_text"})
+                    continue
+                entry = {"record": record, "medications": drugs, "tests": tests,
+                         "source": source, "medication_scoped": medication_scoped, "required": kid in required}
+                blueprints[mid].append(entry)
+        return blueprints, exclusions
+
+    @staticmethod
+    def _component(entry, text=None):
+        record = entry["record"]
+        if record["method"] == "direct":
+            text = record["text"].strip()
+        labels = [*entry["medications"], *(test["name"] for test in entry["tests"]
+                                          if test["name"].casefold() not in text.casefold())]
+        prefix = ", ".join(labels)
+        return {"knowledge_id": record["knowledge_id"], "method": record["method"],
+                "confirmed_medications": entry["medications"], "confirmed_tests": entry["tests"],
+                "text": f"{prefix} — {text}" if prefix else text, "body": text}
+
+    @staticmethod
+    def _supplement(section, entry):
+        record = entry["record"]
+        kid = record["knowledge_id"]
+        projected = dict(record, text=entry["source"], scoped_medications=entry["medications"])
+        return {"module_id": f"{section['module_id']}.{kid}", "evidence": [projected],
+                "required_evidence_ids": [kid], "allow_omission": True,
+                "test_bindings": {kid: entry["tests"]},
+                "generation_constraints": section["generation_constraints"]}
+
+    def _hybrid_batches(self, prepared, blueprints, constraints):
+        by_module = []
+        for section in prepared:
+            mid = section["module_id"]
+            rows = [self._supplement(section, entry) for entry in blueprints[mid] if entry["record"]["method"] == "rag"]
+            if rows:
+                by_module.append(rows)
+        rows = [row for batch in by_module for row in batch]
+        return [rows] if rows and len(self._prompt(rows, constraints, hybrid=True).encode("utf-8")) <= MAX_PROMPT_BYTES else by_module
+
+    def _supplement_component(self, section, entry, text):
+        projected = self._supplement(section, entry)
+        kid = entry["record"]["knowledge_id"]
+        if entry["medication_scoped"]:
+            # For medication-scoped prose the model selects a literal passage after
+            # out-of-scope name/class masking. New drug mentions cannot be invented.
+            sentences = re.split(r"(?<=[.!?。])\s+|\n+", entry["source"])
+            if len(text.split()) < 2 or text not in sentences:
+                raise _Blocked("medication_text_outside_scoped_evidence")
+        elif _MEDICATION_TERMS.search(text):
+            raise _Blocked("unbound_medication_mention")
+        self._validated_sections(json.dumps({"sections": [{"module_id": projected["module_id"],
+                                                          "text": text, "evidence_ids": [kid]}]}), [projected])
+        return self._component(entry, text)
+
+    def _generate_hybrid(self, prepared, clinical, context, report, constraints):
+        blueprints, exclusions = self._hybrid_sections(prepared, clinical, context, report)
+        sections_by_id = {section["module_id"]: section for section in prepared}
+        entries = {f"{mid}.{entry['record']['knowledge_id']}": (mid, entry)
+                   for mid, items in blueprints.items() for entry in items}
+        selected, failures = {}, []
+        for batch in self._hybrid_batches(prepared, blueprints, constraints):
+            prompt = self._prompt(batch, constraints, hybrid=True)
+            if len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
+                failures.extend({"module_id": entries[row["module_id"]][0],
+                                 "knowledge_id": row["required_evidence_ids"][0],
+                                 "reason": "prompt_context_budget_exceeded"} for row in batch)
+                continue
+            reason = None
+            try:
+                raw = self._generate_text(prompt)
+            except Exception:
+                reason = "llm_call_failed"
+            else:
+                try:
+                    payload = json.loads(raw, object_pairs_hook=_unique_json_object)
+                    if not isinstance(payload, dict) or payload.keys() != {"sections"} or not isinstance(payload["sections"], list):
+                        raise ValueError("Invalid supplemental envelope")
+                    slots = {row["module_id"] for row in batch}
+                    returned = {}
+                    for row in payload["sections"]:
+                        if (not isinstance(row, dict) or not isinstance(row.get("module_id"), str)
+                                or row["module_id"] not in slots or row["module_id"] in returned):
+                            raise ValueError("Invalid supplemental section ID")
+                        returned[row["module_id"]] = row
+                except (TypeError, ValueError):
+                    reason = "invalid_model_output"
+            if reason:
+                failures.extend({"module_id": entries[row["module_id"]][0],
+                                 "knowledge_id": row["required_evidence_ids"][0], "reason": reason} for row in batch)
+                continue
+            for row in batch:
+                slot = row["module_id"]
+                mid, entry = entries[slot]
+                kid = entry["record"]["knowledge_id"]
+                if slot in returned:
+                    try:
+                        parsed, = self._validated_sections(json.dumps({"sections": [returned[slot]]}), [row])
+                        selected[slot] = self._supplement_component(sections_by_id[mid], entry, parsed["text"])
+                        continue
+                    except _Blocked as exc:
+                        failure = str(exc)
+                else:
+                    failure = "model_omitted_supplement"
+                failures.append({"module_id": mid, "knowledge_id": kid, "reason": failure})
+
+        result = []
+        for section in prepared:
+            mid = section["module_id"]
+            records, components = [], []
+            for entry in blueprints[mid]:
+                record = entry["record"]
+                part = (self._component(entry) if record["method"] == "direct"
+                        else selected.get(f"{mid}.{record['knowledge_id']}"))
+                if part is not None:
+                    records.append(record)
+                    components.append(part)
+            if components:
+                result.append({"module_id": mid, "text": "\n".join(row["text"] for row in components),
+                               "evidence_ids": [row["knowledge_id"] for row in records],
+                               "evidence": deepcopy(records), "components": components,
+                               "generation_constraints": deepcopy(section["generation_constraints"])})
+        return {"status": "draft_requires_clinician_review", "patient_release_enabled": False,
+                "confirmed_clinical_plan": clinical, "sections": result,
+                "global_generation_constraints": constraints, "objective_validation": report,
+                "composition": {"mode": "hybrid", "omitted_evidence": exclusions, "failed_evidence": failures}}
 
     def generate(self, context):
         """Return protected instructions even when the teaching prose cannot be generated."""
@@ -561,6 +847,8 @@ class EducationGuideGenerator:
             return blocked("invalid_context")
         global_constraints = {"catalog": deepcopy(self.catalog.global_constraints),
                               "context": deepcopy(context["global_generation_constraints"])}
+        if self._hybrid_enabled():
+            return self._generate_hybrid(prepared, clinical, context, objective_report, global_constraints)
         result = {"status": "draft_requires_clinician_review", "patient_release_enabled": False,
                   "confirmed_clinical_plan": clinical, "sections": [],
                   "global_generation_constraints": global_constraints}

@@ -69,7 +69,7 @@ class EducationGuideGeneratorTests(unittest.TestCase):
         self.path.write_text(json.dumps(self.catalog, ensure_ascii=False), encoding="utf-8")
 
     def generate(self):
-        return EducationGuideGenerator(self.path, llm=self.llm).generate(self.context)
+        return EducationGuideGenerator(self.path, llm=self.llm, hybrid=False).generate(self.context)
 
 
     def configure_objectives(self, supplement_mode="rag_detail"):
@@ -99,7 +99,7 @@ class EducationGuideGeneratorTests(unittest.TestCase):
             plan, {"confirmed_heart_failure": True}, dict(CLINICAL, confirmed_diet_instructions="Test diet")
         )
         self.llm.generate.return_value = json.dumps({"sections": self.output["sections"][:1]})
-        return EducationGuideGenerator(self.path, llm=self.llm)
+        return EducationGuideGenerator(self.path, llm=self.llm, hybrid=False)
 
     def test_objective_direct_override_shared_once_and_optional_failure_does_not_block(self):
         gen = self.configure_objectives()
@@ -172,7 +172,7 @@ class EducationGuideGeneratorTests(unittest.TestCase):
         self.context = EducationContextBuilder(self.path).build(
             plan, {"confirmed_heart_failure": True, "confirmed_ckd": True},
             {"confirmed_followup_tests": [{"code": code} for code in codes]})
-        return EducationGuideGenerator(self.path, llm=self.llm)
+        return EducationGuideGenerator(self.path, llm=self.llm, hybrid=False)
 
     def test_confirmed_cmp_and_unsupported_test_report_unmet_until_evidence_is_acquired(self):
         generator = self.configure_test_objectives("EDU_08c", "KN_065", ["cmp", "ecg"], "rag_detail")
@@ -265,6 +265,122 @@ class EducationGuideGeneratorTests(unittest.TestCase):
         self.assertEqual(result["reason"], "missing_model_section")
         self.assertEqual([row["content_status"] for row in result["objective_validation"]],
                          ["missing", "missing", "not_generated"])
+
+
+    def hybrid_medication_context(self, names=("carvedilol",)):
+        mid = "EDU_02c"
+        target = module(mid)
+        rows = [
+            ("KN_001", "direct_lookup", "beta_blocker_purpose",
+             "confirmed_discharge_medication_matches_beta_blocker", "심장이 너무 빠르게 뛰지 않도록 돕습니다."),
+            ("OVERVIEW", "rag_detail", "medication_overview", None, "심부전 약은 역할이 서로 다릅니다."),
+            ("SUPPLEMENT", "rag_detail", "slow_pulse",
+             "confirmed_discharge_medication_matches_beta_blocker_or_digoxin",
+             "베타차단제·디곡신 복용 중 어지러움이 나타날 수 있습니다."),
+        ]
+        self.catalog["modules"] = [target]
+        self.catalog["knowledge_items"] = []
+        target["v4_knowledge_linkage"] = {"evidence_objectives": []}
+        for kid, mode, topic, condition, text in rows:
+            item = dict(knowledge("KN_001", mid), id=kid, intended_use_after_approval=mode,
+                        medication_education_topic=topic,
+                        candidate_patient_education_text=text if mode == "direct_lookup" else None,
+                        candidate_knowledge_summary_ko=text, deduplication={"canonical_render_key": kid})
+            if condition:
+                item["applicability"]["all_of"].append(condition)
+            item["limitations"] = ["SHARED_RESTRICTION", f"SPECIFIC_{kid}"]
+            self.catalog["knowledge_items"].append(item)
+            target["v4_knowledge_linkage"]["evidence_objectives"].append({
+                "objective_id": f"{mid}.{kid}", "kind": "fixed_required" if mode == "direct_lookup" else "optional",
+                "candidates": [{"knowledge_id": kid, "lookup_mode": mode}],
+            })
+        self.catalog["education_objective_policy"] = {"confirmed_instructions": {
+            "assembly": "independent_of_evidence", "data_keys": ["confirmed_discharge_medications"],
+        }}
+        self.write_catalog()
+        plan = {"status": "synthetic_approved", "runtime_use_enabled": True, "direct_lookup_enabled": True,
+                "rag_search_enabled": True, "selected": [dict(selected(mid), rag_allowed_by_module_policy=True)]}
+        meds = [{"name": name, "formulation": "tablet",
+                 "drug_class": "beta_blocker" if name == "carvedilol" else "diuretic"} for name in names]
+        builder = EducationContextBuilder(self.path)
+
+        def acquire(_plan, _selected, _mid, _facts, _needs, _query, found, _rejected, approved_rows):
+            row, = approved_rows.values()
+            item = builder._evidence(row, row["candidate_knowledge_summary_ko"], "rag")
+            item["chunk_id"] = "SYN_" + item["knowledge_id"]
+            found.append(item)
+            return "matched"
+
+        queries = {mid: [{"objective_id": f"{mid}.{kid}", "query": "Synthetic detail"}
+                         for kid in ("OVERVIEW", "SUPPLEMENT")]}
+        with patch.object(builder, "_search_rag", side_effect=acquire):
+            self.context = builder.build(plan, {"confirmed_heart_failure": True},
+                                         {"confirmed_discharge_medications": meds}, queries=queries)
+        return EducationGuideGenerator(self.path, llm=self.llm)
+
+    def test_hybrid_prompts_only_bound_supplement_and_keeps_code_owned_medication_role(self):
+        generator = self.hybrid_medication_context()
+        def respond(prompt):
+            payload = json.loads(prompt.splitlines()[-1])
+            row, = payload["sections"]
+            item, = row["evidence"]
+            self.assertEqual(item["confirmed_medications"], ["carvedilol"])
+            self.assertNotIn("디곡신", prompt)
+            self.assertNotIn("심장이 너무 빠르게", prompt)
+            return json.dumps({"sections": [{"module_id": row["module_id"], "text": item["text"],
+                                              "evidence_ids": ["SUPPLEMENT"]}]})
+        self.llm.generate.side_effect = respond
+        draft = generator.generate(self.context)
+        section, = draft["sections"]
+        self.assertEqual(section["evidence_ids"], ["KN_001", "SUPPLEMENT"])
+        self.assertEqual([part["method"] for part in section["components"]], ["direct", "rag"])
+        self.assertTrue(all(part["confirmed_medications"] == ["carvedilol"] for part in section["components"]))
+        exclusion, = draft["composition"]["omitted_evidence"]
+        self.assertEqual((exclusion["knowledge_id"], exclusion["covered_by_evidence_ids"]),
+                         ("OVERVIEW", ["KN_001"]))
+
+    def test_hybrid_keeps_overview_when_roles_are_not_fully_covered_and_compacts_only_common_rules(self):
+        generator = self.hybrid_medication_context(("carvedilol", "furosemide"))
+        self.llm.generate.return_value = '{"sections":[]}'
+        draft = generator.generate(self.context)
+        payload = json.loads(self.llm.generate.call_args.args[0].splitlines()[-1])
+        parts = {row["evidence"][0]["knowledge_id"]: row["evidence"][0] for row in payload["sections"]}
+        self.assertEqual(set(parts), {"OVERVIEW", "SUPPLEMENT"})
+        self.assertEqual(parts["SUPPLEMENT"]["confirmed_medications"], ["carvedilol"])
+        self.assertIn("SHARED_RESTRICTION", payload["global_generation_constraints"])
+        self.assertEqual(parts["SUPPLEMENT"]["generation_constraints"], ["SPECIFIC_SUPPLEMENT"])
+        self.assertEqual(parts["OVERVIEW"]["generation_constraints"], ["SPECIFIC_OVERVIEW"])
+        self.assertEqual(draft["composition"]["omitted_evidence"], [])
+
+    def test_hybrid_rejects_unprescribed_generated_name_and_keeps_direct_on_model_failure(self):
+        generator = self.hybrid_medication_context()
+        self.llm.generate.return_value = json.dumps({"sections": [{
+            "module_id": "EDU_02c.SUPPLEMENT", "text": "디곡신 복용 중 어지러움이 나타날 수 있습니다.",
+            "evidence_ids": ["SUPPLEMENT"],
+        }]})
+        for fail, reason in ((None, "medication_text_outside_scoped_evidence"), (RuntimeError("test"), "llm_call_failed")):
+            self.llm.generate.side_effect = fail
+            draft = generator.generate(self.context)
+            self.assertEqual(draft["sections"][0]["evidence_ids"], ["KN_001"])
+            self.assertEqual(draft["composition"]["failed_evidence"][0]["reason"], reason)
+            self.assertEqual(draft["confirmed_clinical_plan"]["discharge_medications"][0]["name"], "carvedilol")
+
+    def test_hybrid_falls_back_to_module_batches_without_dividing_evidence(self):
+        generator = self.hybrid_medication_context(("carvedilol", "furosemide"))
+        prepared, clinical = generator._prepare(self.context)
+        first, = prepared
+        second = dict(first, module_id="EDU_10a")
+        report = []
+        blueprints, _ = generator._hybrid_sections([first], clinical, self.context, report)
+        entries = blueprints["EDU_02c"]
+        blueprints["EDU_10a"] = entries
+        constraints = {"catalog": [], "context": []}
+        batches = [[generator._supplement(section, entry) for entry in entries if entry["record"]["method"] == "rag"]
+                   for section in (first, second)]
+        limit = max(len(generator._prompt(parts, constraints, hybrid=True).encode("utf-8")) for parts in batches)
+        with patch("education_guide_generator.MAX_PROMPT_BYTES", limit):
+            result = generator._hybrid_batches([first, second], blueprints, constraints)
+        self.assertEqual(result, batches)
 
     def test_one_call_preserves_order_ids_sources_and_code_owned_clinical_fields(self):
         result = self.generate()
