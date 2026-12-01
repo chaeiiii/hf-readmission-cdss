@@ -1,0 +1,135 @@
+"""Compare management groups on the same DEMO-001 data with synthetic verified text."""
+
+from copy import deepcopy
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock
+
+from education_context_builder import EducationContextBuilder
+from education_evidence_planner import CASE_DIR, EducationEvidencePlanner, _shap_topics
+from education_guide_generator import EducationGuideGenerator
+from education_guide_review import EducationGuideReview
+import test_education_guide_generator as fixtures
+
+
+TOPICS = {
+    "EDU_01a": ("KN_SYN_HF", "퇴원 후에도 심부전 관리를 계속하세요."),
+    "EDU_09a": ("KN_SYN_RENAL", "콩팥 기능 검사의 결과를 의료진과 함께 확인하세요."),
+    "EDU_SHARED_LAB_01": ("KN_SYN_LAB", "신장기능과 전해질 검사 결과가 무엇을 뜻하는지 의료진에게 물어보세요."),
+}
+
+
+class EducationPriorityTests(unittest.TestCase):
+    def setUp(self):
+        self.planner = EducationEvidencePlanner()
+        self.planning, self.facts, self.data = self.planner.plan_fixture(extended=True)
+        self.standard = json.loads((CASE_DIR / "DEMO-001_prediction_response.json").read_text(encoding="utf-8-sig"))
+        self.intensive = dict(self.standard, management_group="집중관리군")
+
+    def build_synthetic_review(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "synthetic_catalog.json"
+        modules = [fixtures.module(mid) for mid in TOPICS]
+        modules.append(fixtures.module("EDU_08a", ["confirmed_followup_appointments", "confirmed_followup_tests"]))
+        items = [dict(fixtures.knowledge("KN_001", mid), id=kid,
+                      candidate_patient_education_text=text, deduplication={"canonical_render_key": kid})
+                 for mid, (kid, text) in TOPICS.items()]
+        document = dict(fixtures.APPROVED, version="v4", global_generation_constraints=[],
+                        modules=modules, knowledge_items=items, source_registry=[
+                            dict(fixtures.APPROVED, id="SYN", document="Synthetic test evidence")
+                        ])
+        path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+        selected = []
+        for row in self.planning["education_plan"]["selected"]:
+            mid = row["module_id"]
+            if mid in TOPICS:
+                selected.append(dict(row, direct_candidate_ids=[TOPICS[mid][0]], rag_candidate_ids=[]))
+            elif mid == "EDU_08a":
+                selected.append(row)
+        plan = dict(self.planning["education_plan"], selected=selected, status="synthetic_approved",
+                    runtime_use_enabled=True, direct_lookup_enabled=True)
+        context = EducationContextBuilder(path).build(
+            plan, self.facts, self.data, required_evidence={mid: [kid] for mid, (kid, _) in TOPICS.items()})
+        llm = Mock(spec=["generate"])
+        llm.generate.return_value = json.dumps({"sections": [
+            {"module_id": mid, "text": text, "evidence_ids": [kid]} for mid, (kid, text) in TOPICS.items()
+        ]}, ensure_ascii=False)
+        generator = EducationGuideGenerator(path, llm=llm)
+        return context, generator, llm
+
+    def test_same_demo_selection_and_unapproved_pipeline_stays_blocked(self):
+        self.assertEqual(len(self.planner.planner.modules), 27)
+        self.assertEqual({parent for module in self.planner.planner.modules for parent in module["parent_education_ids"]},
+                         {f"EDU_{i:02d}" for i in range(1, 12)})
+        standard = self.planner.plan(self.facts, self.data, shap_top_features=_shap_topics(self.standard))
+        intensive = self.planner.plan(self.facts, self.data, shap_top_features=_shap_topics(self.intensive))
+        self.assertEqual(standard, intensive)
+        self.assertEqual(len(standard["education_plan"]["selected"]), 21)
+        context = self.planner.build_context(self.planning, self.facts, self.data)
+        llm = Mock(spec=["generate"])
+        review = EducationGuideReview(EducationGuideGenerator(llm=llm))
+        for prediction in (self.standard, self.intensive):
+            result = review.generate(context, prediction=prediction)
+            self.assertFalse(result["patient_release_enabled"])
+            self.assertEqual(result["priority_education"], [])
+            self.assertIsNone(result["draft"])
+        llm.generate.assert_not_called()
+
+    def test_intensive_priorities_reuse_verified_copy_without_additional_calls(self):
+        context, generator, llm = self.build_synthetic_review()
+        semantic = Mock(spec=["generate"])
+        def support(prompt):
+            kid = next(kid for kid, _ in TOPICS.values() if kid in prompt)
+            return json.dumps({"verdict": "supported", "supported_evidence_ids": [kid]})
+        semantic.generate.side_effect = support
+        workflow = EducationGuideReview(generator, semantic_llm=semantic)
+        standard = workflow.generate(context, prediction=self.standard)
+        self.assertEqual((llm.generate.call_count, semantic.generate.call_count), (1, 3))
+        intensive = workflow.generate(context, prediction=self.intensive)
+        self.assertEqual((llm.generate.call_count, semantic.generate.call_count), (2, 6))
+        self.assertEqual(standard["priority_education"], [])
+        self.assertEqual([row["module_id"] for row in intensive["priority_education"]],
+                         ["EDU_SHARED_LAB_01", "EDU_09a"])
+        self.assertEqual(standard["draft"], intensive["draft"])
+        for row in intensive["priority_education"]:
+            kid, text = TOPICS[row["module_id"]]
+            self.assertEqual(row, {"module_id": row["module_id"], "text": text, "evidence_ids": [kid]})
+        output = json.dumps(intensive, ensure_ascii=False)
+        prompt = llm.generate.call_args.args[0]
+        for text in ("readmission_probability", "shap_value_pp", "sodium_first", "bun_first",
+                     str(self.standard["readmission_probability"]),
+                     str(self.standard["top_features"][0]["shap_value_pp"])):
+            self.assertNotIn(text, output)
+            self.assertNotIn(text, prompt)
+        self.assertFalse(intensive["patient_release_enabled"])
+
+    def test_unverified_or_nonpositive_features_receive_no_priority(self):
+        context, generator, _ = self.build_synthetic_review()
+        draft = generator.generate(context)
+        self.assertEqual(EducationGuideReview(generator).review(draft, context, prediction=self.intensive)
+                         ["priority_education"], [])
+        semantic = Mock(spec=["generate"])
+        semantic.generate.return_value = json.dumps({"verdict": "not_supported", "supported_evidence_ids": []})
+        workflow = EducationGuideReview(generator, semantic_llm=semantic)
+        self.assertEqual(workflow.review(draft, context, prediction=self.intensive)["priority_education"], [])
+        negative = deepcopy(self.intensive)
+        negative["top_features"] = [
+            {"feature": "sodium_first", "direction": "decrease", "shap_value_pp": -1},
+            {"feature": "bun_first", "direction": "increase", "shap_value_pp": 0},
+            {"feature": "creatinine_last", "direction": "increase", "shap_value_pp": float("inf")},
+            {"feature": "potassium_last", "direction": "increase", "shap_value_pp": True},
+        ]
+        def support(prompt):
+            kid = next(kid for kid, _ in TOPICS.values() if kid in prompt)
+            return json.dumps({"verdict": "supported", "supported_evidence_ids": [kid]})
+        semantic.generate.side_effect = support
+        result = workflow.review(draft, context, prediction=negative)
+        self.assertEqual(result["semantic_validation"]["status"], "assisted_support")
+        self.assertEqual(result["priority_education"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

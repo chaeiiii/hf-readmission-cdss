@@ -203,6 +203,43 @@ class ContextBuilderTests(unittest.TestCase):
         self.assertEqual([call.kwargs["top_k"] for call in search.call_args_list], [1])
         self.assertEqual(list(result["evidence"]), ["KN_002"])
 
+    def test_topical_search_merges_hits_without_leaking_required_ids_to_search(self):
+        self.add_candidates()
+        plan, builder = self.components()
+        queries = {MID: [
+            {"topic": "direct", "query": "no search", "required_evidence_ids": ["KN_001"]},
+            {"topic": "purpose", "query": "first", "required_evidence_ids": ["KN_002"]},
+            {"topic": "safety", "query": "second", "required_evidence_ids": ["KN_003"]},
+            {"topic": "reuse", "query": "no duplicate search", "required_evidence_ids": ["KN_003"]},
+            {"topic": "missing", "query": "not in top two", "required_evidence_ids": ["KN_004"]},
+        ]}
+        with patch.object(self.retriever, "_encode_query", return_value=[[1, 0]]):
+            with patch.object(self.retriever, "search", wraps=self.retriever.search) as search:
+                result = builder.build(plan, FACTS, DATA, queries=queries,
+                                       required_evidence={MID: ["KN_001", "KN_002", "KN_003", "KN_004"]})
+        self.assertEqual([(call.args[2], call.kwargs["top_k"]) for call in search.call_args_list],
+                         [("first", 1), ("second", 1), ("second", 2), ("not in top two", 1), ("not in top two", 2)])
+        for call in search.call_args_list:
+            self.assertEqual(call.args[0]["selected"][0]["rag_candidate_ids"], ["KN_002", "KN_003", "KN_004"])
+            self.assertNotIn("required_evidence_ids", call.kwargs)
+        section = self.section(result)
+        self.assertEqual(section["rag_status"], "required_evidence_unmet")
+        self.assertEqual(section["evidence_keys"], ["KN_001", "KN_002", "KN_003"])
+        self.assertEqual(section["missing_evidence_ids"], ["KN_004"])
+        self.assertEqual([topic["status"] for topic in section["topic_searches"]],
+                         ["direct_lookup_sufficient", "matched", "matched", "already_covered", "no_verified_search_hits"])
+
+    def test_unapproved_topic_is_withheld_without_searching_other_approved_candidates(self):
+        self.add_candidates()
+        self.catalog["knowledge_items"][-1]["runtime_use_enabled"] = False
+        plan, builder = self.components()
+        queries = {MID: [{"topic": "withheld", "query": "unused", "required_evidence_ids": ["KN_004"]}]}
+        with patch.object(self.retriever, "search") as search:
+            result = builder.build(plan, FACTS, DATA, queries=queries, required_evidence={MID: ["KN_004"]})
+        search.assert_not_called()
+        self.assertEqual(self.section(result)["topic_searches"][0]["status"], "no_approved_required_evidence")
+        self.assertEqual(self.section(result)["missing_evidence_ids"], ["KN_004"])
+
 
 if __name__ == "__main__":
     unittest.main()
