@@ -3,16 +3,19 @@
 from copy import deepcopy
 import json
 import re
+from time import perf_counter
 
 if __package__:
     from .education_context_builder import EducationContextBuilder, _review_only
     from .education_planner import (DEFAULT_MODULES, _available_slots, _conditions, _matching_medications,
                                     _medication_condition, _normalized, _objective_plan, _records, _requirements)
+    from .llm_client import ContextBudget, DEFAULT_CONTEXT_BUDGET, OllamaClient, OllamaGenerationError
     from .patient_education_retriever import _citations
 else:
     from education_context_builder import EducationContextBuilder, _review_only
     from education_planner import (DEFAULT_MODULES, _available_slots, _conditions, _matching_medications,
                                   _medication_condition, _normalized, _objective_plan, _records, _requirements)
+    from llm_client import ContextBudget, DEFAULT_CONTEXT_BUDGET, OllamaClient, OllamaGenerationError
     from patient_education_retriever import _citations
 
 
@@ -20,9 +23,6 @@ MEDICATION_SLOT = "confirmed_discharge_medications"
 APPOINTMENT_SLOT = "confirmed_followup_appointments"
 TEST_SLOT = "confirmed_followup_tests"
 CODE_ONLY_MODULES = {"EDU_02b", "EDU_08a"}
-# Reserve the full Ollama completion allowance plus room for chat framing.
-# Bytes are a conservative sizing proxy, not a Gemma tokenizer measurement.
-MAX_PROMPT_BYTES = 8192 - 4096 - 512
 MEDICATION_CHANGE = re.compile(
     r"(?:약(?:을|는)?\s*(?:늘리|줄이|바꾸)세요|"
     r"(?:추가\s*복용|복용\s*(?:시작|중단|재개)|증량|감량)\s*(?:하세요|하십시오|해 주세요))"
@@ -403,7 +403,7 @@ class EducationGuideGenerator:
         global_constraints = {"catalog": self.catalog.global_constraints,
                               "context": context["global_generation_constraints"]}
         prompt = self._prompt(prepared, global_constraints)
-        if len(prompt.encode("utf-8")) <= MAX_PROMPT_BYTES:
+        if self._context_budget().fits(prompt):
             return prepared, clinical, prompt
 
         # Only classified supplemental evidence may be removed. Legacy or mandatory content is kept whole.
@@ -501,14 +501,20 @@ class EducationGuideGenerator:
             raise _Blocked("invalid_context")
         return prepared, clinical
 
-    def _generate_text(self, prompt):
+    def _context_budget(self):
+        budget = getattr(self._llm, "context_budget", None)
+        return budget if isinstance(budget, ContextBudget) else DEFAULT_CONTEXT_BUDGET
+
+    def _generate_text(self, prompt, metrics=None):
         if self._llm is None:
-            if __package__:
-                from .llm_client import OllamaClient
-            else:
-                from llm_client import OllamaClient
-            self._llm = OllamaClient()
-        return self._llm.generate(prompt)
+            self._llm = OllamaClient(context_budget=self._context_budget())
+        # A text-only client remains supported for lightweight CPU mocks and legacy clients.
+        if not callable(getattr(type(self._llm), "generate_with_metrics", None)):
+            return self._llm.generate(prompt)
+        completion = self._llm.generate_with_metrics(prompt)
+        if metrics is not None:
+            metrics.update(completion.metrics)
+        return completion.text
 
     @staticmethod
     def _validated_sections(raw, prepared):
@@ -726,7 +732,9 @@ class EducationGuideGenerator:
             if rows:
                 by_module.append(rows)
         rows = [row for batch in by_module for row in batch]
-        return [rows] if rows and len(self._prompt(rows, constraints, hybrid=True).encode("utf-8")) <= MAX_PROMPT_BYTES else by_module
+        if rows and self._context_budget().fits(self._prompt(rows, constraints, hybrid=True)):
+            return [rows]
+        return by_module
 
     def _supplement_component(self, section, entry, text):
         projected = self._supplement(section, entry)
@@ -748,20 +756,37 @@ class EducationGuideGenerator:
         sections_by_id = {section["module_id"]: section for section in prepared}
         entries = {f"{mid}.{entry['record']['knowledge_id']}": (mid, entry)
                    for mid, items in blueprints.items() for entry in items}
-        selected, failures = {}, []
+        selected, failures, batch_metrics = {}, [], []
+        budget = self._context_budget()
         for batch in self._hybrid_batches(prepared, blueprints, constraints):
             prompt = self._prompt(batch, constraints, hybrid=True)
-            if len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
+            metrics = {
+                "batch_index": len(batch_metrics) + 1,
+                "section_ids": [row["module_id"] for row in batch],
+                **budget.measure(prompt),
+                "actual_input_tokens": None, "actual_output_tokens": None,
+                "llm_server_total_ms": None, "llm_prompt_eval_ms": None, "llm_eval_ms": None,
+                "llm_elapsed_ms": None, "done_reason": None,
+            }
+            batch_metrics.append(metrics)
+            if metrics["estimated_prompt_tokens"] > budget.input_token_budget:
+                metrics.update(status="blocked", reason="prompt_context_budget_exceeded")
                 failures.extend({"module_id": entries[row["module_id"]][0],
                                  "knowledge_id": row["required_evidence_ids"][0],
                                  "reason": "prompt_context_budget_exceeded"} for row in batch)
                 continue
             reason = None
+            started = perf_counter()
             try:
-                raw = self._generate_text(prompt)
+                raw = self._generate_text(prompt, metrics)
+            except OllamaGenerationError as exc:
+                metrics.update(exc.metrics)
+                reason = exc.reason
             except Exception:
                 reason = "llm_call_failed"
-            else:
+            finally:
+                metrics["llm_elapsed_ms"] = (perf_counter() - started) * 1000
+            if reason is None:
                 try:
                     payload = json.loads(raw, object_pairs_hook=_unique_json_object)
                     if not isinstance(payload, dict) or payload.keys() != {"sections"} or not isinstance(payload["sections"], list):
@@ -776,9 +801,11 @@ class EducationGuideGenerator:
                 except (TypeError, ValueError):
                     reason = "invalid_model_output"
             if reason:
+                metrics.update(status="failed", reason=reason)
                 failures.extend({"module_id": entries[row["module_id"]][0],
                                  "knowledge_id": row["required_evidence_ids"][0], "reason": reason} for row in batch)
                 continue
+            accepted = 0
             for row in batch:
                 slot = row["module_id"]
                 mid, entry = entries[slot]
@@ -787,12 +814,15 @@ class EducationGuideGenerator:
                     try:
                         parsed, = self._validated_sections(json.dumps({"sections": [returned[slot]]}), [row])
                         selected[slot] = self._supplement_component(sections_by_id[mid], entry, parsed["text"])
+                        accepted += 1
                         continue
                     except _Blocked as exc:
                         failure = str(exc)
                 else:
                     failure = "model_omitted_supplement"
                 failures.append({"module_id": mid, "knowledge_id": kid, "reason": failure})
+            metrics.update(accepted_sections=accepted, status=(
+                "generated" if accepted == len(batch) else "partial" if accepted else "no_usable_output"))
 
         result = []
         for section in prepared:
@@ -813,7 +843,8 @@ class EducationGuideGenerator:
         return {"status": "draft_requires_clinician_review", "patient_release_enabled": False,
                 "confirmed_clinical_plan": clinical, "sections": result,
                 "global_generation_constraints": constraints, "objective_validation": report,
-                "composition": {"mode": "hybrid", "omitted_evidence": exclusions, "failed_evidence": failures}}
+                "composition": {"mode": "hybrid", "omitted_evidence": exclusions, "failed_evidence": failures,
+                                "batches": batch_metrics}}
 
     def generate(self, context):
         """Return protected instructions even when the teaching prose cannot be generated."""
@@ -856,10 +887,12 @@ class EducationGuideGenerator:
             result["objective_validation"] = objective_report
         if not prepared:
             return result
-        if len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
+        if not self._context_budget().fits(prompt):
             return blocked("prompt_context_budget_exceeded")
         try:
             raw = self._generate_text(prompt)
+        except OllamaGenerationError as exc:
+            return blocked(exc.reason)
         except Exception:
             return blocked("llm_call_failed")
         try:

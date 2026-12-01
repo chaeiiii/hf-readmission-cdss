@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from education_context_builder import EducationContextBuilder
 from education_guide_generator import EducationGuideGenerator
+from llm_client import ContextBudget, OllamaClient, OllamaGenerationError
 
 
 APPROVED = {"runtime_use_enabled": True, "source_licensing_status": "approved_for_AI_ingestion",
@@ -220,18 +221,19 @@ class EducationGuideGeneratorTests(unittest.TestCase):
                        "context": self.context["global_generation_constraints"]}
         first, supplement = prepared
         self.assertTrue(supplement["allow_omission"])
-        required_bytes = len(generator._prompt([first], constraints).encode("utf-8"))
-        self.assertGreater(len(generator._prompt(prepared, constraints).encode("utf-8")), required_bytes)
-        with patch("education_guide_generator.MAX_PROMPT_BYTES", required_bytes):
-            result = generator.generate(self.context)
+        required_tokens = ContextBudget.estimate_tokens(len(generator._prompt([first], constraints).encode("utf-8")))
+        self.assertGreater(ContextBudget.estimate_tokens(len(generator._prompt(prepared, constraints).encode("utf-8"))),
+                           required_tokens)
+        self.llm.context_budget = ContextBudget(num_ctx=required_tokens + 20, num_predict=10, safety_margin_tokens=10)
+        result = generator.generate(self.context)
         self.assertEqual(result["status"], "draft_requires_clinician_review")
         self.assertEqual([row["evidence_ids"] for row in result["sections"]], [["KN_001"]])
         self.assertNotIn("KN_002", self.llm.generate.call_args.args[0])
         self.assertEqual(result["objective_validation"][-1]["content_status"], "omitted_context_budget")
 
         self.llm.reset_mock()
-        with patch("education_guide_generator.MAX_PROMPT_BYTES", required_bytes - 1):
-            result = generator.generate(self.context)
+        self.llm.context_budget = ContextBudget(num_ctx=required_tokens + 19, num_predict=10, safety_margin_tokens=10)
+        result = generator.generate(self.context)
         self.llm.generate.assert_not_called()
         self.assertEqual(result["reason"], "prompt_context_budget_exceeded")
         self.assertEqual(result["confirmed_clinical_plan"]["followup_tests"], CLINICAL["confirmed_followup_tests"])
@@ -244,8 +246,8 @@ class EducationGuideGeneratorTests(unittest.TestCase):
         self.assertEqual(result["confirmed_clinical_plan"]["followup_tests"], CLINICAL["confirmed_followup_tests"])
         self.assertEqual(result["objective_validation"][0]["content_status"], "not_generated")
         self.llm.reset_mock()
-        with patch("education_guide_generator.MAX_PROMPT_BYTES", 30):
-            result = self.generate()
+        self.llm.context_budget = ContextBudget(num_ctx=50, num_predict=10, safety_margin_tokens=10)
+        result = self.generate()
         self.llm.generate.assert_not_called()
         self.assertEqual(result["reason"], "prompt_context_budget_exceeded")
         self.assertEqual(result["confirmed_clinical_plan"]["other_confirmed_instructions"],
@@ -377,10 +379,82 @@ class EducationGuideGeneratorTests(unittest.TestCase):
         constraints = {"catalog": [], "context": []}
         batches = [[generator._supplement(section, entry) for entry in entries if entry["record"]["method"] == "rag"]
                    for section in (first, second)]
-        limit = max(len(generator._prompt(parts, constraints, hybrid=True).encode("utf-8")) for parts in batches)
-        with patch("education_guide_generator.MAX_PROMPT_BYTES", limit):
-            result = generator._hybrid_batches([first, second], blueprints, constraints)
+        limit = max(ContextBudget.estimate_tokens(len(generator._prompt(parts, constraints, hybrid=True).encode("utf-8")))
+                    for parts in batches)
+        self.llm.context_budget = ContextBudget(num_ctx=limit + 20, num_predict=10, safety_margin_tokens=10)
+        result = generator._hybrid_batches([first, second], blueprints, constraints)
         self.assertEqual(result, batches)
+
+
+    def test_hybrid_uses_token_estimate_and_records_actual_ollama_batch_metrics(self):
+        generator = self.hybrid_medication_context()
+        generator._llm = OllamaClient()
+        original_prompt = generator._prompt
+
+        def measured_size(prepared, constraints, *, hybrid=False):
+            prompt = original_prompt(prepared, constraints, hybrid=hybrid)
+            return prompt + " " * (12790 - len(prompt.encode("utf-8")))
+
+        response = Mock(ok=True)
+        response.json.return_value = {
+            "done_reason": "stop", "prompt_eval_count": 3159, "eval_count": 80,
+            "total_duration": 120_000_000, "prompt_eval_duration": 30_000_000, "eval_duration": 70_000_000,
+            "message": {"content": json.dumps({"sections": [{
+                "module_id": "EDU_02c.SUPPLEMENT", "evidence_ids": ["SUPPLEMENT"],
+                "text": "이 약 복용 중 어지러움이 나타날 수 있습니다.",
+            }]})},
+        }
+        with patch.object(generator, "_prompt", side_effect=measured_size), patch(
+                "llm_client.requests.post", return_value=response) as post:
+            result = generator.generate(self.context)
+        options = post.call_args.kwargs["json"]["options"]
+        self.assertEqual((options["num_ctx"], options["num_predict"]), (16384, 2048))
+        batch, = result["composition"]["batches"]
+        self.assertEqual(batch["status"], "generated")
+        self.assertEqual((batch["prompt_utf8_bytes"], batch["estimated_prompt_tokens"]), (12790, 6395))
+        self.assertEqual((batch["actual_input_tokens"], batch["actual_output_tokens"]), (3159, 80))
+        self.assertEqual((batch["llm_server_total_ms"], batch["llm_eval_ms"]), (120, 70))
+        self.assertIsNotNone(batch["llm_elapsed_ms"])
+
+    def test_hybrid_local_context_overflow_records_block_without_llm_call(self):
+        generator = self.hybrid_medication_context()
+        self.llm.context_budget = ContextBudget(num_ctx=100, num_predict=20, safety_margin_tokens=10)
+        result = generator.generate(self.context)
+        self.llm.generate.assert_not_called()
+        batch, = result["composition"]["batches"]
+        self.assertEqual((batch["status"], batch["reason"]), ("blocked", "prompt_context_budget_exceeded"))
+        self.assertEqual(batch["input_token_budget"], 70)
+        self.assertGreater(batch["estimated_prompt_tokens"], batch["input_token_budget"])
+        self.assertIsNone(batch["actual_input_tokens"])
+        self.assertIsNone(batch["llm_elapsed_ms"])
+        self.assertEqual(result["sections"][0]["evidence_ids"], ["KN_001"])
+
+    def test_hybrid_rejects_truncated_and_server_over_budget_responses(self):
+        generator = self.hybrid_medication_context()
+        generator._llm = OllamaClient()
+        for done, count, expected in (
+            ("length", 3159, "llm_response_truncated"),
+            ("stop", 16000, "llm_context_limit_exceeded"),
+        ):
+            with self.subTest(done=done):
+                response = Mock(ok=True)
+                response.json.return_value = {
+                    "done_reason": done, "prompt_eval_count": count, "eval_count": 12,
+                    "message": {"content": '{"sections":['},
+                }
+                with patch("llm_client.requests.post", return_value=response):
+                    draft = generator.generate(self.context)
+                batch, = draft["composition"]["batches"]
+                self.assertEqual((batch["status"], batch["reason"]), ("failed", expected))
+                self.assertEqual((batch["actual_input_tokens"], batch["actual_output_tokens"]), (count, 12))
+                self.assertEqual(draft["composition"]["failed_evidence"][0]["reason"], expected)
+                self.assertEqual(draft["sections"][0]["evidence_ids"], ["KN_001"])
+
+    def test_ollama_http_context_error_is_reported_without_echoing_server_detail(self):
+        response = Mock(ok=False, text="context length exceeded for the supplied input")
+        with patch("llm_client.requests.post", return_value=response):
+            with self.assertRaisesRegex(OllamaGenerationError, "^llm_context_limit_exceeded$"):
+                OllamaClient().generate("Synthetic prompt")
 
     def test_one_call_preserves_order_ids_sources_and_code_owned_clinical_fields(self):
         result = self.generate()

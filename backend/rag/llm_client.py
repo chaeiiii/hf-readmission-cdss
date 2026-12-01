@@ -1,17 +1,85 @@
 
+
+from dataclasses import dataclass
+
 import requests
+
+
+@dataclass(frozen=True)
+class ContextBudget:
+    num_ctx: int = 16384
+    num_predict: int = 2048
+    safety_margin_tokens: int = 1024
+
+    def __post_init__(self):
+        if (type(self.num_ctx) is not int or type(self.num_predict) is not int
+                or type(self.safety_margin_tokens) is not int or self.num_predict <= 0
+                or self.safety_margin_tokens < 0 or self.input_token_budget <= 0):
+            raise ValueError("Invalid Ollama context budget")
+
+    @property
+    def input_token_budget(self):
+        return self.num_ctx - self.num_predict - self.safety_margin_tokens
+
+    @staticmethod
+    def estimate_tokens(prompt_bytes):
+        # Deliberately estimate two UTF-8 bytes per token for mixed Korean/JSON prompts.
+        # This is a heuristic, not an upper bound or a model-specific tokenizer.
+        return (prompt_bytes + 1) // 2
+
+    def measure(self, prompt):
+        size = len(prompt.encode("utf-8"))
+        return {"prompt_utf8_bytes": size, "estimated_prompt_tokens": self.estimate_tokens(size),
+                "input_token_budget": self.input_token_budget, "num_ctx": self.num_ctx,
+                "num_predict": self.num_predict, "safety_margin_tokens": self.safety_margin_tokens,
+                "token_estimator": "utf8_bytes_div_2_ceil"}
+
+    def fits(self, prompt):
+        return self.measure(prompt)["estimated_prompt_tokens"] <= self.input_token_budget
+
+
+DEFAULT_CONTEXT_BUDGET = ContextBudget()
+
+
+@dataclass(frozen=True)
+class OllamaGeneration:
+    text: str
+    metrics: dict
+
+
+class OllamaGenerationError(RuntimeError):
+    def __init__(self, reason, metrics=None):
+        super().__init__(reason)
+        self.reason = reason
+        self.metrics = metrics or {}
+
+
+def _count(result, name):
+    value = result.get(name)
+    return value if type(value) is int and value >= 0 else None
+
+
+def _milliseconds(result, name):
+    duration = _count(result, name)
+    return duration / 1_000_000 if duration is not None else None
 
 
 class OllamaClient:
     def __init__(
         self,
         model="gemma4:12b",
-        base_url="http://127.0.0.1:11434"
+        base_url="http://127.0.0.1:11434",
+        *,
+        context_budget=DEFAULT_CONTEXT_BUDGET,
     ):
         self.model = model
         self.base_url = base_url.rstrip("/")
+        self.context_budget = context_budget
 
     def generate(self, prompt):
+        return self.generate_with_metrics(prompt).text
+
+    def generate_with_metrics(self, prompt):
         response = requests.post(
             f"{self.base_url}/api/chat",
             json={
@@ -27,8 +95,8 @@ class OllamaClient:
                 "format": "json",
                 "keep_alive": "1m",
                 "options": {
-                    "num_ctx": 8192,
-                    "num_predict": 4096,
+                    "num_ctx": self.context_budget.num_ctx,
+                    "num_predict": self.context_budget.num_predict,
                     "temperature": 0
                 }
             },
@@ -37,26 +105,38 @@ class OllamaClient:
 
         # Ollama 서버 오류 확인
         if not response.ok:
-            raise RuntimeError(
-                f"Ollama HTTP {response.status_code}: "
-                f"{response.text}"
-            )
+            detail = response.text.casefold()
+            exceeded = ("context" in detail and any(fragment in detail for fragment in
+                        ("exceed", "too long", "too many", "limit", "maximum")))
+            raise OllamaGenerationError("llm_context_limit_exceeded" if exceeded else "llm_call_failed")
 
         result = response.json()
+        actual_input = _count(result, "prompt_eval_count")
+        actual_output = _count(result, "eval_count")
+        metrics = {
+            "actual_input_tokens": actual_input,
+            "actual_output_tokens": actual_output,
+            "llm_server_total_ms": _milliseconds(result, "total_duration"),
+            "llm_prompt_eval_ms": _milliseconds(result, "prompt_eval_duration"),
+            "llm_eval_ms": _milliseconds(result, "eval_duration"),
+            "done_reason": result.get("done_reason") if result.get("done_reason") in {"stop", "length"} else None,
+        }
+        if (actual_input is not None and actual_input > self.context_budget.input_token_budget
+                or actual_input is not None and actual_output is not None
+                and actual_input + actual_output > self.context_budget.num_ctx):
+            raise OllamaGenerationError("llm_context_limit_exceeded", metrics)
 
         # 응답이 정상적으로 끝났는지 확인
+        if result.get("done_reason") == "length":
+            raise OllamaGenerationError("llm_response_truncated", metrics)
         if result.get("done_reason") != "stop":
-            raise RuntimeError(
-                "LLM 응답이 정상 종료되지 않았습니다: "
-                f"{result.get('done_reason')}"
-            )
+            raise OllamaGenerationError("llm_response_incomplete", metrics)
 
         content = result.get("message", {}).get("content", "")
+        if not isinstance(content, str) or not content.strip():
+            raise OllamaGenerationError("llm_empty_response", metrics)
 
-        if not content.strip():
-            raise RuntimeError("LLM 응답이 비어 있습니다.")
-
-        return content
+        return OllamaGeneration(content, metrics)
 
 
 if __name__ == "__main__":
