@@ -33,7 +33,7 @@ MODULE_CONFIRMATIONS = {
     "EDU_10a": (("confirmed_discharge_medications", "clinician_confirmed_electrolyte_management_need"),),
     "EDU_11a": (("confirmed_prior_admission_history",),),
     "EDU_11b": (("confirmed_execution_barrier_or_support_need",),),
-    "EDU_SHARED_LAB_01": (("confirmed_renal_followup_plan", "confirmed_electrolyte_followup_plan"),),
+    "EDU_SHARED_LAB_01": (("confirmed_renal_followup_plan",),),
 }
 
 TEST_CONDITIONS = {
@@ -59,14 +59,14 @@ REQUIRED_DATA_SLOTS = {
     "EDU_07c": "confirmed_cardiac_rehabilitation_plan",
 }
 
-_LAB_SHAP_EMPHASIS = {
-    "creatinine": ("EDU_09a", "EDU_SHARED_LAB_01"),
-    "bun": ("EDU_09a", "EDU_SHARED_LAB_01"),
-    "sodium": ("EDU_10a", "EDU_SHARED_LAB_01"),
-    "potassium": ("EDU_10a", "EDU_SHARED_LAB_01"),
+SHAP_TEST_CODES = {
+    "creatinine": "serum_creatinine",
+    "bun": "bun",
+    "sodium": "serum_sodium",
+    "potassium": "serum_potassium",
 }
 SHAP_EMPHASIS = {
-    **_LAB_SHAP_EMPHASIS,
+    **dict.fromkeys(SHAP_TEST_CODES, ("EDU_08c",)),
     "prior_admission_count": ("EDU_11a",),
 }
 
@@ -80,7 +80,7 @@ def _shap_concept(feature):
     if name in SHAP_EMPHASIS:
         return name
     base, _, suffix = name.rpartition("_")
-    if suffix in {"first", "last"} and base in _LAB_SHAP_EMPHASIS:
+    if suffix in {"first", "last"} and base in SHAP_TEST_CODES:
         return base
     return None
 
@@ -383,8 +383,13 @@ class EducationPlanner:
                         {"id": alternate[1], "reason": "shared_candidate", "assigned_module_id": mid})
 
         emphasis = {}
+        tested = {_normalized(row["code"]) for row in (_records(data.get("confirmed_followup_tests"), "code") or [])
+                  if facts.get("confirmed_followup_tests") is True}
         for feature in shap_top_features or ():
-            for mid in SHAP_EMPHASIS.get(_shap_concept(feature), ()):
+            concept = _shap_concept(feature)
+            if concept in SHAP_TEST_CODES and SHAP_TEST_CODES[concept] not in tested:
+                continue
+            for mid in SHAP_EMPHASIS.get(concept, ()):
                 if mid in by_id:
                     emphasis.setdefault(mid, len(emphasis))
         order = sorted(by_id, key=lambda mid: emphasis.get(mid, len(emphasis)))

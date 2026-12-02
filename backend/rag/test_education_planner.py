@@ -40,8 +40,18 @@ class EducationPlannerTests(unittest.TestCase):
         self.assertNotIn("KN_050", included["EDU_02c"]["rag_candidate_ids"])
         self.assertEqual(included["EDU_08c"]["direct_candidate_ids"], ["KN_059", "KN_063"])
         self.assertEqual(included["EDU_08c"]["rag_candidate_ids"], ["KN_065"])
-        self.assertIn("EDU_SHARED_LAB_01", plan["shared_module_ids"])
+        self.assertNotIn("EDU_SHARED_LAB_01", plan["shared_module_ids"])
         self.assertFalse(plan["rag_search_enabled"])
+
+    def test_ckd_shared_lab_requires_current_diagnosis_and_renal_plan(self):
+        for ckd, code, applies in ((True, "serum_creatinine", True), (None, "serum_creatinine", False),
+                                   (False, "serum_creatinine", False), (True, "serum_potassium", False)):
+            with self.subTest(ckd=ckd, code=code):
+                plan = self.planner.plan({"confirmed_heart_failure": True, "confirmed_ckd": ckd},
+                                         {"confirmed_followup_tests": [{"code": code}]})
+                selected = by_module(plan["selected"])
+                self.assertIs("EDU_SHARED_LAB_01" in selected, applies)
+                self.assertIn("EDU_08c", selected)
 
     def test_raw_or_missing_information_cannot_create_a_type_or_prescription(self):
         plan = self.planner.plan(

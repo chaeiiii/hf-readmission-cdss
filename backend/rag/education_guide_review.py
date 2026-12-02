@@ -8,14 +8,16 @@ from types import SimpleNamespace
 
 if __package__:
     from .education_guide_generator import PROHIBITED_INSTRUCTION, _Blocked, _test_binding_matches, _unique_json_object
-    from .education_planner import SHAP_EMPHASIS, _risk_policy, _shap_concept
+    from .education_planner import SHAP_TEST_CODES, _risk_policy, _shap_concept
+    from .education_evidence_planner import TEST_PURPOSES
     from .evaluate_rag_grounding import VERDICTS, make_prompt
     from .guide_orchestrator import repair_draft, target_warnings
     from .llm_client import OllamaGenerationError
     from .patient_guide_validator import validate_patient_guide
 else:
     from education_guide_generator import PROHIBITED_INSTRUCTION, _Blocked, _test_binding_matches, _unique_json_object
-    from education_planner import SHAP_EMPHASIS, _risk_policy, _shap_concept
+    from education_planner import SHAP_TEST_CODES, _risk_policy, _shap_concept
+    from education_evidence_planner import TEST_PURPOSES
     from evaluate_rag_grounding import VERDICTS, make_prompt
     from guide_orchestrator import repair_draft, target_warnings
     from llm_client import OllamaGenerationError
@@ -65,11 +67,10 @@ def _legacy_view(mid, text, ids, clinical, facts):
             "retrieved_evidence": [{"id": kid} for kid in ids]}
 
 
-def _priority_education(draft, context, semantic_review, prediction):
+def _priority_education(draft, context, semantic_review, prediction, objectives=()):
     """Choose priority entries from existing, semantically supported draft sections."""
     if (_risk_policy(prediction)["additional_followup_required"] is not True
-            or prediction.get("shap_status") != "computed"
-            or semantic_review["status"] != "assisted_support"):
+            or prediction.get("shap_status") != "computed"):
         return []
 
     features = prediction.get("top_features")
@@ -86,20 +87,41 @@ def _priority_education(draft, context, semantic_review, prediction):
         if concept is not None:
             positive.append((value, concept))
 
-    applicable = {row["module_id"] for row in context["sections"]
-                  if not row["missing_evidence_ids"] and not row["evidence_conflicts"]}
-    supported = {row["module_id"]: set(row["supported_evidence_ids"])
-                 for row in semantic_review["sections"] if row["verdict"] == "supported"}
-    verified = {section["module_id"]: section for section in draft["sections"]
-                if section["module_id"] in applicable
-                and set(section["evidence_ids"]) <= supported.get(section["module_id"], set())}
+    selected = {row["module_id"]: row for row in context["sections"]}
+    checks = {row["module_id"]: row for row in semantic_review["sections"]}
+    parts = {(section["module_id"], part["knowledge_id"]): part
+             for section in draft["sections"] if section["module_id"] in selected
+             for part in section.get("components", []) if part["knowledge_id"] in section["evidence_ids"]}
+    verified_objectives = {
+        (row["rendered_in"], row["knowledge_id"], code)
+        for row in objectives if row.get("outcome") == "supported_inclusion"
+        for code in row.get("confirmed_test_codes") or (None,)
+    }
+    plan = draft.get("confirmed_clinical_plan") or {}
+    tests = {row["code"].strip().casefold() for row in plan.get("followup_tests") or []}
     priority = {}
     for _, concept in sorted(positive, key=lambda entry: -entry[0]):
-        for mid in SHAP_EMPHASIS[concept]:
-            if mid in verified and mid not in priority:
-                section = verified[mid]
-                priority[mid] = {"module_id": mid, "text": section["text"],
-                                 "evidence_ids": list(section["evidence_ids"])}
+        code = SHAP_TEST_CODES.get(concept)
+        mid, kid = ("EDU_08c", TEST_PURPOSES[code]) if code else ("EDU_11a", "KN_030")
+        key = (mid, kid, code)
+        part = parts.get((mid, kid))
+        if not part or key in priority or key not in verified_objectives:
+            continue
+        if kid in selected[mid]["evidence_conflicts"] or kid in selected[mid]["missing_evidence_ids"]:
+            continue
+        if code and (code not in tests or {row["code"] for row in part.get("confirmed_tests", [])} != {code}):
+            continue
+        check = checks.get(mid, {})
+        if part.get("method") == "direct":
+            supported = check.get("verified_direct", {}).get(kid) == part["text"]
+        else:
+            supported = (kid in check.get("supported_evidence_ids", [])
+                         and check.get("rag_assessments", {}).get(kid, check.get("verdict")) == "supported")
+        if supported:
+            item = {"module_id": mid, "knowledge_id": kid, "text": part["text"], "evidence_ids": [kid]}
+            if code:
+                item["confirmed_test_code"] = code
+            priority[key] = item
     return list(priority.values())
 
 
@@ -615,7 +637,10 @@ class EducationGuideReview:
             if any(row["kind"] != "optional" and row["outcome"] not in {"not_applicable", "supported_inclusion"}
                    for row in result["objective_validation"]):
                 result["status"] = "clinician_confirmation_required"
-                result["priority_education"] = []
+        if result["draft"] is not None and result["rule_validation"]["status"] == "checks_passed":
+            result["priority_education"] = _priority_education(
+                result["draft"], context, result["semantic_validation"], prediction,
+                result.get("objective_validation", []))
         return result
 
     def _review(self, draft, context, prediction, report, diagnostics):
@@ -683,5 +708,4 @@ class EducationGuideReview:
         if result["semantic_validation"]["status"] != "needs_review" and not required_missing:
             result["status"] = "draft_requires_clinician_review"
         result["draft"] = deepcopy(draft)
-        result["priority_education"] = _priority_education(draft, context, result["semantic_validation"], prediction)
         return result

@@ -119,8 +119,20 @@ def build_education_response(result: dict, *, subject_id: str, hadm_id: str) -> 
                 key = json.dumps(row, sort_keys=True, ensure_ascii=False)
                 sources.setdefault(key, row)
 
-    priority = [_project(displayed[item["module_id"]], ("module_id", "text", "evidence_ids"))
-                for item in review.get("priority_education", []) if item["module_id"] in used]
+    priority = []
+    for item in review.get("priority_education", []):
+        mid, kid, code = item["module_id"], item.get("knowledge_id"), item.get("confirmed_test_code")
+        if mid not in used:
+            continue
+        if kid is None:
+            priority.append(_project(displayed[mid], ("module_id", "text", "evidence_ids")))
+            continue
+        for part in displayed[mid]["components"]:
+            if (part["knowledge_id"] == kid and part["text"] == item["text"]
+                    and (code is None or {row["code"] for row in part["confirmed_tests"]} == {code})):
+                priority.append(_project(item, ("module_id", "knowledge_id", "confirmed_test_code",
+                                                 "text", "evidence_ids")))
+                break
     plan = review.get("confirmed_clinical_plan")
     if plan is None:
         plan = draft.get("confirmed_clinical_plan", result.get("confirmed_clinical_plan"))

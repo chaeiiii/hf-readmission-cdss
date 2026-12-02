@@ -135,10 +135,11 @@ class EducationInputAdapterTests(unittest.TestCase):
         patients = json.loads(path.read_text(encoding="utf-8-sig"))
         shared = {"01a", "01b", "02a", "03a", "03b", "04a", "05a", "06a", "08a", "08b"}
         meds = {"01c", "02b", "02c"}
-        lab = {"08c", "SHARED_LAB_01"}
-        expected = [meds | lab, lab, meds | lab | {"09a", "11a"}, meds | lab | {"11a"},
-                    meds | {"11a"}, meds, meds | lab | {"09a", "11a"}, meds | lab | {"11a"},
-                    meds | lab | {"11a"}, meds | lab | {"09a", "11a"}]
+        lab = {"08c"}
+        ckd_lab = lab | {"09a", "SHARED_LAB_01", "11a"}
+        expected = [meds | lab, lab, meds | ckd_lab, meds | lab | {"11a"},
+                    meds | {"11a"}, meds, meds | ckd_lab, meds | lab | {"11a"},
+                    meds | lab | {"11a"}, meds | ckd_lab]
         self.assertEqual(len(patients), len(expected))
         factory = Mock()
         for row, selected in zip(patients, expected):

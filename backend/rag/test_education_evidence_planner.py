@@ -44,9 +44,23 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         for token in ("DEMO-001", "ADM-001", "2026-12-04", "SHAP"):
             self.assertNotIn(token, query["query"])
 
+    def test_prior_admission_direct_objective_keeps_trigger_evidence_optional(self):
+        facts = {"confirmed_heart_failure": True, "confirmed_prior_admission_history": True}
+        result = self.planner.plan(facts, {})
+        self.assertEqual(result["required_evidence"]["EDU_11a"], ["KN_030"])
+        self.assertNotIn("EDU_11a", result["queries"])
+        with_trigger = self.planner.plan(dict(facts, patient_reported_trigger_available=True), {})
+        self.assertEqual(with_trigger["required_evidence"]["EDU_11a"], ["KN_030"])
+        self.assertEqual([row["objective_id"] for row in with_trigger["queries"]["EDU_11a"]], ["EDU_11a.KN_031"])
+        context = self.planner.build_context(result, facts, {})
+        admission = next(row for row in context["sections"] if row["module_id"] == "EDU_11a")
+        self.assertEqual(admission["evidence_keys"], [])
+        self.assertEqual(admission["objective_coverage"][0]["status"], "withheld")
+        self.assertFalse(context["patient_release_enabled"])
+
     def test_shap_changes_order_only(self):
         baseline = self.planner.plan(self.facts, self.data)
-        self.assertEqual(self.result["education_plan"]["emphasis_order"][:2], ["EDU_SHARED_LAB_01", "EDU_09a"])
+        self.assertEqual(self.result["education_plan"]["emphasis_order"][0], "EDU_08c")
         for key in ("selected", "excluded"):
             self.assertEqual(self.result["education_plan"][key], baseline["education_plan"][key])
         for key in ("queries", "required_evidence", "modules"):

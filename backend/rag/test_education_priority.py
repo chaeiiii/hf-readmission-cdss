@@ -12,6 +12,7 @@ from education_context_builder import EducationContextBuilder
 from education_evidence_planner import CASE_DIR, EducationEvidencePlanner, _shap_topics
 from education_guide_generator import EducationGuideGenerator
 from education_guide_review import EducationGuideReview, _priority_education
+from education_response import build_education_response
 import test_education_guide_generator as fixtures
 
 
@@ -84,7 +85,7 @@ class EducationPriorityTests(unittest.TestCase):
             self.assertIsNone(result["draft"])
         llm.generate.assert_not_called()
 
-    def test_intensive_priorities_reuse_verified_copy_without_additional_calls(self):
+    def test_general_lab_sections_are_not_used_as_priority_fallback(self):
         context, generator, llm = self.build_synthetic_review()
         semantic = Mock(spec=["generate"])
         def support(prompt):
@@ -97,12 +98,8 @@ class EducationPriorityTests(unittest.TestCase):
         intensive = workflow.generate(context, prediction=self.intensive)
         self.assertEqual((llm.generate.call_count, semantic.generate.call_count), (2, 6))
         self.assertEqual(standard["priority_education"], [])
-        self.assertEqual([row["module_id"] for row in intensive["priority_education"]],
-                         ["EDU_SHARED_LAB_01", "EDU_09a"])
+        self.assertEqual(intensive["priority_education"], [])
         self.assertEqual(standard["draft"], intensive["draft"])
-        for row in intensive["priority_education"]:
-            kid, text = TOPICS[row["module_id"]]
-            self.assertEqual(row, {"module_id": row["module_id"], "text": text, "evidence_ids": [kid]})
         output = json.dumps(intensive, ensure_ascii=False)
         prompt = llm.generate.call_args.args[0]
         for text in ("readmission_probability", "shap_value_pp", "sodium_first", "bun_first",
@@ -126,26 +123,84 @@ class EducationPriorityTests(unittest.TestCase):
 
     def test_priority_admission_count_reuses_only_selected_verified_text_once(self):
         mid = "EDU_11a"
-        section = {"module_id": mid, "text": "Confirmed admission education.", "evidence_ids": ["KN_SYN"]}
-        draft = {"sections": [section]}
+        text = "Confirmed admission education."
+        expected = {"module_id": mid, "knowledge_id": "KN_030", "text": text, "evidence_ids": ["KN_030"]}
+        draft = {"sections": [{"module_id": mid, "text": text, "evidence_ids": ["KN_030"],
+                               "components": [{"knowledge_id": "KN_030", "method": "direct", "text": text}]}]}
         eligible = {"module_id": mid, "missing_evidence_ids": [], "evidence_conflicts": []}
-        check = {"module_id": mid, "verdict": "supported", "supported_evidence_ids": ["KN_SYN"]}
-        review = {"status": "assisted_support", "sections": [check]}
+        check = {"module_id": mid, "verdict": "supported", "verified_direct": {"KN_030": text}}
+        review = {"status": "needs_review", "sections": [check]}
+        objectives = [{"rendered_in": mid, "knowledge_id": "KN_030", "outcome": "supported_inclusion"}]
         prediction = dict(self.intensive, top_features=[
             {"feature": "prior_admission_count", "direction": "increase", "shap_value_pp": weight}
             for weight in (2, 1)
         ])
-        self.assertEqual(_priority_education(draft, {"sections": [eligible]}, review, prediction), [section])
+        self.assertEqual(_priority_education(draft, {"sections": [eligible]}, review, prediction, objectives), [expected])
         for inconsistent in (dict(prediction, readmission_probability=0.20),
                              dict(prediction, threshold=0.30004737),
                              dict(prediction, readmission_probability=None)):
-            self.assertEqual(_priority_education(draft, {"sections": [eligible]}, review, inconsistent), [])
-        self.assertEqual(_priority_education(draft, {"sections": []}, review, prediction), [])
+            self.assertEqual(_priority_education(draft, {"sections": [eligible]}, review, inconsistent, objectives), [])
+        self.assertEqual(_priority_education(draft, {"sections": []}, review, prediction, objectives), [])
         self.assertEqual(_priority_education(draft, {"sections": [eligible]},
-                                            dict(review, sections=[]), prediction), [])
+                                            dict(review, sections=[]), prediction, objectives), [])
         prediction["top_features"][0]["feature"] = "prior_admission_count_missing"
         prediction["top_features"][1]["feature"] = "prior_admissions"
-        self.assertEqual(_priority_education(draft, {"sections": [eligible]}, review, prediction), [])
+        self.assertEqual(_priority_education(draft, {"sections": [eligible]}, review, prediction, objectives), [])
+
+    def test_verified_potassium_component_survives_other_required_objective_gap(self):
+        fixture = fixtures.EducationGuideGeneratorTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        mid = "EDU_08c"
+        def lab_objective(kid, code):
+            return {"objective_id": f"{mid}.{kid}", "kind": "fixed_required", "candidates": [
+                {"knowledge_id": kid, "lookup_mode": "direct_lookup", "confirmed_test_codes_any_of": [code]},
+            ]}
+        module = fixtures.module(mid, ["confirmed_followup_tests"])
+        module["v4_knowledge_linkage"] = {"evidence_objectives": [
+            lab_objective("KN_063", "serum_potassium"), lab_objective("KN_059", "serum_creatinine"),
+        ]}
+        fixture.catalog["modules"] = [module]
+        fixture.catalog["knowledge_items"] = [
+            dict(fixtures.knowledge("KN_001", mid), id=kid, deduplication={"canonical_render_key": kid},
+                 candidate_patient_education_text=text)
+            for kid, text in (("KN_063", "Potassium education."), ("KN_059", "Creatinine education."))
+        ]
+        fixture.catalog["education_objective_policy"] = {"confirmed_instructions": {
+            "assembly": "independent_of_evidence", "data_keys": ["confirmed_followup_tests"],
+        }}
+        fixture.write_catalog()
+        plan = {"status": "synthetic_approved", "runtime_use_enabled": True, "direct_lookup_enabled": True,
+                "selected": [fixtures.selected(mid, slots=["confirmed_followup_tests"])]}
+        context = EducationContextBuilder(fixture.path).build(
+            plan, {"confirmed_heart_failure": True},
+            {"confirmed_followup_tests": [{"code": code} for code in
+                                          ("serum_potassium", "serum_creatinine", "uncoded_confirmed_test")]},
+        )
+        generator = EducationGuideGenerator(fixture.path, llm=fixture.llm)
+        semantic = Mock()
+        prediction = dict(self.intensive, top_features=[
+            {"feature": "sodium_last", "direction": "increase", "shap_value_pp": 2},
+            {"feature": "potassium_first", "direction": "increase", "shap_value_pp": 1},
+        ])
+        review = EducationGuideReview(generator, semantic_llm=semantic).generate(context, prediction=prediction)
+        fixture.llm.generate.assert_not_called()
+        semantic.generate.assert_not_called()
+        self.assertEqual(review["rule_validation"]["status"], "checks_passed")
+        self.assertEqual(review["status"], "clinician_confirmation_required")
+        item, = review["priority_education"]
+        self.assertEqual((item["knowledge_id"], item["confirmed_test_code"]), ("KN_063", "serum_potassium"))
+        response = build_education_response(
+            {"status": review["status"], "subject_id": "SYN", "hadm_id": "ADM",
+             "validation": review, "education_categories": {"EDU_08": {"sections": review["draft"]["sections"]}}},
+            subject_id="SYN", hadm_id="ADM")
+        self.assertEqual(response["priority_education"], [item])
+        guide = response["composed_guide"]
+        reference, = guide["priority_references"]
+        self.assertEqual(reference, {"block_id": "EDU_08.test.0", "confirmed_test_code": "serum_potassium",
+                                     "knowledge_id": "KN_063", "module_id": mid})
+        self.assertEqual(guide["priority_block_ids"], ["EDU_08.test.0"])
+        self.assertFalse(response["patient_release_enabled"])
 
     def test_unverified_or_nonpositive_features_receive_no_priority(self):
         context, generator, _ = self.build_synthetic_review()

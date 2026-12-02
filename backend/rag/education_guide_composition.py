@@ -141,6 +141,7 @@ def compose_education_guide(response: dict) -> dict:
     for index, row in enumerate(plan.get("followup_tests") or []):
         name = row.get("test_name") or row.get("name") or row.get("code")
         item = block("EDU_08", f"test.{index}", "test", name)
+        item["confirmed_test_code"] = row.get("code")
         item["clinical_refs"].append(f"{_PLAN_REF}/followup_tests/{index}")
         _add_line(item, _labelled(row.get("scheduled_date"), "예정일"))
         for mid, ids, text in tests.pop(row.get("code"), []):
@@ -179,8 +180,21 @@ def compose_education_guide(response: dict) -> dict:
         category["shared_block_ids"] = list(dict.fromkeys(
             block_id for mid in shared for block_id in module_blocks.get(mid, [])
         ))
-    priority = {row["module_id"] for row in response.get("priority_education", [])}
-    priority_ids = [item["block_id"] for category in categories.values() for item in category["blocks"]
-                    if priority.intersection(item["module_ids"])]
-    return {"categories": list(categories.values()), "priority_block_ids": priority_ids,
+    priority = []
+    blocks = [item for category in categories.values() for item in category["blocks"]]
+    for row in response.get("priority_education", []):
+        mid, kid, code = row["module_id"], row.get("knowledge_id"), row.get("confirmed_test_code")
+        for item in blocks:
+            if mid not in item["module_ids"]:
+                continue
+            if code is not None and item.get("confirmed_test_code") != code:
+                continue
+            if kid is not None and not any(
+                    kid in line["evidence_ids"] and mid in line["module_ids"] for line in item["lines"]):
+                continue
+            priority.append({"block_id": item["block_id"], **{
+                field: row[field] for field in ("module_id", "knowledge_id", "confirmed_test_code") if field in row
+            }})
+    return {"categories": list(categories.values()), "priority_references": priority,
+            "priority_block_ids": list(dict.fromkeys(item["block_id"] for item in priority)),
             "requires_clinician_review": True, "patient_release_enabled": False}
