@@ -86,9 +86,6 @@ class EducationGuideReviewTests(unittest.TestCase):
             (json.dumps({"verdict": "supported"}), None, "missing_or_invalid_supported_evidence_ids_field", "KeyError"),
             (json.dumps({"verdict": "supported", "supported_evidence_ids": ["unknown"]}),
              None, "invalid_supported_evidence_ids", "ValueError"),
-            (json.dumps({"verdict": "supported", "supported_evidence_ids": ["KN_001"],
-                         "objective_mentions": {"role": sensitive_marker}}),
-             None, "objective_quote_not_in_draft", "ValueError"),
             (None, OllamaGenerationError("llm_response_truncated"), "llm_call_failed", "OllamaGenerationError"),
             (None, RuntimeError(sensitive_marker), "llm_call_failed", "RuntimeError"),
         ]
@@ -109,6 +106,41 @@ class EducationGuideReviewTests(unittest.TestCase):
                 self.assertEqual(result, workflow.review(draft, context))
                 self.assertNotIn(sensitive_marker, json.dumps(diagnostics))
                 self.assertFalse(result["patient_release_enabled"])
+
+    def test_invalid_objective_value_does_not_invalidate_support_or_another_quote(self):
+        generator = self.fixture.configure_objectives()
+        context = self.fixture.context
+        draft = generator.generate(context)
+        text = draft["sections"][0]["text"]
+        semantic = Mock()
+        workflow = EducationGuideReview(generator, semantic_llm=semantic)
+        for invalid in (None, "", "  ", [], {}, 1, "unquoted text"):
+            with self.subTest(invalid=invalid):
+                diagnostics = []
+                semantic.generate.return_value = json.dumps({
+                    "verdict": "supported", "supported_evidence_ids": ["KN_001"],
+                    "objective_mentions": {"role": invalid, "shared": text},
+                })
+                result = workflow.review(draft, context, diagnostics=diagnostics)
+                section = result["semantic_validation"]["sections"][0]
+                self.assertEqual(section["verdict"], "supported")
+                self.assertEqual(section["objective_mentions"], {"shared": text})
+                outcomes = {row["objective_id"]: row["outcome"] for row in result["objective_validation"]}
+                self.assertEqual(outcomes["role"], "inclusion_not_verified")
+                self.assertEqual(outcomes["shared"], "supported_inclusion")
+                self.assertEqual(diagnostics[0]["objective_id"], "role")
+                self.assertEqual(diagnostics[0]["returned_value"], invalid)
+                self.assertNotIn("returned_value", json.dumps(result))
+                self.assertIn('"objective_mentions": {"EDU_example.purpose": "verbatim quote from draft"}',
+                              semantic.generate.call_args.args[0])
+
+        semantic.generate.return_value = json.dumps({
+            "verdict": "supported", "supported_evidence_ids": ["KN_001"], "objective_mentions": [],
+        })
+        result = workflow.review(draft, context)
+        section = result["semantic_validation"]["sections"][0]
+        self.assertEqual(section["verdict"], "supported")
+        self.assertCountEqual(section["invalid_objective_ids"], ["role", "shared"])
 
     def test_kn025_binds_confirmed_egfr_name_in_generation_and_review(self):
         generator = self.fixture.configure_test_objectives("EDU_09a", "KN_025", ["egfr"], "direct_lookup")
@@ -133,9 +165,13 @@ class EducationGuideReviewTests(unittest.TestCase):
             "objective_mentions": {"EDU_09a.KN_025": "이전 결과와 비교해 주세요."},
         })
         workflow = EducationGuideReview(generator, semantic_llm=semantic)
-        result = workflow.review(draft, context)
+        diagnostics = []
+        result = workflow.review(draft, context, diagnostics=diagnostics)
         self.assertIn('"code": "egfr"', semantic.generate.call_args.args[0])
+        self.assertEqual(result["semantic_validation"]["sections"][0]["verdict"], "supported")
         self.assertEqual(result["objective_validation"][0]["outcome"], "inclusion_not_verified")
+        self.assertEqual(diagnostics[0]["objective_id"], "EDU_09a.KN_025")
+        self.assertEqual(diagnostics[0]["reason"], "objective_test_binding_mismatch")
 
         semantic.generate.return_value = json.dumps({
             "verdict": "supported", "supported_evidence_ids": ["KN_025"],
@@ -179,6 +215,99 @@ class EducationGuideReviewTests(unittest.TestCase):
         result = reviewer.review(draft, context)
         semantic.generate.assert_not_called()
         self.assertIn("hybrid_content_or_binding_changed", self.codes(result))
+
+    def hybrid_candidate(self, generator, texts):
+        context = self.fixture.context
+        def respond(prompt):
+            rows = json.loads(prompt.splitlines()[-1])["sections"]
+            return json.dumps({"sections": [
+                {"module_id": row["module_id"], "text": texts[kid], "evidence_ids": [kid]}
+                for row in rows if (kid := row["required_evidence_ids"][0]) in texts
+            ]})
+        self.fixture.llm.generate.side_effect = respond
+        return generator.generate(context), context
+
+    def test_hybrid_paraphrase_requires_support_and_is_held_when_assessment_fails(self):
+        generator = self.fixture.hybrid_medication_context()
+        text = "\uc774 \uc57d\uc744 \uba39\uc740 \ub4a4 \uc5b4\uc9c0\ub7ec\uc6c0\uc744 \ub290\ub084 \uc218 \uc788\uc2b5\ub2c8\ub2e4."
+        draft, context = self.hybrid_candidate(generator, {"SUPPLEMENT": text})
+        direct, supplement = draft["sections"][0]["components"]
+        self.assertEqual(supplement["body"], text)
+        for verdict in ("supported", "not_supported", "invalid_json", "wrong_id", "not_run"):
+            with self.subTest(verdict=verdict):
+                semantic = None if verdict == "not_run" else Mock()
+                if semantic is not None:
+                    semantic.generate.return_value = "{" if verdict == "invalid_json" else json.dumps({
+                        "verdict": "supported" if verdict == "wrong_id" else verdict,
+                        "supported_evidence_ids": ["KN_001"] if verdict == "wrong_id" else ["SUPPLEMENT"],
+                        "objective_mentions": {"EDU_02c.SUPPLEMENT": text},
+                    })
+                result = EducationGuideReview(generator, semantic_llm=semantic).review(draft, context)
+                final = result["draft"]
+                self.assertEqual(final["confirmed_clinical_plan"], draft["confirmed_clinical_plan"])
+                self.assertEqual(final["sections"][0]["components"][0], direct)
+                self.assertFalse(final["patient_release_enabled"])
+                if semantic is not None:
+                    semantic.generate.assert_called_once()
+                if verdict == "supported":
+                    self.assertEqual(final["sections"][0]["components"][1], supplement)
+                else:
+                    self.assertEqual(final["sections"][0]["evidence_ids"], ["KN_001"])
+                    self.assertEqual(final["composition"]["failed_evidence"][0]["reason"],
+                                     "semantic_evaluation_failed" if verdict in {"invalid_json", "wrong_id"}
+                                     else "semantic_" + verdict)
+                    self.assertNotIn(text, json.dumps(final, ensure_ascii=False))
+
+    def test_hybrid_batch_cannot_transfer_support_between_knowledge_ids(self):
+        generator = self.fixture.hybrid_medication_context(("carvedilol", "furosemide"), distinct_scopes=True)
+        wrong = "You may get dehydrated while taking this medicine."
+        matching = "This medicine may cause dehydration."
+        draft, context = self.hybrid_candidate(generator, {"SUPPLEMENT": wrong, "OVERVIEW": matching})
+        self.assertEqual(len(draft["sections"][0]["components"]), 3)
+        semantic = Mock()
+        semantic.generate.return_value = json.dumps({
+            "evidence_assessments": {"OVERVIEW": "supported", "SUPPLEMENT": "not_supported"},
+            "objective_mentions": {"EDU_02c.OVERVIEW": matching, "EDU_02c.SUPPLEMENT": wrong},
+        })
+        result = EducationGuideReview(generator, semantic_llm=semantic).review(draft, context)
+        semantic.generate.assert_called_once()
+        prompt = semantic.generate.call_args.args[0]
+        pairs = {row["knowledge_id"]: row for row in json.loads(prompt.splitlines()[1])}
+        self.assertEqual(pairs["SUPPLEMENT"]["confirmed_scope"]["medications"], ["carvedilol"])
+        self.assertEqual(pairs["OVERVIEW"]["confirmed_scope"]["medications"], ["furosemide"])
+        self.assertNotIn("dehydration", pairs["SUPPLEMENT"]["scoped_evidence"]["text"])
+        self.assertEqual(pairs["SUPPLEMENT"]["draft_text"], "carvedilol " + "\u2014 " + wrong)
+        self.assertEqual(result["draft"]["sections"][0]["evidence_ids"], ["KN_001", "OVERVIEW"])
+        self.assertEqual(result["draft"]["composition"]["failed_evidence"][0]["knowledge_id"], "SUPPLEMENT")
+        outcomes = {row["objective_id"]: row["outcome"] for row in result["objective_validation"]}
+        self.assertEqual(outcomes["EDU_02c.OVERVIEW"], "supported_inclusion")
+
+    def test_hybrid_blocks_unbound_drugs_and_unsafe_instructions_and_holds_unsupported_effect(self):
+        generator = self.fixture.hybrid_medication_context(("carvedilol", "furosemide"), distinct_scopes=True)
+        cases = [
+            ("Take digoxin.", "unbound_medication_mention"),
+            ("This is about furosemide.", "unbound_medication_mention"),
+            ("Use 5 mg.", "model_supplied_numeric_instruction"),
+            ("\uc57d\uc744 \ub04a\uc73c\uc138\uc694.", "prohibited_instruction"),
+            ("This medicine causes hearing loss.", "semantic_insufficient_evidence"),
+        ]
+        for text, reason in cases:
+            with self.subTest(reason=reason, text=text):
+                draft, context = self.hybrid_candidate(generator, {"SUPPLEMENT": text})
+                semantic = Mock()
+                semantic.generate.return_value = json.dumps({
+                    "verdict": "insufficient_evidence", "supported_evidence_ids": [],
+                })
+                reviewed = EducationGuideReview(generator, semantic_llm=semantic).review(draft, context)
+                final = reviewed["draft"]
+                failure = next(row for row in final["composition"]["failed_evidence"]
+                               if row["knowledge_id"] == "SUPPLEMENT")
+                self.assertEqual(failure["reason"], reason)
+                self.assertEqual(final["sections"][0]["evidence_ids"], ["KN_001"])
+                if reason.startswith("semantic_"):
+                    semantic.generate.assert_called_once()
+                else:
+                    semantic.generate.assert_not_called()
 
     def test_foreign_citation_and_unconfirmed_clinical_claim_are_blocked(self):
         self.draft["sections"][0]["evidence_ids"] = ["KN_UNKNOWN"]

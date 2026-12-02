@@ -269,7 +269,7 @@ class EducationGuideGeneratorTests(unittest.TestCase):
                          ["missing", "missing", "not_generated"])
 
 
-    def hybrid_medication_context(self, names=("carvedilol",)):
+    def hybrid_medication_context(self, names=("carvedilol",), *, distinct_scopes=False):
         mid = "EDU_02c"
         target = module(mid)
         rows = [
@@ -280,6 +280,9 @@ class EducationGuideGeneratorTests(unittest.TestCase):
              "confirmed_discharge_medication_matches_beta_blocker_or_digoxin",
              "베타차단제·디곡신 복용 중 어지러움이 나타날 수 있습니다."),
         ]
+        if distinct_scopes:
+            rows[1] = ("OVERVIEW", "rag_detail", "diuretic_dehydration",
+                       "confirmed_discharge_furosemide", "This medicine can cause dehydration.")
         self.catalog["modules"] = [target]
         self.catalog["knowledge_items"] = []
         target["v4_knowledge_linkage"] = {"evidence_objectives": []}
@@ -360,7 +363,7 @@ class EducationGuideGeneratorTests(unittest.TestCase):
             "module_id": "EDU_02c.SUPPLEMENT", "text": "디곡신 복용 중 어지러움이 나타날 수 있습니다.",
             "evidence_ids": ["SUPPLEMENT"],
         }]})
-        for fail, reason in ((None, "medication_text_outside_scoped_evidence"), (RuntimeError("test"), "llm_call_failed")):
+        for fail, reason in ((None, "unbound_medication_mention"), (RuntimeError("test"), "llm_call_failed")):
             self.llm.generate.side_effect = fail
             draft = generator.generate(self.context)
             self.assertEqual(draft["sections"][0]["evidence_ids"], ["KN_001"])
@@ -369,7 +372,7 @@ class EducationGuideGeneratorTests(unittest.TestCase):
 
     def test_hybrid_validation_diagnostics_stay_outside_draft(self):
         generator = self.hybrid_medication_context()
-        sentence = "Unverified generated sentence."
+        sentence = "Take digoxin."
         self.llm.generate.return_value = json.dumps({"sections": [{
             "module_id": "EDU_02c.SUPPLEMENT", "text": sentence, "evidence_ids": ["SUPPLEMENT"],
         }]})
@@ -378,7 +381,7 @@ class EducationGuideGeneratorTests(unittest.TestCase):
         row = json.loads(self.llm.generate.call_args.args[0].splitlines()[-1])["sections"][0]
         self.assertEqual(diagnostics, [{
             "module_id": "EDU_02c", "knowledge_id": "SUPPLEMENT",
-            "reason": "medication_text_outside_scoped_evidence", "generated_text": sentence,
+            "reason": "unbound_medication_mention", "generated_text": sentence,
             "scoped_evidence_text": row["evidence"][0]["text"],
         }])
         self.assertEqual(draft["composition"]["failed_evidence"][0]["reason"], diagnostics[0]["reason"])
