@@ -3,7 +3,7 @@
 import json
 import unittest
 
-from education_planner import EducationPlanner
+from education_planner import EducationPlanner, S5_RISK_THRESHOLD
 
 
 def by_module(rows):
@@ -119,10 +119,10 @@ class EducationPlannerTests(unittest.TestCase):
         self.assertIsNone(policy["assigned_group"])
         self.assertIsNone(policy["additional_followup_required"])
 
-    def test_g0_group_has_inclusive_cutoff_and_does_not_change_education(self):
+    def test_s5_group_has_inclusive_cutoff_and_does_not_change_education(self):
         facts = {"confirmed_heart_failure": True}
         baseline = self.planner.plan(facts)
-        for probability, intensive in ((0, False), (0.2999, False), (0.30, True), (1, True)):
+        for probability, intensive in ((0, False), (S5_RISK_THRESHOLD - 0.0001, False), (S5_RISK_THRESHOLD, True), (1, True)):
             with self.subTest(probability=probability):
                 plan = self.planner.plan(facts, prediction={"readmission_probability": probability})
                 policy = plan.pop("risk_policy")
@@ -134,7 +134,7 @@ class EducationPlannerTests(unittest.TestCase):
                 self.assertIs(policy["intensive"]["active"], intensive)
                 self.assertEqual(plan, {key: value for key, value in baseline.items() if key != "risk_policy"})
 
-    def test_g0_group_withholds_missing_invalid_and_conflicting_predictions(self):
+    def test_s5_group_withholds_missing_invalid_and_conflicting_predictions(self):
         cases = [
             (None, "missing_prediction"),
             ([], "invalid_prediction"),
