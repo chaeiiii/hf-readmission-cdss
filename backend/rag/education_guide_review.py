@@ -8,14 +8,14 @@ from types import SimpleNamespace
 
 if __package__:
     from .education_guide_generator import PROHIBITED_INSTRUCTION, _Blocked, _test_binding_matches, _unique_json_object
-    from .education_planner import SHAP_EMPHASIS, _shap_concept
+    from .education_planner import SHAP_EMPHASIS, _risk_policy, _shap_concept
     from .evaluate_rag_grounding import VERDICTS, make_prompt
     from .guide_orchestrator import repair_draft, target_warnings
     from .llm_client import OllamaGenerationError
     from .patient_guide_validator import validate_patient_guide
 else:
     from education_guide_generator import PROHIBITED_INSTRUCTION, _Blocked, _test_binding_matches, _unique_json_object
-    from education_planner import SHAP_EMPHASIS, _shap_concept
+    from education_planner import SHAP_EMPHASIS, _risk_policy, _shap_concept
     from evaluate_rag_grounding import VERDICTS, make_prompt
     from guide_orchestrator import repair_draft, target_warnings
     from llm_client import OllamaGenerationError
@@ -67,7 +67,7 @@ def _legacy_view(mid, text, ids, clinical, facts):
 
 def _priority_education(draft, context, semantic_review, prediction):
     """Choose priority entries from existing, semantically supported draft sections."""
-    if (not isinstance(prediction, dict) or prediction.get("management_group") != "집중관리군"
+    if (_risk_policy(prediction)["additional_followup_required"] is not True
             or prediction.get("shap_status") != "computed"
             or semantic_review["status"] != "assisted_support"):
         return []

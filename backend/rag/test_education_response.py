@@ -126,5 +126,18 @@ class EducationResponseTests(unittest.TestCase):
         self.assertEqual(response["confirmed_clinical_plan"], result["confirmed_clinical_plan"])
         self.assertTrue(response["confirmed_clinical_plan"]["followup_tests"])
         self.assertFalse(response["patient_release_enabled"])
+        self.assertEqual(response["risk_policy"], {"status": "pending_confirmation",
+                                                   "assigned_group": None, "additional_followup_required": None,
+                                                   "reason": "threshold_mismatch"})
+        patient, prediction, discharge = inputs
+        g0_prediction = dict(prediction, readmission_probability=0.30, threshold=0.30)
+        del g0_prediction["management_group"]
+        g0_result = run_inputs(patient, g0_prediction, discharge, prepare_only=True)
+        g0_response = build_education_response(g0_result, subject_id=patient["subject_id"],
+                                               hadm_id=patient["hadm_id"])
+        self.assertEqual(g0_response["risk_policy"], {"status": "assigned", "assigned_group": "\uc9d1\uc911\uad00\ub9ac\uad70",
+                                                      "additional_followup_required": True})
+        self.assertNotIn("readmission_probability", json.dumps(g0_response))
+        self.assertEqual(g0_response["education_categories"], response["education_categories"])
         for name in ("rule_validation", "semantic_validation", "objective_validation"):
             self.assertEqual(response["validation"][name]["status"], "not_run")

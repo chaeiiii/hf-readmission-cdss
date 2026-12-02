@@ -114,8 +114,11 @@ def build_education_response(result: dict, *, subject_id: str, hadm_id: str) -> 
     plan = review.get("confirmed_clinical_plan")
     if plan is None:
         plan = draft.get("confirmed_clinical_plan", result.get("confirmed_clinical_plan"))
+    risk = ((result.get("plan") or {}).get("education_plan") or {}).get("risk_policy")
     return {
         "subject_id": subject_id, "hadm_id": hadm_id, "status": result["status"],
+        "risk_policy": _project(risk, ("status", "assigned_group", "additional_followup_required", "reason"))
+                       if risk is not None else None,
         "education_categories": categories, "evidence_sources": list(sources.values()),
         "confirmed_clinical_plan": _project(plan, _PLAN) if plan is not None else None,
         "priority_education": priority, "withheld_modules": list(withheld.values()),

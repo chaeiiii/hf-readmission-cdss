@@ -257,10 +257,33 @@ def _objective_plan(module, knowledge, facts, data):
         objectives.append(dict(definition, candidates=candidates))
     return objectives
 
-def _pending_risk_policy():
-    return {"status": "pending_confirmation",
-            "general": {"active": False}, "intensive": {"active": False},
-            "assigned_group": None}
+G0_RISK_THRESHOLD = 0.30
+_STANDARD_GROUP = "\ud45c\uc900\uad00\ub9ac\uad70"
+_INTENSIVE_GROUP = "\uc9d1\uc911\uad00\ub9ac\uad70"
+
+
+def _risk_policy(prediction=None):
+    """Resolve a group from the internal probability and check supplied metadata."""
+    policy = {"status": "pending_confirmation", "threshold": G0_RISK_THRESHOLD,
+              "general": {"active": False}, "intensive": {"active": False},
+              "assigned_group": None, "additional_followup_required": None}
+    if prediction is None:
+        return dict(policy, reason="missing_prediction")
+    if not isinstance(prediction, dict):
+        return dict(policy, reason="invalid_prediction")
+    if prediction.get("readmission_probability") is None:
+        return dict(policy, reason="missing_probability")
+    probability = prediction["readmission_probability"]
+    if type(probability) not in (int, float) or not 0 <= probability <= 1:
+        return dict(policy, reason="invalid_probability")
+    if "threshold" in prediction and prediction["threshold"] != G0_RISK_THRESHOLD:
+        return dict(policy, reason="threshold_mismatch")
+    intensive = probability >= G0_RISK_THRESHOLD
+    group = _INTENSIVE_GROUP if intensive else _STANDARD_GROUP
+    if "management_group" in prediction and prediction["management_group"] != group:
+        return dict(policy, reason="management_group_mismatch")
+    return dict(policy, status="assigned", assigned_group=group, additional_followup_required=intensive,
+                general={"active": not intensive}, intensive={"active": intensive})
 
 
 class EducationPlanner:
@@ -274,7 +297,7 @@ class EducationPlanner:
         self.knowledge = {item["id"]: item for item in document["knowledge_items"]}
         self.slots = {slot for module in self.modules for slot in module["confirmed_data_slots"]}
 
-    def plan(self, confirmed_facts=None, confirmed_data=None, *, shap_top_features=()):
+    def plan(self, confirmed_facts=None, confirmed_data=None, *, shap_top_features=(), prediction=None):
         data = confirmed_data if confirmed_data is not None else {}
         present = _available_slots(data, self.slots)
         facts = _conditions(confirmed_facts if confirmed_facts is not None else {}, data, present)
@@ -356,7 +379,7 @@ class EducationPlanner:
         return {
             "selected": selected, "excluded": excluded, "emphasis_order": order,
             "shared_module_ids": [mid for mid in by_id if mid in shared],
-            "risk_policy": _pending_risk_policy(),
+            "risk_policy": _risk_policy(prediction),
             "status": "offline_candidates_only",
             "direct_lookup_enabled": False, "rag_search_enabled": False,
             "runtime_use_enabled": False, "patient_release_enabled": False,

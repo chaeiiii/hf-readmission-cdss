@@ -113,8 +113,49 @@ class EducationPlannerTests(unittest.TestCase):
             self.assertNotIn(fragment, json.dumps(plan, ensure_ascii=False))
         for flag in ("direct_lookup_enabled", "rag_search_enabled", "runtime_use_enabled", "patient_release_enabled"):
             self.assertFalse(plan[flag])
-        self.assertEqual(plan["risk_policy"], {"status": "pending_confirmation", "general": {"active": False},
-                                               "intensive": {"active": False}, "assigned_group": None})
+        policy = plan["risk_policy"]
+        self.assertEqual(policy["status"], "pending_confirmation")
+        self.assertEqual(policy["reason"], "missing_prediction")
+        self.assertIsNone(policy["assigned_group"])
+        self.assertIsNone(policy["additional_followup_required"])
+
+    def test_g0_group_has_inclusive_cutoff_and_does_not_change_education(self):
+        facts = {"confirmed_heart_failure": True}
+        baseline = self.planner.plan(facts)
+        for probability, intensive in ((0, False), (0.2999, False), (0.30, True), (1, True)):
+            with self.subTest(probability=probability):
+                plan = self.planner.plan(facts, prediction={"readmission_probability": probability})
+                policy = plan.pop("risk_policy")
+                self.assertEqual(policy["status"], "assigned")
+                self.assertEqual(policy["assigned_group"], "\uc9d1\uc911\uad00\ub9ac\uad70"
+                                 if intensive else "\ud45c\uc900\uad00\ub9ac\uad70")
+                self.assertIs(policy["additional_followup_required"], intensive)
+                self.assertIs(policy["general"]["active"], not intensive)
+                self.assertIs(policy["intensive"]["active"], intensive)
+                self.assertEqual(plan, {key: value for key, value in baseline.items() if key != "risk_policy"})
+
+    def test_g0_group_withholds_missing_invalid_and_conflicting_predictions(self):
+        cases = [
+            (None, "missing_prediction"),
+            ([], "invalid_prediction"),
+            ({}, "missing_probability"),
+            ({"readmission_probability": None}, "missing_probability"),
+            *[({"readmission_probability": value}, "invalid_probability")
+              for value in (True, "0.3", -0.1, 1.1, float("nan"), float("inf"))],
+            ({"readmission_probability": 0.50, "threshold": 0.30004737}, "threshold_mismatch"),
+            ({"readmission_probability": 0.20, "management_group": "\uc9d1\uc911\uad00\ub9ac\uad70"},
+             "management_group_mismatch"),
+            ({"readmission_probability": 0.35, "management_group": "unknown_external_code"},
+             "management_group_mismatch"),
+        ]
+        for prediction, reason in cases:
+            with self.subTest(prediction=prediction):
+                policy = self.planner.plan(prediction=prediction)["risk_policy"]
+                self.assertEqual(policy["status"], "pending_confirmation")
+                self.assertEqual(policy["reason"], reason)
+                self.assertIsNone(policy["assigned_group"])
+                self.assertIsNone(policy["additional_followup_required"])
+                self.assertFalse(policy["general"]["active"] or policy["intensive"]["active"])
 
     def test_confirmation_requires_actual_booleans(self):
         with self.assertRaises(ValueError):

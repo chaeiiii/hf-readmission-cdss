@@ -26,7 +26,8 @@ class EducationPriorityTests(unittest.TestCase):
         self.planner = EducationEvidencePlanner()
         self.planning, self.facts, self.data = self.planner.plan_fixture(extended=True)
         self.standard = json.loads((CASE_DIR / "DEMO-001_prediction_response.json").read_text(encoding="utf-8-sig"))
-        self.intensive = dict(self.standard, management_group="집중관리군")
+        self.standard["threshold"] = 0.30
+        self.intensive = dict(self.standard, management_group="\uc9d1\uc911\uad00\ub9ac\uad70", readmission_probability=0.30)
 
     def build_synthetic_review(self):
         temp = TemporaryDirectory()
@@ -64,8 +65,12 @@ class EducationPriorityTests(unittest.TestCase):
         self.assertEqual(len(self.planner.planner.modules), 27)
         self.assertEqual({parent for module in self.planner.planner.modules for parent in module["parent_education_ids"]},
                          {f"EDU_{i:02d}" for i in range(1, 12)})
-        standard = self.planner.plan(self.facts, self.data, shap_top_features=_shap_topics(self.standard))
-        intensive = self.planner.plan(self.facts, self.data, shap_top_features=_shap_topics(self.intensive))
+        standard = self.planner.plan(self.facts, self.data, shap_top_features=_shap_topics(self.standard),
+                                     prediction=self.standard)
+        intensive = self.planner.plan(self.facts, self.data, shap_top_features=_shap_topics(self.intensive),
+                                      prediction=self.intensive)
+        self.assertIs(standard["education_plan"].pop("risk_policy")["additional_followup_required"], False)
+        self.assertIs(intensive["education_plan"].pop("risk_policy")["additional_followup_required"], True)
         self.assertEqual(standard, intensive)
         self.assertEqual(len(standard["education_plan"]["selected"]), 21)
         context = self.planner.build_context(self.planning, self.facts, self.data)
@@ -130,6 +135,10 @@ class EducationPriorityTests(unittest.TestCase):
             for weight in (2, 1)
         ])
         self.assertEqual(_priority_education(draft, {"sections": [eligible]}, review, prediction), [section])
+        for inconsistent in (dict(prediction, readmission_probability=0.20),
+                             dict(prediction, threshold=0.30004737),
+                             dict(prediction, readmission_probability=None)):
+            self.assertEqual(_priority_education(draft, {"sections": [eligible]}, review, inconsistent), [])
         self.assertEqual(_priority_education(draft, {"sections": []}, review, prediction), [])
         self.assertEqual(_priority_education(draft, {"sections": [eligible]},
                                             dict(review, sections=[]), prediction), [])
