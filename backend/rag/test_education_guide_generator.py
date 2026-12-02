@@ -329,7 +329,11 @@ class EducationGuideGeneratorTests(unittest.TestCase):
             payload = json.loads(prompt.splitlines()[-1])
             row, = payload["sections"]
             item, = row["evidence"]
-            self.assertEqual(item["confirmed_medications"], ["carvedilol"])
+            self.assertIs(item["medication_scoped"], True)
+            self.assertEqual(item["applicable_medication_count"], 1)
+            self.assertNotIn("confirmed_medications", item)
+            self.assertNotIn("carvedilol", prompt.casefold())
+            self.assertIn("'\uc774 \uc57d' when applicable_medication_count is 1", prompt)
             self.assertNotIn("디곡신", prompt)
             self.assertNotIn("심장이 너무 빠르게", prompt)
             return json.dumps({"sections": [{"module_id": row["module_id"], "text": item["text"],
@@ -340,6 +344,7 @@ class EducationGuideGeneratorTests(unittest.TestCase):
         self.assertEqual(section["evidence_ids"], ["KN_001", "SUPPLEMENT"])
         self.assertEqual([part["method"] for part in section["components"]], ["direct", "rag"])
         self.assertTrue(all(part["confirmed_medications"] == ["carvedilol"] for part in section["components"]))
+        self.assertTrue(section["components"][1]["text"].startswith("carvedilol "))
         exclusion, = draft["composition"]["omitted_evidence"]
         self.assertEqual((exclusion["knowledge_id"], exclusion["covered_by_evidence_ids"]),
                          ("OVERVIEW", ["KN_001"]))
@@ -351,11 +356,56 @@ class EducationGuideGeneratorTests(unittest.TestCase):
         payload = json.loads(self.llm.generate.call_args.args[0].splitlines()[-1])
         parts = {row["evidence"][0]["knowledge_id"]: row["evidence"][0] for row in payload["sections"]}
         self.assertEqual(set(parts), {"OVERVIEW", "SUPPLEMENT"})
-        self.assertEqual(parts["SUPPLEMENT"]["confirmed_medications"], ["carvedilol"])
+        self.assertEqual(parts["SUPPLEMENT"]["applicable_medication_count"], 1)
+        self.assertEqual(parts["OVERVIEW"]["applicable_medication_count"], 2)
+        prompt = self.llm.generate.call_args.args[0]
+        self.assertIn("'\uc774 \uc57d\ub4e4' when it is greater than 1", prompt)
+        self.assertNotIn("carvedilol", prompt.casefold())
+        self.assertNotIn("furosemide", prompt.casefold())
         self.assertIn("SHARED_RESTRICTION", payload["global_generation_constraints"])
         self.assertEqual(parts["SUPPLEMENT"]["generation_constraints"], ["SPECIFIC_SUPPLEMENT"])
         self.assertEqual(parts["OVERVIEW"]["generation_constraints"], ["SPECIFIC_OVERVIEW"])
         self.assertEqual(draft["composition"]["omitted_evidence"], [])
+
+    def test_hybrid_masks_names_in_nested_constraints_and_scoped_text(self):
+        generator = self.hybrid_medication_context(("carvedilol", "furosemide"))
+        prepared, clinical, _ = generator._prepare_generation(self.context, [])
+        section, = prepared
+        blueprints, _ = generator._hybrid_sections(prepared, clinical, self.context, [])
+        entry = deepcopy(next(row for row in blueprints[section["module_id"]]
+                              if row["record"]["knowledge_id"] == "SUPPLEMENT"))
+        entry["source"] = "Carvedilol may cause dizziness. Keep this conditional."
+        entry["prescribed_names"] += ("sacubitril/valsartan",)
+        row = generator._supplement(section, entry)
+        item, = row["evidence"]
+        item["generation_constraints"]["source_support_scopes"] = [
+            {"support_scope": "Do not generalize carvedilol or furosemide effects to MRA."}
+        ]
+        item["generation_constraints"]["context"]["indexed"] = {"by_module": {
+            "EDU_02c": ["Do not apply valsartan dosing rules."]
+        }}
+        constraints = {"catalog": ["Do not adjust SACUBITRIL / valsartan dosage."]}
+        prompt = generator._prompt([row], constraints, hybrid=True)
+        payload = json.loads(prompt.splitlines()[-1])
+        for name in ("carvedilol", "furosemide", "sacubitril", "valsartan"):
+            self.assertNotIn(name, prompt.casefold())
+        self.assertIn("may cause dizziness. Keep this conditional.", prompt)
+        self.assertIn("effects to MRA", prompt)
+        self.assertIn("dosing rules", prompt)
+        self.assertIn("Do not adjust", payload["global_generation_constraints"][0])
+        self.assertIn("Carvedilol", entry["source"])
+        self.assertIn("valsartan", item["generation_constraints"]["context"]["indexed"]["by_module"]["EDU_02c"][0])
+
+    def test_hybrid_rejects_confirmed_medication_name_in_model_text(self):
+        generator = self.hybrid_medication_context()
+        self.llm.generate.return_value = json.dumps({"sections": [{
+            "module_id": "EDU_02c.SUPPLEMENT", "text": "Carvedilol may cause dizziness.",
+            "evidence_ids": ["SUPPLEMENT"],
+        }]})
+        draft = generator.generate(self.context)
+        failure, = draft["composition"]["failed_evidence"]
+        self.assertEqual(failure["reason"], "unbound_medication_mention")
+        self.assertEqual(draft["sections"][0]["evidence_ids"], ["KN_001"])
 
     def test_hybrid_rejects_unprescribed_generated_name_and_keeps_direct_on_model_failure(self):
         generator = self.hybrid_medication_context()

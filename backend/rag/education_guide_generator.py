@@ -126,6 +126,29 @@ def _mask_medications(text, drugs, prescriptions):
     return result
 
 
+def _prompt_medication_pattern(names):
+    # Include individual ingredients if a confirmed label contains a combination.
+    parts = {part.strip() for name in names for part in re.split(r"[/+?]", name) if part.strip()}
+    labels = set(names) | parts
+    patterns = [re.escape(label) for label in sorted(labels, key=lambda label: (-len(label), label))]
+    alias_keys = {match.lastgroup for label in labels if (match := _MEDICATION_TERMS.fullmatch(label))}
+    patterns.extend(_MEDICATION_ALIASES[key] for key in sorted(alias_keys))
+    return re.compile(r"(?<![A-Za-z])(?:" + "|".join(patterns) + r")(?![A-Za-z])", re.IGNORECASE) if patterns else None
+
+
+def _redact_prompt_rule(rule, pattern):
+    if isinstance(rule, str):
+        return pattern.sub("\ud574\ub2f9 \uc57d\ubb3c", rule)
+    if isinstance(rule, list):
+        return [_redact_prompt_rule(value, pattern) for value in rule]
+    if isinstance(rule, dict):
+        # Keep every constraint if different medication-specific keys redact to the same label.
+        pairs = [(_redact_prompt_rule(key, pattern), _redact_prompt_rule(value, pattern))
+                 for key, value in rule.items()]
+        return dict(pairs) if len({key for key, _ in pairs}) == len(pairs) else pairs
+    return rule
+
+
 class _Blocked(ValueError):
     def __init__(self, reason, *, missing=()):
         super().__init__(reason)
@@ -571,6 +594,10 @@ class EducationGuideGenerator:
             return list({json.dumps(value, sort_keys=True, ensure_ascii=False): value
                          for value in values}.values())
 
+        medication_pattern = _prompt_medication_pattern({
+            name for section in prepared for item in section["evidence"]
+            for name in item.get("prompt_prescribed_names", ())
+        }) if hybrid else None
         sections = []
         for section in prepared:
             rows = []
@@ -590,8 +617,16 @@ class EducationGuideGenerator:
                 tests = section.get("test_bindings", {}).get(item["knowledge_id"])
                 if tests:
                     row["confirmed_tests"] = tests
-                if item.get("scoped_medications"):
-                    row["confirmed_medications"] = item["scoped_medications"]
+                if hybrid:
+                    medications = item.get("scoped_medications", [])
+                    row["medication_scoped"] = bool(medications)
+                    if medications:
+                        row["applicable_medication_count"] = len(medications)
+                        if medication_pattern:
+                            bound = _prompt_medication_pattern(medications)
+                            row["text"] = medication_pattern.sub(
+                                lambda match: "\uc774 \uc57d" if bound.fullmatch(match.group())
+                                else "\ub2e4\ub978 \uc57d", row["text"])
                 rows.append(row)
             sections.append({
                 "module_id": section["module_id"], "evidence": rows,
@@ -605,11 +640,17 @@ class EducationGuideGenerator:
             shared = [rule for rule in rows[0]["generation_constraints"]
                       if all(rule in row["generation_constraints"] for row in rows[1:])] if len(rows) > 1 else []
             for row in rows:
-                row["generation_constraints"] = [rule for rule in row["generation_constraints"] if rule not in shared]
+                rules = [rule for rule in row["generation_constraints"] if rule not in shared]
+                row["generation_constraints"] = (
+                    [_redact_prompt_rule(rule, medication_pattern) for rule in rules]
+                    if medication_pattern and row["medication_scoped"] else rules
+                )
             common_rules = shared
             instructions += (
-                "These are supplemental passages only. If confirmed_medications is present, "
-                "write a faithful Korean paraphrase of only that entry using its masked drug wording. "
+                "These are supplemental passages only. If medication_scoped is true, write a faithful Korean "
+                "paraphrase of only that entry. When referring to the applicable medication, use "
+                "'\uc774 \uc57d' when applicable_medication_count is 1 and '\uc774 \uc57d\ub4e4' when it is greater than 1. "
+                "Do not infer the identity of a masked medication or generalize a drug-specific claim. "
                 "Do not transfer claims between entries or add side effects or treatment instructions. "
                 "Never insert a drug name; the system supplies the confirmed labels. "
                 "If a safe passage is unavailable, omit that entry. Follow the common evidence rules.\n"
@@ -619,10 +660,11 @@ class EducationGuideGenerator:
         if any(section.get("allow_omission") for section in prepared):
             optional = [section["module_id"] for section in prepared if section.get("allow_omission")]
             instructions += "The following supplemental sections can be omitted: " + ", ".join(optional) + "\n"
+        global_rules = unique([*(rule for rules in global_constraints.values() for rule in rules), *common_rules])
+        if medication_pattern and any(row["medication_scoped"] for section in sections for row in section["evidence"]):
+            global_rules = [_redact_prompt_rule(rule, medication_pattern) for rule in global_rules]
         return instructions + "\n" + json.dumps({
-            "sections": sections,
-            "global_generation_constraints": unique(
-                [*(rule for rules in global_constraints.values() for rule in rules), *common_rules]),
+            "sections": sections, "global_generation_constraints": global_rules,
         }, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -727,7 +769,8 @@ class EducationGuideGenerator:
     def _supplement(section, entry):
         record = entry["record"]
         kid = record["knowledge_id"]
-        projected = dict(record, text=entry["source"], scoped_medications=entry["medications"])
+        projected = dict(record, text=entry["source"], scoped_medications=entry["medications"],
+                         prompt_prescribed_names=entry["prescribed_names"])
         return {"module_id": f"{section['module_id']}.{kid}", "evidence": [projected],
                 "required_evidence_ids": [kid], "allow_omission": True,
                 "test_bindings": {kid: entry["tests"]},
