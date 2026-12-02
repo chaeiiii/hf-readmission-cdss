@@ -60,6 +60,15 @@ def _load_object(path):
     return document
 
 
+def load_fixture_inputs(directory=CASE_DIR, fixture_id="DEMO-001", *, extended=False):
+    if not isinstance(fixture_id, str) or not fixture_id or Path(fixture_id).name != fixture_id:
+        raise ValueError("Expected a fixture basename")
+    directory = Path(directory)
+    discharge_suffix = "confirmed_discharge_plan_extended" if extended else "confirmed_discharge_plan"
+    return tuple(_load_object(directory / f"{fixture_id}_{suffix}.json")
+                 for suffix in ("patient_response", "prediction_response", discharge_suffix))
+
+
 def _shap_topics(prediction):
     if prediction.get("shap_status") != "computed":
         return []
@@ -223,18 +232,19 @@ class EducationEvidencePlanner:
         }
 
     def plan_fixture(self, directory=CASE_DIR, fixture_id="DEMO-001", *, extended=False):
-        if not isinstance(fixture_id, str) or not fixture_id or Path(fixture_id).name != fixture_id:
-            raise ValueError("Expected a fixture basename")
-        directory = Path(directory)
-        discharge_suffix = "confirmed_discharge_plan_extended" if extended else "confirmed_discharge_plan"
-        patient, prediction, discharge = [
-            _load_object(directory / f"{fixture_id}_{suffix}.json")
-            for suffix in ("patient_response", "prediction_response", discharge_suffix)
-        ]
-        encounter = [tuple(document.get(key) for key in ("subject_id", "hadm_id"))
-                     for document in (patient, prediction, discharge)]
-        if (any(pair != encounter[0] for pair in encounter) or encounter[0][0] != fixture_id
-                or not isinstance(encounter[0][1], str) or not encounter[0][1].strip()):
+        inputs = load_fixture_inputs(directory, fixture_id, extended=extended)
+        return self.plan_inputs(*inputs, expected_subject_id=fixture_id)
+
+    def plan_inputs(self, patient: dict, prediction: dict, discharge: dict, *, expected_subject_id=None):
+        """Plan from the three existing synthetic fixture payloads without loading patient files."""
+        documents = (patient, prediction, discharge)
+        if any(not isinstance(document, dict) for document in documents):
+            raise ValueError("Expected patient, prediction and discharge objects")
+        subject_id, hadm_id = patient.get("subject_id"), patient.get("hadm_id")
+        if (not all(isinstance(value, str) and value.strip() for value in (subject_id, hadm_id))
+                or (expected_subject_id is not None and subject_id != expected_subject_id)
+                or any((document.get("subject_id"), document.get("hadm_id")) != (subject_id, hadm_id)
+                       for document in documents[1:])):
             raise ValueError("Fixture subject or admission IDs do not match")
         if discharge.get("synthetic_test_only") is not True or discharge.get("patient_release_enabled") is not False:
             raise ValueError("An internal synthetic discharge fixture is required")

@@ -5,9 +5,10 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from build_patient_education_chunks import write_chunks
-from education_evidence_planner import CASE_DIR, EducationEvidencePlanner, _shap_topics
+from education_evidence_planner import CASE_DIR, EducationEvidencePlanner, _shap_topics, load_fixture_inputs
 
 
 class EducationEvidencePlannerTests(unittest.TestCase):
@@ -181,6 +182,34 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         self.assertEqual(exported["chunks"], existing["chunks"])
         self.assertEqual(exported["counts"]["direct_lookup_excluded"], 40)
         self.assertIn({"knowledge_id": "KN_083", "reason": "direct_lookup"}, exported["excluded_items"])
+
+    def test_object_inputs_match_file_planning_without_loading_files(self):
+        for extended in (False, True):
+            with self.subTest(extended=extended):
+                inputs = load_fixture_inputs(extended=extended)
+                original = deepcopy(inputs)
+                expected = self.planner.plan_fixture(extended=extended)
+                with patch("education_evidence_planner._load_object", side_effect=AssertionError("unexpected file load")):
+                    self.assertEqual(self.planner.plan_inputs(*inputs), expected)
+                self.assertEqual(inputs, original)
+
+    def test_object_inputs_validate_encounter_and_synthetic_status(self):
+        documents = load_fixture_inputs(extended=True)
+        for position, key, value, error in (
+            (0, "subject_id", None, "IDs do not match"),
+            (1, "subject_id", "DEMO-002", "IDs do not match"),
+            (1, "hadm_id", "other-admission", "IDs do not match"),
+            (2, "hadm_id", None, "IDs do not match"),
+            (2, "synthetic_test_only", False, "internal synthetic discharge fixture"),
+            (2, "patient_release_enabled", True, "internal synthetic discharge fixture"),
+        ):
+            with self.subTest(position=position, key=key):
+                inputs = deepcopy(documents)
+                inputs[position][key] = value
+                with self.assertRaisesRegex(ValueError, error):
+                    self.planner.plan_inputs(*inputs)
+        with self.assertRaisesRegex(ValueError, "Expected patient, prediction and discharge objects"):
+            self.planner.plan_inputs(documents[0], [], documents[2])
 
     def test_fixture_rejects_mismatched_encounters(self):
         with TemporaryDirectory() as tmp:

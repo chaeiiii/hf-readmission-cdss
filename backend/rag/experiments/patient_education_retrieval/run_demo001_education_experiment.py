@@ -12,7 +12,7 @@ sys.path.insert(0, str(RAG))
 
 from build_patient_education_index import BGE_CONFIG, BGE_INPUT, BGE_INTERNAL_OUTPUT, _internal_chunks
 from education_context_builder import EducationContextBuilder, _review_only
-from education_evidence_planner import CASE_DIR, EducationEvidencePlanner
+from education_evidence_planner import CASE_DIR, EducationEvidencePlanner, load_fixture_inputs
 from education_guide_generator import CODE_ONLY_MODULES, EducationGuideGenerator
 from education_guide_review import EducationGuideReview
 from education_planner import DEFAULT_MODULES, EducationPlanner
@@ -20,6 +20,7 @@ from patient_education_retriever import PatientEducationRetriever, _applicable, 
 
 
 MODEL = "gemma4:12b"
+CASE_ID = "DEMO-001"
 SCOPE = "demo001_internal_education_generation"
 OPERATIONS = {"direct_lookup": "direct_lookup", "rag_detail": "rag_search"}
 RESTRICTED_SOURCES = set()
@@ -287,6 +288,16 @@ def organize_categories(builder, context, draft, withheld):
 
 def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=None, prepare_only=False,
         llm_factory=None):
+    inputs = load_fixture_inputs(fixtures, CASE_ID, extended=True)
+    return run_inputs(*inputs, modules=modules, chunks_path=chunks_path, index=index,
+                      permission_path=permission_path, device=device, prepare_only=prepare_only,
+                      llm_factory=llm_factory)
+
+
+def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFAULT_MODULES,
+               chunks_path=BGE_INPUT, index=BGE_INTERNAL_OUTPUT, permission_path=None, device=None,
+               prepare_only=False, llm_factory=None):
+    """Run the internal DEMO-001 experiment using already loaded patient payloads."""
     start = perf_counter()
     chunks = _internal_chunks(read(chunks_path))
     permissions = SourcePermissions(permission_path, modules, chunks_path)
@@ -305,7 +316,7 @@ def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=N
     start = perf_counter()
     planner = EducationEvidencePlanner(modules)
     planner.planner = TimedPlanner(modules)
-    planned, facts, data = planner.plan_fixture(fixtures, extended=True)
+    planned, facts, data = planner.plan_inputs(patient, prediction, discharge, expected_subject_id=CASE_ID)
     timings["planner_and_evidence_planner_ms"] = elapsed(start)
     timings["education_planner_ms"] = planner.planner.elapsed_ms
 
@@ -332,7 +343,6 @@ def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=N
         start = perf_counter()
         draft = generator.generate(ready, diagnostics=diagnostics["generation_failures"])
         timings["generator_ms"] = elapsed(start)
-        prediction = read(fixtures / "DEMO-001_prediction_response.json")
         timings.update(rule_validation_ms=0, repair_ms=0, semantic_validation_ms=0)
         workflow = TimedReview(generator, llm, timings)
         start = perf_counter()
@@ -349,7 +359,7 @@ def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=N
         review = EducationGuideReview(generator).review(blocked, ready)
     reviewed = review["draft"] if review else None
     return {
-        "case_id": "DEMO-001", "scope": SCOPE, "synthetic_test_only": True, "status": status,
+        "case_id": CASE_ID, "scope": SCOPE, "synthetic_test_only": True, "status": status,
         "runtime_use_enabled": False, "patient_release_enabled": False, "requires_clinician_review": True,
         "model": MODEL, "encoder": BGE_CONFIG, "artifact_hashes": permissions.artifacts,
         "evidence_inventory": inventory, "plan": planned, "context_sections": context["sections"],

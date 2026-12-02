@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from run_demo001_education_experiment import (
     BGE_CONFIG, BGE_INPUT, CASE_DIR, DEFAULT_MODULES, SCOPE, ExperimentContext, ExperimentGenerator,
     ExperimentRetriever, TimedReview,
-    SourcePermissions, read, run,
+    SourcePermissions, load_fixture_inputs, read, run, run_inputs,
 )
 from education_planner import EducationPlanner
 from test_education_context_builder import DATA, FACTS, MID, MODULE_RULES, TEST_SOURCE, knowledge, module
@@ -48,6 +48,37 @@ class DemoExperimentTests(unittest.TestCase):
         self.assertTrue(report["confirmed_clinical_plan"]["discharge_medications"])
         self.assertTrue(any(row["outcome"] == "medical_review_hold" for row in report["objective_validation"]))
 
+    def test_object_run_matches_prepare_only_file_wrapper(self):
+        inputs = load_fixture_inputs(extended=True)
+        original = deepcopy(inputs)
+        expected = run(CASE_DIR, DEFAULT_MODULES, BGE_INPUT, self.temp, prepare_only=True)
+        factory = Mock()
+        with patch("run_demo001_education_experiment.load_fixture_inputs",
+                   side_effect=AssertionError("unexpected fixture load")), \
+                patch("run_demo001_education_experiment.read", wraps=read) as artifact_read:
+            result = run_inputs(*inputs, index=self.temp, prepare_only=True, llm_factory=factory)
+        factory.assert_not_called()
+        artifact_read.assert_called_once_with(BGE_INPUT)
+        self.assertEqual(inputs, original)
+        self.assertEqual(result.keys(), expected.keys())
+        self.assertEqual(result["timings_ms"].keys(), expected["timings_ms"].keys())
+        self.assertEqual({key: value for key, value in result.items() if key != "timings_ms"},
+                         {key: value for key, value in expected.items() if key != "timings_ms"})
+        self.assertTrue(result["synthetic_test_only"])
+        self.assertFalse(result["runtime_use_enabled"])
+        self.assertFalse(result["patient_release_enabled"])
+
+    def test_object_run_rejects_non_demo_case_before_search_or_generation(self):
+        inputs = load_fixture_inputs(extended=True)
+        for document in inputs:
+            document["subject_id"] = "DEMO-002"
+        factory = Mock()
+        with patch.object(ExperimentRetriever, "search") as search, \
+                self.assertRaisesRegex(ValueError, "IDs do not match"):
+            run_inputs(*inputs, index=self.temp, llm_factory=factory)
+        search.assert_not_called()
+        factory.assert_not_called()
+
     def test_mock_generation_and_review_use_only_synthetic_permitted_evidence(self):
         modules = self.temp / "modules.json"
         catalog = read(DEFAULT_MODULES)
@@ -72,6 +103,7 @@ class DemoExperimentTests(unittest.TestCase):
         ]
         generate = ExperimentGenerator.generate
         review = TimedReview.review
+        inputs = load_fixture_inputs(extended=True)
 
         def diagnostic_generation(generator, context, *, diagnostics):
             diagnostics.append({"generated_text": "mock rejected text", "scoped_evidence_text": "mock source",
@@ -79,13 +111,14 @@ class DemoExperimentTests(unittest.TestCase):
             return generate(generator, context, diagnostics=diagnostics)
 
         def diagnostic_review(workflow, draft, context, *, prediction, diagnostics):
+            self.assertIs(prediction, inputs[1])
             diagnostics.append({"reason": "mock semantic failure"})
             return review(workflow, draft, context, prediction=prediction, diagnostics=diagnostics)
 
         with patch.object(ExperimentGenerator, "generate", diagnostic_generation), \
                 patch.object(TimedReview, "review", diagnostic_review):
-            report = run(CASE_DIR, modules, BGE_INPUT, self.temp, permission_path=permissions,
-                         llm_factory=lambda: llm)
+            report = run_inputs(*inputs, modules=modules, index=self.temp, permission_path=permissions,
+                                llm_factory=lambda: llm)
         diagnostics = report.pop("internal_diagnostics")
         self.assertEqual(diagnostics["generation_failures"][0]["generated_text"], "mock rejected text")
         self.assertEqual(diagnostics["semantic_evaluation_failures"][0]["reason"], "mock semantic failure")
