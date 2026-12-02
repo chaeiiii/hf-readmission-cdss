@@ -32,7 +32,8 @@ class EducationResponseTests(unittest.TestCase):
                                             "reason": "semantic_evaluation_failed",
                                             "generated_text": "REJECTED_TEXT"}]}
         report = {
-            "case_id": "DEMO-001", "status": "clinician_confirmation_required",
+            "case_id": "DEMO-001", "subject_id": "DEMO-001", "hadm_id": "ADM-001",
+            "status": "clinician_confirmation_required",
             "patient_release_enabled": True, "requires_clinician_review": False,
             "generated_draft": {"sections": [{"module_id": mid, "text": "REJECTED_TEXT"}]},
             "internal_diagnostics": {"generated_text": "REJECTED_TEXT"},
@@ -99,6 +100,7 @@ class EducationResponseTests(unittest.TestCase):
 
     def test_blocked_rules_suppress_even_misplaced_draft_and_keep_issue_codes(self):
         result = {"status": "clinician_confirmation_required", "case_id": "DEMO-001",
+                  "subject_id": "DEMO-001", "hadm_id": "ADM-001",
                   "education_categories": {"EDU_08": {"sections": [{"module_id": "EDU_08c"}]}},
                   "validation": {
                       "draft": {"status": "draft_requires_clinician_review", "patient_release_enabled": False,
@@ -112,8 +114,16 @@ class EducationResponseTests(unittest.TestCase):
         self.assertEqual(response["validation"]["rule_validation"]["issues"],
                          [{"code": "prohibited_instruction", "module_id": "EDU_08c"}])
         self.assertNotIn("REJECTED_TEXT", json.dumps(response))
-        with self.assertRaisesRegex(ValueError, "case ID"):
+        with self.assertRaisesRegex(ValueError, "report subject ID"):
             build_education_response(result, subject_id="DEMO-002", hadm_id="ADM-001")
+        with self.assertRaisesRegex(ValueError, "report admission ID"):
+            build_education_response(result, subject_id="DEMO-001", hadm_id="ADM-002")
+        for field in ("subject_id", "hadm_id"):
+            with self.subTest(missing=field):
+                incomplete = dict(result)
+                del incomplete[field]
+                with self.assertRaisesRegex(ValueError, "report requires subject_id and hadm_id"):
+                    build_education_response(incomplete, subject_id="DEMO-001", hadm_id="ADM-001")
         with self.assertRaisesRegex(ValueError, "subject_id and hadm_id"):
             build_education_response(result, subject_id="DEMO-001", hadm_id="")
 

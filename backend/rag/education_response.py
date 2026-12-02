@@ -61,8 +61,13 @@ def build_education_response(result: dict, *, subject_id: str, hadm_id: str) -> 
     """Format a run_inputs report using IDs from the same validated encounter input."""
     if not all(isinstance(value, str) and value.strip() for value in (subject_id, hadm_id)):
         raise ValueError("Expected subject_id and hadm_id")
-    if "case_id" in result and result["case_id"] != subject_id:
-        raise ValueError("The report case ID does not match the subject ID")
+    report_subject_id, report_hadm_id = result.get("subject_id"), result.get("hadm_id")
+    if not all(isinstance(value, str) and value.strip() for value in (report_subject_id, report_hadm_id)):
+        raise ValueError("The report requires subject_id and hadm_id")
+    if report_subject_id != subject_id or ("case_id" in result and result["case_id"] != subject_id):
+        raise ValueError("The report subject ID does not match the requested subject ID")
+    if report_hadm_id != hadm_id:
+        raise ValueError("The report admission ID does not match the requested admission ID")
 
     review = result.get("validation") or {}
     validation = _validation(review)

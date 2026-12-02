@@ -22,6 +22,13 @@ from patient_education_retriever import PatientEducationRetriever, _applicable, 
 MODEL = "gemma4:12b"
 CASE_ID = "DEMO-001"
 SCOPE = "demo001_internal_education_generation"
+SYNTHETIC_SCOPE = "internal_synthetic_education_generation"
+SYNTHETIC_RESTRICTIONS = {
+    "synthetic_test_only": True,
+    "runtime_use_enabled": False,
+    "patient_release_enabled": False,
+    "external_distribution_enabled": False,
+}
 OPERATIONS = {"direct_lookup": "direct_lookup", "rag_detail": "rag_search"}
 RESTRICTED_SOURCES = set()
 
@@ -44,26 +51,38 @@ class SourcePermissions:
     def __init__(self, path, modules, chunks):
         self.artifacts = {"catalog_sha256": sha256(modules.read_bytes()).hexdigest(),
                           "chunks_sha256": sha256(chunks.read_bytes()).hexdigest()}
+        self.scope = None
         self.grants = {}
-        if path is None:
-            return
-        record = read(path)
-        if (not isinstance(record, dict) or record.get("scope") != SCOPE
+        if path is not None:
+            self._load_record(read(path))
+
+    def _load_record(self, record):
+        if (not isinstance(record, dict) or record.get("scope") not in (SCOPE, SYNTHETIC_SCOPE)
                 or any(record.get(key) != value for key, value in self.artifacts.items())
                 or not isinstance(record.get("sources"), list)):
             raise ValueError("Permission record must match the experiment scope and artifact SHA-256 hashes")
+        scope = record["scope"]
+        if scope == SYNTHETIC_SCOPE and any(
+                record.get(key) is not value for key, value in SYNTHETIC_RESTRICTIONS.items()):
+            raise ValueError("Synthetic experiment permissions must prohibit runtime use, release and distribution")
+        grants = {}
         for grant in record["sources"]:
             if not isinstance(grant, dict):
                 raise ValueError("Each source grant must be an object")
             sid = grant.get("source_id")
             reference = grant.get("permission_reference")
             permissions = grant.get("permissions")
-            if (not isinstance(sid, str) or not sid.strip() or sid in self.grants
+            if (not isinstance(sid, str) or not sid.strip() or sid in grants
                     or not isinstance(reference, str) or not reference.strip()
                     or not isinstance(permissions, list)
                     or any(op not in (*OPERATIONS.values(), "local_llm_generation") for op in permissions)):
                 raise ValueError("Each source grant requires a unique ID, documented authorization and explicit operations")
-            self.grants[sid] = set(permissions)
+            grants[sid] = set(permissions)
+        self.scope, self.grants = scope, grants
+
+    def require_encounter_scope(self, subject_id):
+        if self.scope == SCOPE and self.grants and subject_id != CASE_ID:
+            raise ValueError("Source permission scope is limited to the DEMO-001 experiment")
 
     def source_reason(self, sid, mode):
         if sid in RESTRICTED_SOURCES:
@@ -289,6 +308,8 @@ def organize_categories(builder, context, draft, withheld):
 def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=None, prepare_only=False,
         llm_factory=None):
     inputs = load_fixture_inputs(fixtures, CASE_ID, extended=True)
+    if inputs[0].get("subject_id") != CASE_ID:
+        raise ValueError("Fixture subject or admission IDs do not match")
     return run_inputs(*inputs, modules=modules, chunks_path=chunks_path, index=index,
                       permission_path=permission_path, device=device, prepare_only=prepare_only,
                       llm_factory=llm_factory)
@@ -297,7 +318,7 @@ def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=N
 def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFAULT_MODULES,
                chunks_path=BGE_INPUT, index=BGE_INTERNAL_OUTPUT, permission_path=None, device=None,
                prepare_only=False, llm_factory=None):
-    """Run the internal DEMO-001 experiment using already loaded patient payloads."""
+    """Run the internal education pipeline for a matching synthetic encounter."""
     start = perf_counter()
     chunks = _internal_chunks(read(chunks_path))
     permissions = SourcePermissions(permission_path, modules, chunks_path)
@@ -316,7 +337,9 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
     start = perf_counter()
     planner = EducationEvidencePlanner(modules)
     planner.planner = TimedPlanner(modules)
-    planned, facts, data = planner.plan_inputs(patient, prediction, discharge, expected_subject_id=CASE_ID)
+    planned, facts, data = planner.plan_inputs(patient, prediction, discharge)
+    subject_id, hadm_id = patient["subject_id"], patient["hadm_id"]
+    permissions.require_encounter_scope(subject_id)
     timings["planner_and_evidence_planner_ms"] = elapsed(start)
     timings["education_planner_ms"] = planner.planner.elapsed_ms
 
@@ -359,7 +382,9 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
         review = EducationGuideReview(generator).review(blocked, ready)
     reviewed = review["draft"] if review else None
     return {
-        "case_id": CASE_ID, "scope": SCOPE, "synthetic_test_only": True, "status": status,
+        "case_id": subject_id, "subject_id": subject_id, "hadm_id": hadm_id,
+        "scope": permissions.scope or (SCOPE if subject_id == CASE_ID else SYNTHETIC_SCOPE),
+        "synthetic_test_only": True, "status": status,
         "runtime_use_enabled": False, "patient_release_enabled": False, "requires_clinician_review": True,
         "model": MODEL, "encoder": BGE_CONFIG, "artifact_hashes": permissions.artifacts,
         "evidence_inventory": inventory, "plan": planned, "context_sections": context["sections"],

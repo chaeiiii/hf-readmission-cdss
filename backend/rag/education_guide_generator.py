@@ -117,12 +117,13 @@ def _mask_medications(text, drugs, prescriptions):
 
     phrases = [mask(sentence) for sentence in re.split(r"(?<=[.!?。])\s+|\n+", text)]
     result = " ".join(sentence for sentence in phrases if sentence)
-    for row in sorted(prescriptions, key=lambda row: -len(row["name"])):
-        name = row["name"].strip()
-        if name and _normalized(name) not in selected and re.search(re.escape(name), result, re.IGNORECASE):
+    labels = [(value.strip(), _normalized(row["name"]) in selected)
+              for row in prescriptions for value in (row["name"], row.get("display_name")) if _normalized(value)]
+    for label, is_selected in sorted(labels, key=lambda entry: -len(entry[0])):
+        if not is_selected and re.search(re.escape(label), result, re.IGNORECASE):
             return ""
-        if name and _normalized(name) in selected:
-            result = re.sub(re.escape(name), "이 약", result, flags=re.IGNORECASE)
+        if is_selected:
+            result = re.sub(re.escape(label), "이 약", result, flags=re.IGNORECASE)
     return result
 
 
@@ -271,7 +272,7 @@ class EducationGuideGenerator:
                 for section in context.get("sections", []):
                     if isinstance(section, dict):
                         blocked.update(_id_list(section.get("conflicted_slots", [])))
-                slots.update({key: deepcopy(snapshot[key]) for key in policy.get("data_keys", [])
+                slots.update({key: deepcopy(snapshot[key]) for key in self.catalog._instruction_keys(snapshot)
                               if key in snapshot and key not in blocked})
         return {"discharge_medications": slots.pop(MEDICATION_SLOT, None),
                 "followup_appointments": slots.pop(APPOINTMENT_SLOT, None),
@@ -680,7 +681,12 @@ class EducationGuideGenerator:
         data.update({MEDICATION_SLOT: medications, TEST_SLOT: clinical["followup_tests"]})
         facts = _conditions(context["confirmed_patient_data"].get("facts", {}), data,
                             _available_slots(data, self.catalog.slots))
-        prescribed_names = tuple(row["name"].strip() for row in medications if row["name"].strip())
+        display_names = {row["name"].strip(): row["display_name"].strip()
+                         for row in medications if _normalized(row.get("display_name"))}
+        prescribed_names = tuple(dict.fromkeys(
+            value.strip() for row in medications for value in (row["name"], row.get("display_name"))
+            if _normalized(value)
+        ))
         blueprints, exclusions = {}, []
         for section in prepared:
             mid = section["module_id"]
@@ -753,7 +759,8 @@ class EducationGuideGenerator:
                     continue
                 entry = {"record": record, "medications": drugs, "tests": tests,
                          "source": source, "medication_scoped": medication_scoped, "required": kid in required,
-                         "prescribed_names": prescribed_names}
+                         "prescribed_names": prescribed_names,
+                         "medication_display_names": {name: display_names[name] for name in drugs if name in display_names}}
                 blueprints[mid].append(entry)
         return blueprints, exclusions
 
@@ -762,8 +769,9 @@ class EducationGuideGenerator:
         record = entry["record"]
         if record["method"] == "direct":
             text = record["text"].strip()
-        labels = [*entry["medications"], *(test["name"] for test in entry["tests"]
-                                          if test["name"].casefold() not in text.casefold())]
+        display = entry.get("medication_display_names", {})
+        labels = [*(display.get(name, name) for name in entry["medications"]),
+                  *(test["name"] for test in entry["tests"] if test["name"].casefold() not in text.casefold())]
         prefix = ", ".join(labels)
         return {"knowledge_id": record["knowledge_id"], "method": record["method"],
                 "confirmed_medications": entry["medications"], "confirmed_tests": entry["tests"],

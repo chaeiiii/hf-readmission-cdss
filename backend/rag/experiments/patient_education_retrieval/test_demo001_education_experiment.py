@@ -9,10 +9,11 @@ from unittest.mock import Mock, patch
 
 from run_demo001_education_experiment import (
     BGE_CONFIG, BGE_INPUT, CASE_DIR, DEFAULT_MODULES, SCOPE, ExperimentContext, ExperimentGenerator,
-    ExperimentRetriever, TimedReview,
+    ExperimentRetriever, TimedReview, SYNTHETIC_RESTRICTIONS, SYNTHETIC_SCOPE,
     SourcePermissions, load_fixture_inputs, read, run, run_inputs,
 )
 from education_planner import EducationPlanner
+from prepare_synthetic_source_permissions import derive_permissions
 from test_education_context_builder import DATA, FACTS, MID, MODULE_RULES, TEST_SOURCE, knowledge, module
 
 
@@ -22,10 +23,11 @@ class DemoExperimentTests(unittest.TestCase):
         self.addCleanup(workspace.cleanup)
         self.temp = Path(workspace.name)
 
-    def permissions(self, modules, sources):
+    def permissions(self, modules, sources, *, scope=SCOPE):
         path = self.temp / "grants.json"
         hashes = SourcePermissions(None, modules, BGE_INPUT).artifacts
-        path.write_text(json.dumps({"scope": SCOPE, **hashes, "sources": sources}), encoding="utf-8")
+        flags = SYNTHETIC_RESTRICTIONS if scope == SYNTHETIC_SCOPE else {}
+        path.write_text(json.dumps({"scope": scope, **hashes, **flags, "sources": sources}), encoding="utf-8")
         return path
 
     def test_no_permission_blocks_all_live_search_and_generation(self):
@@ -68,16 +70,118 @@ class DemoExperimentTests(unittest.TestCase):
         self.assertFalse(result["runtime_use_enabled"])
         self.assertFalse(result["patient_release_enabled"])
 
-    def test_object_run_rejects_non_demo_case_before_search_or_generation(self):
+    def test_object_run_accepts_another_matching_synthetic_encounter(self):
         inputs = load_fixture_inputs(extended=True)
         for document in inputs:
-            document["subject_id"] = "DEMO-002"
+            document.update(subject_id="CASE-SYN-27", hadm_id="VISIT-SYN-42")
+        factory = Mock()
+        report = run_inputs(*inputs, index=self.temp, prepare_only=True, llm_factory=factory)
+        self.assertEqual((report["case_id"], report["subject_id"], report["hadm_id"]),
+                         ("CASE-SYN-27", "CASE-SYN-27", "VISIT-SYN-42"))
+        self.assertTrue(report["synthetic_test_only"])
+        self.assertFalse(report["runtime_use_enabled"])
+        self.assertFalse(report["patient_release_enabled"])
+        factory.assert_not_called()
+
+    def test_object_run_rejects_unmatched_ids_before_search_or_generation(self):
+        for field in ("subject_id", "hadm_id"):
+            with self.subTest(field=field):
+                inputs = load_fixture_inputs(extended=True)
+                inputs[1][field] = "OTHER"
+                factory = Mock()
+                with patch.object(ExperimentRetriever, "search") as search, \
+                        self.assertRaisesRegex(ValueError, "IDs do not match"):
+                    run_inputs(*inputs, index=self.temp, llm_factory=factory)
+                search.assert_not_called()
+                factory.assert_not_called()
+
+    def test_existing_grants_do_not_extend_to_another_subject(self):
+        inputs = load_fixture_inputs(extended=True)
+        for document in inputs:
+            document["subject_id"] = "CASE-SYN-27"
+        source_id = read(DEFAULT_MODULES)["source_registry"][0]["id"]
+        permissions = self.permissions(DEFAULT_MODULES, [{
+            "source_id": source_id, "permission_reference": "Synthetic unit test only",
+            "permissions": ["direct_lookup", "local_llm_generation"],
+        }])
         factory = Mock()
         with patch.object(ExperimentRetriever, "search") as search, \
-                self.assertRaisesRegex(ValueError, "IDs do not match"):
-            run_inputs(*inputs, index=self.temp, llm_factory=factory)
+                self.assertRaisesRegex(ValueError, "limited to the DEMO-001 experiment"):
+            run_inputs(*inputs, index=self.temp, permission_path=permissions, llm_factory=factory)
         search.assert_not_called()
         factory.assert_not_called()
+
+    def test_synthetic_scope_permits_other_subjects_with_protected_flags(self):
+        inputs = load_fixture_inputs(extended=True)
+        for document in inputs:
+            document.update(subject_id="TEST-S5-02", hadm_id="TEST-VISIT-02")
+        source_id = read(DEFAULT_MODULES)["source_registry"][0]["id"]
+        permissions = self.permissions(DEFAULT_MODULES, [{
+            "source_id": source_id, "permission_reference": "Synthetic unit test only",
+            "permissions": ["direct_lookup", "local_llm_generation"],
+        }], scope=SYNTHETIC_SCOPE)
+        factory = Mock()
+        report = run_inputs(*inputs, index=self.temp, permission_path=permissions, prepare_only=True, llm_factory=factory)
+        self.assertEqual(report["scope"], SYNTHETIC_SCOPE)
+        self.assertTrue(report["synthetic_test_only"])
+        self.assertFalse(report["runtime_use_enabled"])
+        self.assertFalse(report["patient_release_enabled"])
+        inputs[2]["synthetic_test_only"] = False
+        with self.assertRaisesRegex(ValueError, "internal synthetic"):
+            run_inputs(*inputs, index=self.temp, permission_path=permissions, llm_factory=factory)
+        inputs[2]["synthetic_test_only"] = True
+        inputs[2]["patient_release_enabled"] = True
+        with self.assertRaisesRegex(ValueError, "internal synthetic"):
+            run_inputs(*inputs, index=self.temp, permission_path=permissions, llm_factory=factory)
+        factory.assert_not_called()
+
+    def test_synthetic_permission_requires_explicit_flags_and_both_hashes(self):
+        permissions = self.permissions(DEFAULT_MODULES, [], scope=SYNTHETIC_SCOPE)
+        baseline = read(permissions)
+        for key, invalid in (
+                ("scope", "unknown_scope"),
+                ("chunks_sha256", "stale"),
+                ("catalog_sha256", "stale"),
+                ("synthetic_test_only", False),
+                ("runtime_use_enabled", True),
+                ("patient_release_enabled", True),
+                ("external_distribution_enabled", True),
+                ("external_distribution_enabled", None)):
+            with self.subTest(key=key, invalid=invalid):
+                record = dict(baseline)
+                if invalid is None:
+                    del record[key]
+                else:
+                    record[key] = invalid
+                permissions.write_text(json.dumps(record), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    SourcePermissions(permissions, DEFAULT_MODULES, BGE_INPUT)
+
+    def test_derivation_preserves_the_21_grants_and_legacy_file(self):
+        registry = read(DEFAULT_MODULES)["source_registry"]
+        grants = [
+            {"source_id": row["id"], "permission_reference": f"Mock documented grant {index}",
+             "permissions": ["direct_lookup" if index % 2 else "rag_search", "local_llm_generation"]}
+            for index, row in enumerate(registry)
+        ]
+        legacy = self.permissions(DEFAULT_MODULES, grants)
+        legacy_record = read(legacy)
+        legacy_record["catalog_sha256"] = "prior-artifact"
+        legacy.write_text(json.dumps(legacy_record), encoding="utf-8")
+        original = legacy.read_bytes()
+        output = self.temp / "new_permissions.json"
+        hashes = derive_permissions(legacy, DEFAULT_MODULES, BGE_INPUT, output)
+        self.assertEqual(hashes, SourcePermissions(None, DEFAULT_MODULES, BGE_INPUT).artifacts)
+        self.assertEqual(read(output), {"scope": SYNTHETIC_SCOPE, **SYNTHETIC_RESTRICTIONS,
+                                        **hashes, "sources": grants})
+        self.assertEqual(len(SourcePermissions(output, DEFAULT_MODULES, BGE_INPUT).grants), 21)
+        with self.assertRaises(FileExistsError):
+            derive_permissions(legacy, DEFAULT_MODULES, BGE_INPUT, output)
+        self.assertEqual(legacy.read_bytes(), original)
+        legacy.write_text(json.dumps(dict(legacy_record, sources=grants[:-1])), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "21 existing source grants"):
+            derive_permissions(legacy, DEFAULT_MODULES, BGE_INPUT, self.temp / "incomplete.json")
+        self.assertFalse((self.temp / "incomplete.json").exists())
 
     def test_mock_generation_and_review_use_only_synthetic_permitted_evidence(self):
         modules = self.temp / "modules.json"
@@ -93,7 +197,7 @@ class DemoExperimentTests(unittest.TestCase):
         permissions = self.permissions(modules, [{
             "source_id": source_id, "permission_reference": "Synthetic unit test only",
             "permissions": ["direct_lookup", "local_llm_generation"],
-        }])
+        }], scope=SYNTHETIC_SCOPE)
         llm = Mock()
         llm.generate.side_effect = [
             json.dumps({"sections": [{"module_id": "EDU_01a", "text": f"{text} {text}",
@@ -104,6 +208,8 @@ class DemoExperimentTests(unittest.TestCase):
         generate = ExperimentGenerator.generate
         review = TimedReview.review
         inputs = load_fixture_inputs(extended=True)
+        for document in inputs:
+            document.update(subject_id="TEST-S5-03", hadm_id="TEST-VISIT-03")
 
         def diagnostic_generation(generator, context, *, diagnostics):
             diagnostics.append({"generated_text": "mock rejected text", "scoped_evidence_text": "mock source",

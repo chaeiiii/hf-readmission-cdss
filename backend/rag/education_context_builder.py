@@ -212,7 +212,7 @@ class EducationContextBuilder:
         clean_data = {key: value for key, value in data.items() if key not in blocked_slots}
         clean_facts = {key: value for key, value in original_facts.items() if key not in blocked_slots}
         separate_instructions = self.instruction_policy.get("assembly") == "independent_of_evidence"
-        instruction_keys = set(self.instruction_policy.get("data_keys", [])) if separate_instructions else set()
+        instruction_keys = set(self._instruction_keys(clean_data)) if separate_instructions else set()
         present = _available_slots(clean_data, self.slots | instruction_keys)
         facts = _conditions(clean_facts, clean_data, present)
         can_use, direct_enabled, rag_enabled = self._access(plan)
@@ -507,8 +507,15 @@ class EducationContextBuilder:
         if owner:
             state["shared_from"] = owner
 
+    def _instruction_keys(self, data):
+        optional = ("confirmed_discharge_reference_weight", "confirmed_weight_contact_criteria")
+        return tuple(dict.fromkeys([*self.instruction_policy.get("data_keys", []),
+                                    *(key for key in optional if key in data)]))
+
     def _confirmed_instructions(self, data, facts, present, blocked):
-        keys = self.instruction_policy.get("data_keys", [])
+        keys = self._instruction_keys(data)
+        if data.get("confirmed_followup_appointments") == [] and facts.get("confirmed_followup_appointments") is True:
+            present = present | {"confirmed_followup_appointments"}
         keep_unknown = self.instruction_policy.get("preserve_unknown") is True
         return {
             key: deepcopy(data[key]) if key in present and facts.get(key) is True and key not in blocked else None

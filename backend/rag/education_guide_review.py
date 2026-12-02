@@ -378,6 +378,9 @@ class EducationGuideReview:
                         if row.get("rendered_in") == mid and row["knowledge_id"] in ids}
             bindings = {kid: {"medications": scoped[kid]["medications"], "tests": scoped[kid]["tests"]}
                         for kid in ids if kid in scoped and (scoped[kid]["medications"] or scoped[kid]["tests"])}
+            for kid, binding in bindings.items():
+                if scoped[kid].get("medication_display_names"):
+                    binding["medication_display_names"] = scoped[kid]["medication_display_names"]
             texts = ({part["knowledge_id"]: part["text"] for part in section["components"] if part["method"] == "rag"}
                      if hybrid else dict.fromkeys(ids, section["text"]))
             projection = {"id": mid, "patient_specific_text": "\n".join(texts.values()) if hybrid else section["text"],
