@@ -59,18 +59,30 @@ REQUIRED_DATA_SLOTS = {
     "EDU_07c": "confirmed_cardiac_rehabilitation_plan",
 }
 
-SHAP_EMPHASIS = {
+_LAB_SHAP_EMPHASIS = {
     "creatinine": ("EDU_09a", "EDU_SHARED_LAB_01"),
     "bun": ("EDU_09a", "EDU_SHARED_LAB_01"),
-    "egfr": ("EDU_09a", "EDU_SHARED_LAB_01"),
     "sodium": ("EDU_10a", "EDU_SHARED_LAB_01"),
     "potassium": ("EDU_10a", "EDU_SHARED_LAB_01"),
-    "prior_admissions": ("EDU_11a",),
+}
+SHAP_EMPHASIS = {
+    **_LAB_SHAP_EMPHASIS,
+    "prior_admission_count": ("EDU_11a",),
 }
 
 
 def _normalized(value):
     return value.strip().casefold() if isinstance(value, str) else ""
+
+
+def _shap_concept(feature):
+    name = _normalized(feature)
+    if name in SHAP_EMPHASIS:
+        return name
+    base, _, suffix = name.rpartition("_")
+    if suffix in {"first", "last"} and base in _LAB_SHAP_EMPHASIS:
+        return base
+    return None
 
 
 def _available(value):
@@ -337,7 +349,7 @@ class EducationPlanner:
 
         emphasis = {}
         for feature in shap_top_features or ():
-            for mid in SHAP_EMPHASIS.get(_normalized(feature), ()):
+            for mid in SHAP_EMPHASIS.get(_shap_concept(feature), ()):
                 if mid in by_id:
                     emphasis.setdefault(mid, len(emphasis))
         order = sorted(by_id, key=lambda mid: emphasis.get(mid, len(emphasis)))

@@ -8,14 +8,14 @@ from types import SimpleNamespace
 
 if __package__:
     from .education_guide_generator import PROHIBITED_INSTRUCTION, _Blocked, _test_binding_matches, _unique_json_object
-    from .education_planner import SHAP_EMPHASIS
+    from .education_planner import SHAP_EMPHASIS, _shap_concept
     from .evaluate_rag_grounding import VERDICTS, make_prompt
     from .guide_orchestrator import repair_draft, target_warnings
     from .llm_client import OllamaGenerationError
     from .patient_guide_validator import validate_patient_guide
 else:
     from education_guide_generator import PROHIBITED_INSTRUCTION, _Blocked, _test_binding_matches, _unique_json_object
-    from education_planner import SHAP_EMPHASIS
+    from education_planner import SHAP_EMPHASIS, _shap_concept
     from evaluate_rag_grounding import VERDICTS, make_prompt
     from guide_orchestrator import repair_draft, target_warnings
     from llm_client import OllamaGenerationError
@@ -82,8 +82,8 @@ def _priority_education(draft, context, semantic_review, prediction):
         name, value = feature.get("feature"), feature.get("shap_value_pp")
         if not isinstance(name, str) or type(value) not in (int, float) or not 0 < value < math.inf:
             continue
-        concept = name.strip().casefold().removesuffix("_first").removesuffix("_last")
-        if concept in SHAP_EMPHASIS:
+        concept = _shap_concept(name)
+        if concept is not None:
             positive.append((value, concept))
 
     applicable = {row["module_id"] for row in context["sections"]

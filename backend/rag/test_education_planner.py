@@ -77,12 +77,18 @@ class EducationPlannerTests(unittest.TestCase):
     def test_shap_only_changes_emphasis_order(self):
         facts = {"confirmed_heart_failure": True, "confirmed_prior_admission_history": True}
         no_shap = self.planner.plan(facts)
-        with_shap = self.planner.plan(facts, shap_top_features=["creatinine", "prior_admissions", "potassium"])
+        with_shap = self.planner.plan(facts, shap_top_features=["creatinine_first", "prior_admission_count", "potassium_last"])
         self.assertEqual(with_shap["emphasis_order"][0], "EDU_11a")
         for key in no_shap.keys() - {"emphasis_order"}:
             self.assertEqual(no_shap[key], with_shap[key])
         self.assertNotIn("EDU_09a", with_shap["emphasis_order"])
         self.assertNotIn("EDU_10a", with_shap["emphasis_order"])
+
+    def test_shap_admission_count_does_not_select_unconfirmed_education(self):
+        facts = {"confirmed_heart_failure": True}
+        self.assertEqual(self.planner.plan(facts),
+                         self.planner.plan(facts, shap_top_features=["prior_admission_count"]))
+        self.assertNotIn("EDU_11a", by_module(self.planner.plan(facts)["selected"]))
 
     def test_shared_lab_module_owns_the_common_candidate_once(self):
         plan = self.planner.plan({"confirmed_heart_failure": True, "confirmed_ckd": True},

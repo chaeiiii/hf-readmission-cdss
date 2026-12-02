@@ -6,10 +6,10 @@ from pathlib import Path
 
 if __package__:
     from .education_context_builder import EducationContextBuilder
-    from .education_planner import DEFAULT_MODULES, SHAP_EMPHASIS, EducationPlanner
+    from .education_planner import DEFAULT_MODULES, EducationPlanner, _shap_concept
 else:
     from education_context_builder import EducationContextBuilder
-    from education_planner import DEFAULT_MODULES, SHAP_EMPHASIS, EducationPlanner
+    from education_planner import DEFAULT_MODULES, EducationPlanner, _shap_concept
 
 
 CODE_ONLY = {"EDU_02b", "EDU_08a"}
@@ -79,9 +79,8 @@ def _shap_topics(prediction):
     for row in features:
         if not isinstance(row, dict) or not isinstance(row.get("feature"), str):
             raise ValueError("Expected a SHAP feature name")
-        name = row["feature"].strip().casefold()
-        concept = name.removesuffix("_first").removesuffix("_last")
-        if concept in SHAP_EMPHASIS and concept not in topics:
+        concept = _shap_concept(row["feature"])
+        if concept is not None and concept not in topics:
             topics.append(concept)
     return topics
 

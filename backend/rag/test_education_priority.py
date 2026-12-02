@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from education_context_builder import EducationContextBuilder
 from education_evidence_planner import CASE_DIR, EducationEvidencePlanner, _shap_topics
 from education_guide_generator import EducationGuideGenerator
-from education_guide_review import EducationGuideReview
+from education_guide_review import EducationGuideReview, _priority_education
 import test_education_guide_generator as fixtures
 
 
@@ -105,6 +105,37 @@ class EducationPriorityTests(unittest.TestCase):
             self.assertNotIn(text, output)
             self.assertNotIn(text, prompt)
         self.assertFalse(intensive["patient_release_enabled"])
+
+    def test_g0_feature_mapping_filters_unknown_and_missing_indicators(self):
+        features = [f"{lab}_{position}" for lab in ("creatinine", "bun", "sodium", "potassium")
+                    for position in ("first", "last")]
+        ignored = ["egfr", "egfr_last", "creatinine_first_missing", "bun_last_missing",
+                   "sodium_first_missing", "potassium_last_missing", "prior_admission_count_missing",
+                   "prior_admissions", "wbc_last"]
+        prediction = dict(self.intensive, top_features=[
+            {"feature": name} for name in ignored + features + ["prior_admission_count"]
+        ])
+        self.assertEqual(_shap_topics(prediction), ["creatinine", "bun", "sodium", "potassium",
+                                                   "prior_admission_count"])
+
+    def test_priority_admission_count_reuses_only_selected_verified_text_once(self):
+        mid = "EDU_11a"
+        section = {"module_id": mid, "text": "Confirmed admission education.", "evidence_ids": ["KN_SYN"]}
+        draft = {"sections": [section]}
+        eligible = {"module_id": mid, "missing_evidence_ids": [], "evidence_conflicts": []}
+        check = {"module_id": mid, "verdict": "supported", "supported_evidence_ids": ["KN_SYN"]}
+        review = {"status": "assisted_support", "sections": [check]}
+        prediction = dict(self.intensive, top_features=[
+            {"feature": "prior_admission_count", "direction": "increase", "shap_value_pp": weight}
+            for weight in (2, 1)
+        ])
+        self.assertEqual(_priority_education(draft, {"sections": [eligible]}, review, prediction), [section])
+        self.assertEqual(_priority_education(draft, {"sections": []}, review, prediction), [])
+        self.assertEqual(_priority_education(draft, {"sections": [eligible]},
+                                            dict(review, sections=[]), prediction), [])
+        prediction["top_features"][0]["feature"] = "prior_admission_count_missing"
+        prediction["top_features"][1]["feature"] = "prior_admissions"
+        self.assertEqual(_priority_education(draft, {"sections": [eligible]}, review, prediction), [])
 
     def test_unverified_or_nonpositive_features_receive_no_priority(self):
         context, generator, _ = self.build_synthetic_review()
