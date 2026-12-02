@@ -7,6 +7,7 @@ import unittest
 from backend.rag.experiments.patient_education_retrieval.run_demo001_education_experiment import (
     load_fixture_inputs, run_inputs,
 )
+from education_planner import S5_RISK_THRESHOLD
 from education_response import build_education_response
 
 
@@ -130,14 +131,14 @@ class EducationResponseTests(unittest.TestCase):
                                                    "assigned_group": None, "additional_followup_required": None,
                                                    "reason": "threshold_mismatch"})
         patient, prediction, discharge = inputs
-        g0_prediction = dict(prediction, readmission_probability=0.30, threshold=0.30)
-        del g0_prediction["management_group"]
-        g0_result = run_inputs(patient, g0_prediction, discharge, prepare_only=True)
-        g0_response = build_education_response(g0_result, subject_id=patient["subject_id"],
+        s5_prediction = dict(prediction, readmission_probability=S5_RISK_THRESHOLD, threshold=S5_RISK_THRESHOLD)
+        del s5_prediction["management_group"]
+        s5_result = run_inputs(patient, s5_prediction, discharge, prepare_only=True)
+        s5_response = build_education_response(s5_result, subject_id=patient["subject_id"],
                                                hadm_id=patient["hadm_id"])
-        self.assertEqual(g0_response["risk_policy"], {"status": "assigned", "assigned_group": "\uc9d1\uc911\uad00\ub9ac\uad70",
+        self.assertEqual(s5_response["risk_policy"], {"status": "assigned", "assigned_group": "\uc9d1\uc911\uad00\ub9ac\uad70",
                                                       "additional_followup_required": True})
-        self.assertNotIn("readmission_probability", json.dumps(g0_response))
-        self.assertEqual(g0_response["education_categories"], response["education_categories"])
+        self.assertNotIn("readmission_probability", json.dumps(s5_response))
+        self.assertEqual(s5_response["education_categories"], response["education_categories"])
         for name in ("rule_validation", "semantic_validation", "objective_validation"):
             self.assertEqual(response["validation"][name]["status"], "not_run")

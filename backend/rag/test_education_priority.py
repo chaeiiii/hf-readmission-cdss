@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock
 
+from education_planner import S5_RISK_THRESHOLD
 from education_context_builder import EducationContextBuilder
 from education_evidence_planner import CASE_DIR, EducationEvidencePlanner, _shap_topics
 from education_guide_generator import EducationGuideGenerator
@@ -26,8 +27,8 @@ class EducationPriorityTests(unittest.TestCase):
         self.planner = EducationEvidencePlanner()
         self.planning, self.facts, self.data = self.planner.plan_fixture(extended=True)
         self.standard = json.loads((CASE_DIR / "DEMO-001_prediction_response.json").read_text(encoding="utf-8-sig"))
-        self.standard["threshold"] = 0.30
-        self.intensive = dict(self.standard, management_group="\uc9d1\uc911\uad00\ub9ac\uad70", readmission_probability=0.30)
+        self.standard["threshold"] = S5_RISK_THRESHOLD
+        self.intensive = dict(self.standard, management_group="\uc9d1\uc911\uad00\ub9ac\uad70", readmission_probability=S5_RISK_THRESHOLD)
 
     def build_synthetic_review(self):
         temp = TemporaryDirectory()

@@ -257,14 +257,14 @@ def _objective_plan(module, knowledge, facts, data):
         objectives.append(dict(definition, candidates=candidates))
     return objectives
 
-G0_RISK_THRESHOLD = 0.30
+S5_RISK_THRESHOLD = 0.3294966258804802
 _STANDARD_GROUP = "\ud45c\uc900\uad00\ub9ac\uad70"
 _INTENSIVE_GROUP = "\uc9d1\uc911\uad00\ub9ac\uad70"
 
 
 def _risk_policy(prediction=None):
     """Resolve a group from the internal probability and check supplied metadata."""
-    policy = {"status": "pending_confirmation", "threshold": G0_RISK_THRESHOLD,
+    policy = {"status": "pending_confirmation", "threshold": S5_RISK_THRESHOLD,
               "general": {"active": False}, "intensive": {"active": False},
               "assigned_group": None, "additional_followup_required": None}
     if prediction is None:
@@ -276,9 +276,9 @@ def _risk_policy(prediction=None):
     probability = prediction["readmission_probability"]
     if type(probability) not in (int, float) or not 0 <= probability <= 1:
         return dict(policy, reason="invalid_probability")
-    if "threshold" in prediction and prediction["threshold"] != G0_RISK_THRESHOLD:
+    if "threshold" in prediction and prediction["threshold"] != S5_RISK_THRESHOLD:
         return dict(policy, reason="threshold_mismatch")
-    intensive = probability >= G0_RISK_THRESHOLD
+    intensive = probability >= S5_RISK_THRESHOLD
     group = _INTENSIVE_GROUP if intensive else _STANDARD_GROUP
     if "management_group" in prediction and prediction["management_group"] != group:
         return dict(policy, reason="management_group_mismatch")
