@@ -694,13 +694,17 @@ class EducationGuideGenerator:
                 mode = "direct_lookup" if record["method"] == "direct" else "rag_detail"
                 matching_links = [link for objective in definitions for link in objective["candidates"]
                                   if link["knowledge_id"] == kid and link.get("lookup_mode") == mode]
-                groups_for_links = [groups + list(_requirements(link.get("additional_applicability", {})))
-                                    for link in matching_links] or [groups]
+                scopes = [
+                    (groups + list(_requirements(link.get("additional_applicability", {}))),
+                     link.get("required_formulations") if mid == "EDU_02c" else None)
+                    for link in matching_links
+                ] or [(groups, None)]
 
                 medication_scoped = (mid == "EDU_02c" or bool(item.get("medication_education_topic"))
                                      or any(_medication_condition(key) for group in groups for key in group))
                 drugs = list(dict.fromkeys(
-                    name for rules in groups_for_links for name in _matching_medications(medications, rules, facts)
+                    name for rules, forms in scopes for name in _matching_medications(
+                        medications, rules, facts, required_formulations=forms)
                 )) if medication_scoped and facts.get(MEDICATION_SLOT) is True else []
                 if medication_scoped and not drugs:
                     exclusions.append({"module_id": mid, "knowledge_id": kid, "reason": "no_confirmed_medication_match"})

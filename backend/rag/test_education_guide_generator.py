@@ -269,7 +269,8 @@ class EducationGuideGeneratorTests(unittest.TestCase):
                          ["missing", "missing", "not_generated"])
 
 
-    def hybrid_medication_context(self, names=("carvedilol",), *, distinct_scopes=False):
+    def hybrid_medication_context(self, names=("carvedilol",), *, distinct_scopes=False, formulations=None,
+                                  supplement_requires_formulation=False):
         mid = "EDU_02c"
         target = module(mid)
         rows = [
@@ -299,14 +300,22 @@ class EducationGuideGeneratorTests(unittest.TestCase):
                 "objective_id": f"{mid}.{kid}", "kind": "fixed_required" if mode == "direct_lookup" else "optional",
                 "candidates": [{"knowledge_id": kid, "lookup_mode": mode}],
             })
+        if supplement_requires_formulation:
+            target["v4_knowledge_linkage"]["evidence_objectives"][-1]["candidates"][0][
+                "required_formulations"] = ["tablet"]
         self.catalog["education_objective_policy"] = {"confirmed_instructions": {
             "assembly": "independent_of_evidence", "data_keys": ["confirmed_discharge_medications"],
         }}
         self.write_catalog()
         plan = {"status": "synthetic_approved", "runtime_use_enabled": True, "direct_lookup_enabled": True,
                 "rag_search_enabled": True, "selected": [dict(selected(mid), rag_allowed_by_module_policy=True)]}
-        meds = [{"name": name, "formulation": "tablet",
-                 "drug_class": "beta_blocker" if name == "carvedilol" else "diuretic"} for name in names]
+        meds = [{"name": name, "drug_class": "beta_blocker" if name == "carvedilol" else "diuretic"}
+                for name in names]
+        for row in meds:
+            if formulations is None:
+                row["formulation"] = "tablet"
+            elif row["name"] in formulations:
+                row["formulation"] = formulations[row["name"]]
         builder = EducationContextBuilder(self.path)
 
         def acquire(_plan, _selected, _mid, _facts, _needs, _query, found, _rejected, approved_rows):
@@ -322,6 +331,38 @@ class EducationGuideGeneratorTests(unittest.TestCase):
             self.context = builder.build(plan, {"confirmed_heart_failure": True},
                                          {"confirmed_discharge_medications": meds}, queries=queries)
         return EducationGuideGenerator(self.path, llm=self.llm)
+
+    def test_hybrid_formulation_specific_evidence_uses_the_same_prescription(self):
+        for form in (None, "capsule", "TABLET"):
+            with self.subTest(form=form):
+                formulations = {"furosemide": "tablet"}
+                if form is not None:
+                    formulations["carvedilol"] = form
+                generator = self.hybrid_medication_context(
+                    ("carvedilol", "furosemide"), distinct_scopes=True, formulations=formulations,
+                    supplement_requires_formulation=True)
+
+                def respond(prompt):
+                    rows = json.loads(prompt.splitlines()[-1])["sections"]
+                    return json.dumps({"sections": [
+                        {"module_id": row["module_id"], "text": row["evidence"][0]["text"],
+                         "evidence_ids": row["required_evidence_ids"]} for row in rows
+                    ]})
+                self.llm.generate.side_effect = respond
+                draft = generator.generate(self.context)
+                components = {row["knowledge_id"]: row for row in draft["sections"][0]["components"]}
+                self.assertEqual(components["KN_001"]["confirmed_medications"], ["carvedilol"])
+                self.assertEqual(components["OVERVIEW"]["confirmed_medications"], ["furosemide"])
+                if form == "TABLET":
+                    self.assertEqual(components["SUPPLEMENT"]["confirmed_medications"], ["carvedilol"])
+                else:
+                    self.assertNotIn("SUPPLEMENT", components)
+                medication = draft["confirmed_clinical_plan"]["discharge_medications"][0]
+                if form is None:
+                    self.assertNotIn("formulation", medication)
+                else:
+                    self.assertEqual(medication["formulation"], form)
+                self.assertFalse(draft["patient_release_enabled"])
 
     def test_hybrid_prompts_only_bound_supplement_and_keeps_code_owned_medication_role(self):
         generator = self.hybrid_medication_context()

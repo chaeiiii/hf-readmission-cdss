@@ -21,8 +21,9 @@ class EducationEvidencePlannerTests(unittest.TestCase):
 
     def test_demo_modules_evidence_and_queries(self):
         routes = {row["module_id"]: row for row in self.result["modules"]}
-        self.assertEqual(len(routes), 16)
-        self.assertEqual(len(self.result["education_plan"]["excluded"]), 11)
+        self.assertEqual(len(routes), 17)
+        self.assertEqual(len(self.result["education_plan"]["excluded"]), 10)
+        self.assertEqual(routes["EDU_02c"]["required_evidence_ids"], ["KN_008", "KN_009", "KN_010", "KN_012"])
         self.assertEqual(routes["EDU_02b"]["route"], "confirmed_data_only")
         self.assertEqual(routes["EDU_08a"]["route"], "confirmed_data_only")
         self.assertEqual(routes["EDU_01c"]["required_evidence_ids"], ["KN_056"])
@@ -35,7 +36,7 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         self.assertEqual(routes["EDU_04a"]["required_evidence_ids"], ["KN_083"])
         self.assertEqual(routes["EDU_09a"]["required_evidence_ids"], ["KN_024"])
         self.assertEqual(routes["EDU_09a"]["shared_module_ids"], ["EDU_SHARED_LAB_01"])
-        self.assertEqual(list(self.result["queries"]), ["EDU_08c"])
+        self.assertEqual(list(self.result["queries"]), ["EDU_02c", "EDU_08c"])
         query, = self.result["queries"]["EDU_08c"]
         self.assertEqual(query["objective_id"], "EDU_08c.KN_065")
         for term in ("크레아티닌", "BUN", "나트륨", "칼륨"):
@@ -72,6 +73,33 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         self.assertEqual(states[f"{mid}.KN_008"], "withheld")
         self.assertFalse(context["patient_release_enabled"])
 
+    def test_medication_objectives_do_not_require_any_formulation(self):
+        baseline, facts, data = self.planner.plan_fixture(extended=True)
+        mid = "EDU_02c"
+        for remove_count in (1, len(data["confirmed_discharge_medications"])):
+            with self.subTest(remove_count=remove_count):
+                without_forms = deepcopy(data)
+                for med in without_forms["confirmed_discharge_medications"][:remove_count]:
+                    med.pop("formulation")
+                result = self.planner.plan(facts, without_forms)
+                self.assertEqual(result["required_evidence"][mid], baseline["required_evidence"][mid])
+                self.assertEqual(result["queries"][mid], baseline["queries"][mid])
+                context = self.planner.build_context(result, facts, without_forms)
+                self.assertEqual(context["confirmed_discharge_instructions"]["confirmed_discharge_medications"],
+                                 without_forms["confirmed_discharge_medications"])
+                self.assertFalse(context["patient_release_enabled"])
+
+    def test_medication_education_cannot_be_enabled_by_an_unsupported_confirmation_flag(self):
+        _, facts, data = self.planner.plan_fixture(extended=True)
+        for confirmed, medications in ((False, data["confirmed_discharge_medications"]),
+                                       (True, None), (True, []),
+                                       (True, [{"name": "unmatched medication"}])):
+            with self.subTest(confirmed=confirmed, medications=medications):
+                plan = self.planner.plan(
+                    dict(facts, confirmed_discharge_medications=confirmed, confirmed_prescription_education_context=True),
+                    dict(data, confirmed_discharge_medications=medications))
+                self.assertNotIn("EDU_02c", {row["module_id"] for row in plan["modules"]})
+
     def test_digoxin_objectives_require_confirmed_medication_and_lab(self):
         def check(catalog_plan, expected):
             for mid in ("EDU_02c", "EDU_08c"):
@@ -83,7 +111,7 @@ class EducationEvidencePlannerTests(unittest.TestCase):
                 self.assertEqual(link["confirmed_test_codes"], ["digoxin_level"] if expected else [])
 
         _, facts, data = self.planner.plan_fixture(extended=True)
-        digoxin = {"name": "digoxin", "formulation": "tablet"}
+        digoxin = {"name": "digoxin"}
         tests = data["confirmed_followup_tests"] + [{"code": "digoxin_level"}]
         meds = data["confirmed_discharge_medications"] + [digoxin]
         check(self.planner.plan(facts, dict(data, confirmed_discharge_medications=meds)), False)
@@ -164,7 +192,7 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         self.assertEqual(symptoms["missing_evidence_ids"], ["KN_083"])
         self.assertEqual(symptoms["evidence_keys"], [])
 
-    def test_symptom_direct_lookup_reuses_draft_and_leaves_existing_chunks_identical(self):
+    def test_symptom_direct_lookup_reuses_draft_and_preserves_indexed_chunk_content(self):
         knowledge = self.planner.planner.knowledge
         module = next(row for row in self.planner.planner.modules if row["id"] == "EDU_04a")
         direct = knowledge["KN_083"]
@@ -179,6 +207,12 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             output = Path(tmp) / "chunks.json"
             exported = write_chunks(self.planner.modules_path, output, version="v3")
+        # Only the two versioned rows rebuilt from v4 receive the new display label.
+        # Legacy rows keep their v3 metadata, and retrieval does not evaluate the label.
+        for chunk in existing["chunks"]:
+            if chunk["knowledge_id"] in {"KN_069", "KN_070"}:
+                labels = chunk["module_applicability"]["EDU_02c"]["required_confirmations"]
+                labels[0] = "\ud655\uc815 \ud1f4\uc6d0 \ucc98\ubc29\uc758 \uc57d\uba85"
         self.assertEqual(exported["chunks"], existing["chunks"])
         self.assertEqual(exported["counts"]["direct_lookup_excluded"], 40)
         self.assertIn({"knowledge_id": "KN_083", "reason": "direct_lookup"}, exported["excluded_items"])

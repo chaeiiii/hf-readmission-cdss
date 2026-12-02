@@ -3,7 +3,7 @@
 Pass confirmed_facts as v4 condition names mapped to True, False or None.
 Pass confirmed_data as confirmed slots only. Supported structured inputs include
 confirmed_hf_type (HFrEF/HFmrEF/HFpEF/HFimpEF), confirmed_discharge_medications
-(name, formulation, optional drug_class), and confirmed_followup_tests (code).
+(name, optional formulation and drug_class), and confirmed_followup_tests (code).
 Drug classes and test codes are normalized by the caller. Unstructured chart
 text, inpatient drugs and raw lab values do not establish eligibility.
 """
@@ -19,7 +19,7 @@ DEFAULT_MODULES = Path(__file__).resolve().parent / "data" / "education_modules_
 MODULE_CONFIRMATIONS = {
     "EDU_01c": (("confirmed_supported_hf_type",),),
     "EDU_02b": (("confirmed_discharge_medications",),),
-    "EDU_02c": (("confirmed_discharge_medication_details",), ("confirmed_prescription_education_context",)),
+    "EDU_02c": (("confirmed_discharge_medications",), ("confirmed_prescription_education_context",)),
     "EDU_04b": (("confirmed_worsening_response_plan",),),
     "EDU_04c": (("confirmed_emergency_response_plan",),),
     "EDU_05b": (("confirmed_diet_instructions_and_comorbidities_review",),),
@@ -124,8 +124,6 @@ def _conditions(confirmed_facts, data, slots):
     if medications is not None and facts.get("confirmed_discharge_medications") is True:
         names = {_normalized(row["name"]) for row in medications}
         classes = {_normalized(row.get("drug_class")) for row in medications}
-        details = bool(medications) and all(_normalized(row.get("formulation")) for row in medications)
-        record("confirmed_discharge_medication_details", details)
         for group, condition in {
             "acei": "ACEi", "arni": "ARNI", "beta_blocker": "beta_blocker",
             "mra": "MRA", "sglt2i": "SGLT2i", "diuretic": "diuretic",
@@ -149,9 +147,14 @@ def _conditions(confirmed_facts, data, slots):
             record("confirmed_discharge_medication_is_digoxin")
         if "digoxin" in names or "beta_blocker" in classes:
             record("confirmed_discharge_medication_matches_beta_blocker_or_digoxin")
-        if details and (classes & {"acei", "arb", "arni", "mra", "beta_blocker", "sglt2i", "diuretic"}
-                        or names & {"digoxin", "furosemide", "empagliflozin"}):
-            record("confirmed_prescription_education_context")
+        eligible = [row for row in medications if row.get("education_applicability_confirmed") is not False]
+        if facts.get("confirmed_prescription_education_context") is not False:
+            facts["confirmed_prescription_education_context"] = any(
+                _normalized(row.get("drug_class")) in {"acei", "arb", "arni", "beta_blocker", "mra", "sglt2i", "diuretic"}
+                or _normalized(row["name"]) in {"digoxin", "furosemide", "empagliflozin"} for row in eligible
+            )
+    elif facts.get("confirmed_prescription_education_context") is True:
+        facts["confirmed_prescription_education_context"] = None
     if tests is not None and facts.get("confirmed_followup_tests") is True:
         codes = {_normalized(row["code"]) for row in tests}
         if codes:
@@ -198,11 +201,18 @@ def _medication_condition(key):
                            "confirmed_discharge_furosemide"))
 
 
-def _matching_medications(medications, groups, facts):
-    """Apply the same confirmed prescription facts to each actual prescription."""
+def _matching_medications(medications, groups, facts, *, required_formulations=None):
+    """Match all conditions, including any formulation requirement, on the same prescription."""
+    forms = None
+    if required_formulations is not None:
+        if not isinstance(required_formulations, list) or not required_formulations or not all(
+                _normalized(value) for value in required_formulations):
+            return []
+        forms = {_normalized(value) for value in required_formulations}
     names = {}
     for row in _records(medications, "name") or ():
-        if row.get("education_applicability_confirmed") is False:
+        if (row.get("education_applicability_confirmed") is False
+                or (forms is not None and _normalized(row.get("formulation")) not in forms)):
             continue
         derived = _conditions({}, {"confirmed_discharge_medications": [row]},
                               {"confirmed_discharge_medications"})
@@ -250,7 +260,9 @@ def _objective_plan(module, knowledge, facts, data):
                     facts.get("confirmed_relevant_tests_or_cmp") is True
                     and ("cmp" in tests or has_combination)
                 )
-            applies = (module_applies and (module["id"] != "EDU_02c" or bool(medications))
+            medication_matches = module["id"] != "EDU_02c" or bool(_matching_medications(
+                medications, groups, confirmed, required_formulations=link.get("required_formulations")))
+            applies = (module_applies and medication_matches
                        and not _unmet_groups(confirmed, groups) and (not codes or bool(matching_codes)))
             candidates.append(dict(link, lookup_mode=link.get("lookup_mode", item["intended_use_after_approval"]),
                                    applicable=applies, confirmed_test_codes=matching_codes))
