@@ -1,0 +1,186 @@
+"""Deterministic presentation of reviewed education and confirmed discharge instructions."""
+
+
+_TITLES = ("심부전 이해", "약물 복용", "체중 관리", "증상 관찰과 연락", "식사", "수분",
+           "신체활동", "외래와 추적 검사", "신장 관리", "전해질 관리", "퇴원 후 관리")
+_PLAN_REF = "/confirmed_clinical_plan"
+_OTHER_FIELDS = (
+    ("EDU_03", "confirmed_discharge_reference_weight", "기준 체중", "kg"),
+    ("EDU_03", "confirmed_weight_contact_criteria", "체중 변화 연락 기준", None),
+    ("EDU_04", "confirmed_contact_information", "확정 연락처", None),
+    ("EDU_05", "confirmed_diet_instructions", "확정 식이 지침", None),
+    ("EDU_06", "confirmed_fluid_instructions", "확정 수분 지침", None),
+    ("EDU_07", "confirmed_activity_instructions", "확정 활동 지침", None),
+)
+_FIELDS = {
+    "confirmed_weight_contact_criteria": (("gain_kg", "체중 증가량", "kg"), ("within_hours", "기준 시간", "시간"),
+                                          ("instructions", "", None)),
+    "confirmed_contact_information": (("facility_name", "", None), ("contact_desk", "", None),
+                                      ("contact_phone", "", None), ("contact_hours", "", None)),
+    "confirmed_fluid_instructions": (("daily_limit_ml", "하루 제한량", "mL"), ("instructions", "", None)),
+}
+
+
+def _labelled(value, label="", unit=None):
+    if value is None or value == "":
+        return ""
+    prefix = f"{label} · " if label else ""
+    return f"{prefix}{value}{' ' + unit if unit else ''}"
+
+
+def _row_fields(row, fields):
+    return [text for key, label, unit in fields if (text := _labelled(row.get(key), label, unit))]
+
+
+def _key(name):
+    return name.strip().casefold() if isinstance(name, str) else ""
+
+
+def _add_line(block, text, *, module_id=None, evidence_ids=()):
+    if not text:
+        return
+    if module_id is not None and module_id not in block["module_ids"]:
+        block["module_ids"].append(module_id)
+    for evidence_id in evidence_ids:
+        if evidence_id not in block["evidence_ids"]:
+            block["evidence_ids"].append(evidence_id)
+    for line in block["lines"]:
+        if " ".join(line["text"].split()) == " ".join(text.split()):
+            break
+    else:
+        line = {"text": text, "evidence_ids": [], "module_ids": []}
+        block["lines"].append(line)
+    for evidence_id in evidence_ids:
+        if evidence_id not in line["evidence_ids"]:
+            line["evidence_ids"].append(evidence_id)
+    if module_id is not None and module_id not in line["module_ids"]:
+        line["module_ids"].append(module_id)
+
+
+def compose_education_guide(response: dict) -> dict:
+    """Compose an already filtered clinician response, including a saved response."""
+    categories = {}
+    for index, title in enumerate(_TITLES, 1):
+        category_id = f"EDU_{index:02}"
+        categories[category_id] = {"category_id": category_id, "title": title, "blocks": []}
+
+    def block(category_id, key, kind, heading=None):
+        result = {"block_id": f"{category_id}.{key}", "kind": kind, "heading": heading,
+                  "module_ids": [], "evidence_ids": [], "clinical_refs": [], "lines": []}
+        categories[category_id]["blocks"].append(result)
+        return result
+
+    plan = response.get("confirmed_clinical_plan") or {}
+    medications, tests, generic = {}, {}, {}
+    validation = response.get("validation") or {}
+    semantic = {row["module_id"]: row for row in validation.get("semantic_validation", {}).get("sections", [])}
+    # Give education a stable destination before adding confirmed facts for display.
+    if validation.get("rule_validation", {}).get("status") == "checks_passed":
+        for category_id, category in response.get("education_categories", {}).items():
+            if category_id not in categories:
+                continue
+            for section in category.get("sections", []):
+                mid = section["module_id"]
+                for index, part in enumerate(section.get("components") or [section]):
+                    meds, labs = part.get("confirmed_medications", []), part.get("confirmed_tests", [])
+                    kid = part.get("knowledge_id")
+                    ids = [kid] if kid is not None else section.get("evidence_ids", [])
+                    check = semantic.get(mid, {})
+                    if kid is None:
+                        if (check.get("verdict") != "supported" or not ids
+                                or not set(ids) <= set(check.get("supported_evidence_ids", []))):
+                            continue
+                    elif part.get("method") == "rag":
+                        if (kid not in check.get("supported_evidence_ids", [])
+                                or check.get("rag_assessments", {}).get(kid, check.get("verdict")) != "supported"):
+                            continue
+                    pending = (mid, ids, part["text"])
+                    if category_id == "EDU_02" and len(meds) == 1:
+                        medications.setdefault(_key(meds[0]), []).append(pending)
+                    elif category_id == "EDU_08" and len(labs) == 1:
+                        tests.setdefault(labs[0]["code"], []).append(pending)
+                    else:
+                        group = (category_id, tuple(meds), tuple(test["code"] for test in labs),
+                                 " ".join(part["text"].split()))
+                        if group not in generic:
+                            generic[group] = block(category_id, f"{mid}.{index}", "education")
+                        _add_line(generic[group], part["text"], module_id=mid, evidence_ids=ids)
+
+    medication_blocks = {}
+    for index, row in enumerate(plan.get("discharge_medications") or []):
+        name = row.get("display_name") or row.get("name")
+        key = _key(row.get("name")) or str(index)
+        if key not in medication_blocks:
+            medication_blocks[key] = block("EDU_02", f"medication.{index}", "medication", name)
+        target = medication_blocks[key]
+        target["clinical_refs"].append(f"{_PLAN_REF}/discharge_medications/{index}")
+        dose = _labelled(row.get("dose_value"), "용량", row.get("dose_unit"))
+        if not dose:
+            dose = _labelled(row.get("dose"), "용량")
+        frequency = row.get("frequency_text")
+        if not frequency and row.get("frequency_per_day") is not None:
+            frequency = f"하루 {row['frequency_per_day']}회"
+        fields = [dose, frequency, row.get("route"), row.get("formulation"), row.get("administration_instructions")]
+        _add_line(target, " · ".join(str(field) for field in fields if field))
+    for key, entries in medications.items():
+        target = medication_blocks.get(key)
+        if target is None:
+            target = block("EDU_02", f"education.{len(categories['EDU_02']['blocks'])}", "education")
+        for mid, ids, text in entries:
+            prefix = f"{target['heading']} — "
+            if target["heading"] and text.startswith(prefix):
+                text = text[len(prefix):]
+            _add_line(target, text, module_id=mid, evidence_ids=ids)
+
+    for index, row in enumerate(plan.get("followup_appointments") or []):
+        item = block("EDU_08", f"appointment.{index}", "appointment", "외래 예약")
+        item["clinical_refs"].append(f"{_PLAN_REF}/followup_appointments/{index}")
+        _add_line(item, " · ".join(_row_fields(row, (
+            ("date", "", None), ("appointment_time", "", None), ("department", "", None), ("facility_name", "", None),
+        ))))
+    for index, row in enumerate(plan.get("followup_tests") or []):
+        name = row.get("test_name") or row.get("name") or row.get("code")
+        item = block("EDU_08", f"test.{index}", "test", name)
+        item["clinical_refs"].append(f"{_PLAN_REF}/followup_tests/{index}")
+        _add_line(item, _labelled(row.get("scheduled_date"), "예정일"))
+        for mid, ids, text in tests.pop(row.get("code"), []):
+            _add_line(item, text, module_id=mid, evidence_ids=ids)
+    for code, entries in tests.items():
+        item = block("EDU_08", f"test_education.{code}", "education")
+        for mid, ids, text in entries:
+            _add_line(item, text, module_id=mid, evidence_ids=ids)
+
+    for category_id, field, title in (("EDU_02", "discharge_medications", "퇴원 처방"),
+                                      ("EDU_08", "followup_appointments", "외래 예약"),
+                                      ("EDU_08", "followup_tests", "추적 검사")):
+        if field in plan and (plan[field] is None or plan[field] == []):
+            item = block(category_id, field, "plan_status", title)
+            item["clinical_refs"].append(f"{_PLAN_REF}/{field}")
+            item["confirmation_status"] = "unknown" if plan[field] is None else "confirmed_empty"
+            _add_line(item, "확인되지 않았습니다." if plan[field] is None else "확정된 항목이 없습니다.")
+
+    other = plan.get("other_confirmed_instructions") or {}
+    for category_id, field, title, unit in _OTHER_FIELDS:
+        value = other.get(field)
+        if value is None:
+            continue
+        item = block(category_id, field, "confirmed_instruction", title)
+        item["clinical_refs"].append(f"{_PLAN_REF}/other_confirmed_instructions/{field}")
+        for line in _row_fields(value, _FIELDS.get(field, ())) if isinstance(value, dict) else [_labelled(value, unit=unit)]:
+            _add_line(item, line)
+
+    module_blocks = {}
+    for category in categories.values():
+        for item in category["blocks"]:
+            for mid in item["module_ids"]:
+                module_blocks.setdefault(mid, []).append(item["block_id"])
+    for category_id, category in categories.items():
+        shared = response.get("education_categories", {}).get(category_id, {}).get("shared_module_ids", [])
+        category["shared_block_ids"] = list(dict.fromkeys(
+            block_id for mid in shared for block_id in module_blocks.get(mid, [])
+        ))
+    priority = {row["module_id"] for row in response.get("priority_education", [])}
+    priority_ids = [item["block_id"] for category in categories.values() for item in category["blocks"]
+                    if priority.intersection(item["module_ids"])]
+    return {"categories": list(categories.values()), "priority_block_ids": priority_ids,
+            "requires_clinician_review": True, "patient_release_enabled": False}

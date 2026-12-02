@@ -3,6 +3,11 @@
 from copy import deepcopy
 import json
 
+if __package__:
+    from .education_guide_composition import compose_education_guide
+else:
+    from education_guide_composition import compose_education_guide
+
 
 _COMPONENT = ("knowledge_id", "method", "text", "confirmed_medications", "confirmed_tests")
 _OBJECTIVE = ("objective_id", "module_id", "kind", "knowledge_id", "rendered_in",
@@ -120,7 +125,7 @@ def build_education_response(result: dict, *, subject_id: str, hadm_id: str) -> 
     if plan is None:
         plan = draft.get("confirmed_clinical_plan", result.get("confirmed_clinical_plan"))
     risk = ((result.get("plan") or {}).get("education_plan") or {}).get("risk_policy")
-    return {
+    response = {
         "subject_id": subject_id, "hadm_id": hadm_id, "status": result["status"],
         "risk_policy": _project(risk, ("status", "assigned_group", "additional_followup_required", "reason"))
                        if risk is not None else None,
@@ -129,3 +134,5 @@ def build_education_response(result: dict, *, subject_id: str, hadm_id: str) -> 
         "priority_education": priority, "withheld_modules": list(withheld.values()),
         "validation": validation, "requires_clinician_review": True, "patient_release_enabled": False,
     }
+    response["composed_guide"] = compose_education_guide(response)
+    return response

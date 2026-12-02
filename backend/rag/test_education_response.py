@@ -9,6 +9,7 @@ from backend.rag.experiments.patient_education_retrieval.run_demo001_education_e
 )
 from education_planner import S5_RISK_THRESHOLD
 from education_response import build_education_response
+from education_guide_composition import compose_education_guide
 
 
 class EducationResponseTests(unittest.TestCase):
@@ -74,6 +75,7 @@ class EducationResponseTests(unittest.TestCase):
         self.assertTrue(response["requires_clinician_review"])
         self.assertFalse(response["patient_release_enabled"])
         self.assertEqual(response["confirmed_clinical_plan"], plan)
+        self.assertEqual(response["composed_guide"]["categories"][1]["blocks"][0]["evidence_ids"], ["KN_001"])
         shown, = response["education_categories"]["EDU_02"]["sections"]
         self.assertEqual(shown["text"], "Reviewed direct text.")
         self.assertEqual(shown["components"][0]["confirmed_medications"], ["carvedilol"])
@@ -97,6 +99,75 @@ class EducationResponseTests(unittest.TestCase):
         serialized = json.dumps(response)
         for marker in ("REJECTED_TEXT", "INTERNAL_ONLY", "STALE_", "generated_draft", "internal_diagnostics"):
             self.assertNotIn(marker, serialized)
+
+    def test_composed_guide_groups_verified_medication_text_and_preserves_references(self):
+        def component(kid, text, *, method="direct", name="carvedilol"):
+            return {"knowledge_id": kid, "method": method, "text": text, "confirmed_medications": [name]}
+        medications = [
+            {"name": "carvedilol", "display_name": "Korean label", "dose_value": 3.125,
+             "dose_unit": "mg", "frequency_text": "twice daily"},
+            {"name": "furosemide", "dose_value": 20, "dose_unit": "mg"},
+        ]
+        response = {
+            "validation": {"rule_validation": {"status": "checks_passed"}, "semantic_validation": {
+                "sections": [{"module_id": "EDU_02c", "verdict": "partially_supported",
+                              "supported_evidence_ids": ["KN_1", "KN_2", "KN_3"],
+                              "rag_assessments": {"KN_2": "supported", "KN_BAD": "not_supported"}}],
+            }},
+            "education_categories": {"EDU_02": {"sections": [{
+                "module_id": "EDU_02c", "components": [
+                    component("KN_1", "Korean label \u2014 Verified text."),
+                    component("KN_2", "Korean label \u2014 Verified text.", method="rag"),
+                    component("KN_3", "Verified text.", name="furosemide"),
+                    component("KN_BAD", "REJECTED_TEXT", method="rag"),
+                ],
+            }]}, "EDU_11": {"shared_module_ids": ["EDU_02c"]}},
+            "confirmed_clinical_plan": {"discharge_medications": medications, "followup_appointments": None,
+                                        "followup_tests": []},
+            "priority_education": [{"module_id": "EDU_02c"}],
+        }
+        original = deepcopy(response)
+        guide = compose_education_guide(response)
+        self.assertEqual(response, original)
+        categories = {row["category_id"]: row for row in guide["categories"]}
+        first, second = categories["EDU_02"]["blocks"]
+        self.assertEqual(first["heading"], "Korean label")
+        self.assertIn("3.125 mg", first["lines"][0]["text"])
+        self.assertEqual(first["lines"][1]["text"], "Verified text.")
+        self.assertEqual(first["lines"][1]["evidence_ids"], ["KN_1", "KN_2"])
+        self.assertEqual(first["clinical_refs"], ["/confirmed_clinical_plan/discharge_medications/0"])
+        self.assertEqual(second["evidence_ids"], ["KN_3"])
+        self.assertEqual(guide["priority_block_ids"], [first["block_id"], second["block_id"]])
+        self.assertEqual(categories["EDU_11"]["shared_block_ids"], guide["priority_block_ids"])
+        self.assertEqual([row["confirmation_status"] for row in categories["EDU_08"]["blocks"]],
+                         ["unknown", "confirmed_empty"])
+        self.assertNotIn("REJECTED_TEXT", json.dumps(guide))
+        self.assertFalse(guide["patient_release_enabled"])
+
+    def test_composed_plan_survives_without_verified_text(self):
+        guide = compose_education_guide({
+            "confirmed_clinical_plan": {
+                "followup_appointments": [{"date": "2026-12-18", "appointment_time": "10:00"}],
+                "followup_tests": [{"test_name": "Confirmed test", "scheduled_date": "2026-12-16", "code": "unknown"}],
+                "other_confirmed_instructions": {
+                    "confirmed_fluid_instructions": {"daily_limit_ml": 1800},
+                    "confirmed_weight_contact_criteria": {"gain_kg": 2, "within_hours": 72},
+                },
+            },
+            "validation": {"rule_validation": {"status": "blocked"}},
+            "education_categories": {"EDU_01": {"sections": [
+                {"module_id": "EDU_01a", "text": "REJECTED_TEXT", "evidence_ids": ["KN_1"]},
+            ]}},
+        })
+        categories = {row["category_id"]: row for row in guide["categories"]}
+        self.assertFalse(categories["EDU_01"]["blocks"])
+        self.assertIn("1800 mL", categories["EDU_06"]["blocks"][0]["lines"][0]["text"])
+        self.assertIn("72", categories["EDU_03"]["blocks"][0]["lines"][1]["text"])
+        appointment, test = categories["EDU_08"]["blocks"]
+        self.assertEqual(appointment["lines"][0]["text"], "2026-12-18 \u00b7 10:00")
+        self.assertEqual(test["heading"], "Confirmed test")
+        self.assertIn("2026-12-16", test["lines"][0]["text"])
+        self.assertFalse(test["evidence_ids"])
 
     def test_blocked_rules_suppress_even_misplaced_draft_and_keep_issue_codes(self):
         result = {"status": "clinician_confirmation_required", "case_id": "DEMO-001",
