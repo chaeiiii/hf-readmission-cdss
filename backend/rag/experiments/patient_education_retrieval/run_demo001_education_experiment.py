@@ -1,6 +1,7 @@
 """Generate an internal DEMO-001 report using independently documented source permissions."""
 
 import argparse
+from functools import partial
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -315,9 +316,33 @@ def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=N
                       llm_factory=llm_factory)
 
 
+def _run_review_agent(review, ready, withheld, workflow, prediction):
+    start = perf_counter()
+    result = {"status": "skipped", "reason": "reviewed_draft_unavailable", "revalidation_accepted": False,
+              "attempt_counts": {}, "history": [], "elapsed_ms": None}
+    if review is not None and review["draft"] is not None:
+        try:
+            from education_agent import build_education_agent, create_agent_state
+
+            state = create_agent_state(review, original_draft=review["draft"], validation_context=ready,
+                                       withheld_modules=withheld)
+            validator = partial(workflow.review, prediction=prediction)
+            outcome = build_education_agent(validator).invoke(state)
+            revalidation = outcome["revalidation_result"]
+            result.update(status="completed", reason=None,
+                          revalidation_accepted=bool(revalidation and revalidation["status"] == "accepted"),
+                          revalidation_result=revalidation, decisions=outcome["decisions"],
+                          attempt_counts=outcome["attempt_counts"], history=outcome["history"])
+        except Exception:
+            # The initial review remains authoritative even if the optional graph fails.
+            result.update(status="failed", reason="agent_execution_failed")
+    result["elapsed_ms"] = elapsed(start)
+    return result
+
+
 def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFAULT_MODULES,
                chunks_path=BGE_INPUT, index=BGE_INTERNAL_OUTPUT, permission_path=None, device=None,
-               prepare_only=False, llm_factory=None):
+               prepare_only=False, llm_factory=None, enable_agent=False):
     """Run the internal education pipeline for a matching synthetic encounter."""
     start = perf_counter()
     chunks = _internal_chunks(read(chunks_path))
@@ -351,7 +376,7 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
     timings["direct_lookup_ms"] = builder.direct_ms
     timings["rag_search_ms"] = sum(entry["elapsed_ms"] for entry in retriever.trace)
     ready, withheld = generation_context(context, planned)
-    draft, review = None, None
+    draft, review, workflow = None, None, None
     diagnostics = {"generation_failures": [], "semantic_evaluation_failures": []}
     generator = ExperimentGenerator(builder, None)
     status = "prepared_only" if prepare_only else "blocked_no_permitted_complete_education"
@@ -380,6 +405,10 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
     if review is None and not prepare_only:
         blocked = {"status": "blocked", "reason": "no_permitted_education_evidence"}
         review = EducationGuideReview(generator).review(blocked, ready)
+    if enable_agent:
+        # TimedReview is reused by the agent, so take a snapshot of first-pass timings.
+        timings = dict(timings)
+        agent_result = _run_review_agent(review, ready, withheld, workflow, prediction)
     reviewed = review["draft"] if review else None
     return {
         "case_id": subject_id, "subject_id": subject_id, "hadm_id": hadm_id,
@@ -397,6 +426,7 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
         ),
         "objective_validation": review.get("objective_validation", []) if review else [],
         "timings_ms": timings, "internal_diagnostics": diagnostics,
+        **({"agent_result": agent_result} if enable_agent else {}),
     }
 
 

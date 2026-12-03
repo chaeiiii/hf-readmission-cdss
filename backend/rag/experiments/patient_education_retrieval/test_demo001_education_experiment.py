@@ -247,6 +247,101 @@ class DemoExperimentTests(unittest.TestCase):
         self.assertNotIn("readmission_probability", json.dumps(report))
         self.assertNotIn("shap_value", json.dumps(report))
 
+    def test_opt_in_agent_reuses_reviewer_and_preserves_first_result(self):
+        modules = self.temp / "agent_modules.json"
+        catalog = read(DEFAULT_MODULES)
+        source_id = "SRC_AGENT_TEST"
+        item = next(row for row in catalog["knowledge_items"] if row["id"] == "KN_037")
+        item.update(evidence_refs=[{"source_id": source_id, "locator": {"section": "Test"}}],
+                    candidate_patient_education_text="Synthetic education.")
+        catalog["source_registry"].append({"id": source_id, "document": "Synthetic source",
+                                           "runtime_use_enabled": False})
+        modules.write_text(json.dumps(catalog), encoding="utf-8")
+        permissions = self.permissions(modules, [{"source_id": source_id, "permission_reference": "Test only",
+                                                "permissions": ["direct_lookup", "local_llm_generation"]}])
+        inputs = load_fixture_inputs(extended=True)
+        llm = Mock()
+        first_draft = {"sections": [], "marker": "initial_generation"}
+        checked_draft = {"sections": [], "marker": "initial_review"}
+        first_review = {"status": "clinician_confirmation_required", "draft": checked_draft,
+                        "priority_education": [], "objective_validation": [{"outcome": "inclusion_not_verified"}]}
+        second_review = dict(first_review, objective_validation=[{"outcome": "supported_inclusion"}])
+        args = {"modules": modules, "index": self.temp, "permission_path": permissions, "llm_factory": lambda: llm}
+
+        for mode in ("default", "accepted", "failure"):
+            with (
+                self.subTest(mode=mode),
+                patch.object(ExperimentGenerator, "generate", return_value=first_draft) as gen,
+                patch.object(TimedReview, "review", autospec=True) as reviewer,
+                patch("education_agent.build_education_agent") as builder,
+            ):
+                def review_call(workflow, draft, context, *, prediction, diagnostics=None):
+                    self.assertIs(prediction, inputs[1])
+                    if draft == first_draft:
+                        workflow.timings["rule_validation_ms"] = 5
+                        return first_review
+                    self.assertEqual(draft, checked_draft)
+                    self.assertEqual(context, reviewer.call_args_list[0].args[2])
+                    self.assertIs(workflow, reviewer.call_args_list[0].args[0])
+                    workflow.timings["rule_validation_ms"] = 20
+                    return second_review
+
+                def invoke(state):
+                    self.assertEqual(state["validation"], first_review)
+                    self.assertIsNot(state["validation"], first_review)
+                    self.assertEqual(state["original_draft"], checked_draft)
+                    self.assertTrue(state["withheld_modules"])
+                    self.assertFalse(state["patient_release_enabled"])
+                    validator, = builder.call_args.args
+                    candidate = validator(state["original_draft"], state["validation_context"])
+                    if mode == "failure":
+                        raise RuntimeError("private diagnostic")
+                    return {"revalidation_result": {"status": "accepted", "validation": candidate},
+                            "decisions": [{"action": "keep"}], "attempt_counts": {"EDU_01a.KN_037": 1},
+                            "history": [{"event": "revalidation"}]}
+
+                builder.return_value.invoke.side_effect = invoke
+                reviewer.side_effect = review_call
+                report = run_inputs(*inputs, **args, **({"enable_agent": True} if mode != "default" else {}))
+                gen.assert_called_once()
+                self.assertEqual(report["generated_draft"], first_draft)
+                self.assertEqual(report["validation"], first_review)
+                self.assertEqual(report["status"], first_review["status"])
+                self.assertEqual(report["objective_validation"], first_review["objective_validation"])
+                self.assertEqual(report["timings_ms"]["rule_validation_ms"], 5)
+                self.assertFalse(report["patient_release_enabled"])
+                if mode == "default":
+                    builder.assert_not_called()
+                    reviewer.assert_called_once()
+                    self.assertNotIn("agent_result", report)
+                else:
+                    builder.assert_called_once()
+                    self.assertEqual(reviewer.call_count, 2)
+                    agent = report["agent_result"]
+                    self.assertGreaterEqual(agent["elapsed_ms"], 0)
+                    self.assertEqual(agent["revalidation_accepted"], mode == "accepted")
+                    if mode == "accepted":
+                        self.assertEqual(agent["revalidation_result"]["validation"], second_review)
+                        self.assertEqual(agent["attempt_counts"], {"EDU_01a.KN_037": 1})
+                        self.assertEqual(agent["history"], [{"event": "revalidation"}])
+                    else:
+                        self.assertEqual(agent["status"], "failed")
+                        self.assertNotIn("private diagnostic", json.dumps(report))
+        llm.generate.assert_not_called()
+
+    def test_enabled_agent_skips_without_reviewed_draft(self):
+        inputs = load_fixture_inputs(extended=True)
+        factory = Mock()
+        for prepare_only in (False, True):
+            with self.subTest(prepare_only=prepare_only), patch("education_agent.build_education_agent") as builder:
+                report = run_inputs(*inputs, index=self.temp, llm_factory=factory,
+                                    prepare_only=prepare_only, enable_agent=True)
+                builder.assert_not_called()
+                self.assertIsNone(report["generated_draft"])
+                self.assertEqual(report["agent_result"]["status"], "skipped")
+                self.assertFalse(report["agent_result"]["revalidation_accepted"])
+        factory.assert_not_called()
+
     def test_bound_permissions_and_rag_filter(self):
         permissions = self.permissions(DEFAULT_MODULES, [{
             "source_id": "SYN_ALLOWED", "permission_reference": "Synthetic unit test only",
