@@ -1,11 +1,9 @@
 """Independently partition all nine Last measurements, then keep validation inputs only."""
 import argparse
 import json
-import sys
 from pathlib import Path
 import numpy as np
 import pandas as pd
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cutoff_sensitivity'))
 from design import C, LAB, read_cohort, sha
 from labs import load_events, endpoint
 

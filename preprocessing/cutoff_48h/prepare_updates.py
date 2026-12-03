@@ -43,7 +43,7 @@ def rx_at(rx,df,cutoff):
 def reports(ids):
     # Import only the two pure historical v3 classifiers and their literal patterns.
     # Running the original module as a script would regenerate existing feature files.
-    path=C/'ecg/improve_ecg_reports.py'
+    path = Path(__file__).with_name("improve_ecg_reports.py")
     tree=ast.parse(path.read_text(encoding='utf-8-sig'))
     names={'classify_segment','classify_finding'}
     nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]

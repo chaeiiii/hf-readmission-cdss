@@ -6,8 +6,6 @@ import pandas as pd
 
 ROOT = Path.cwd()
 
-sys.path.insert(0, str(ROOT / "experiments/cutoff_sensitivity"))
-sys.path.insert(0, str(ROOT / "experiments/cutoff_m4_validation"))
 
 import imaging
 import prepare_updates

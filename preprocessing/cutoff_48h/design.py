@@ -1,10 +1,8 @@
 """Shared denominators and transition counts for the paired cutoff audit."""
 from pathlib import Path
-import sys
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'data_quality_audit'))
 from common import C, RAW, K, LAB, sha, scan
 HOURS=(0,6,12,24)
 
