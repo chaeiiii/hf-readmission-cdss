@@ -1,6 +1,7 @@
 """Generate an internal DEMO-001 report using independently documented source permissions."""
 
 import argparse
+from copy import deepcopy
 from functools import partial
 from hashlib import sha256
 import json
@@ -342,8 +343,10 @@ def _run_review_agent(review, ready, withheld, workflow, prediction):
 
 def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFAULT_MODULES,
                chunks_path=BGE_INPUT, index=BGE_INTERNAL_OUTPUT, permission_path=None, device=None,
-               prepare_only=False, llm_factory=None, enable_agent=False):
-    """Run the internal education pipeline for a matching synthetic encounter."""
+               prepare_only=False, llm_factory=None, enable_agent=False, existing_draft=None):
+    """Run the internal pipeline, optionally re-reviewing a prior report's validation.draft."""
+    if existing_draft is not None and prepare_only:
+        raise ValueError("existing_draft requires a full review, not prepare_only")
     start = perf_counter()
     chunks = _internal_chunks(read(chunks_path))
     permissions = SourcePermissions(permission_path, modules, chunks_path)
@@ -382,15 +385,28 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
     status = "prepared_only" if prepare_only else "blocked_no_permitted_complete_education"
     timings.update(generator_ms=None, validator_repair_and_priority_ms=None,
                    rule_validation_ms=None, repair_ms=None, semantic_validation_ms=None)
+    if existing_draft is not None:
+        if not ready["evidence"]:
+            raise ValueError("existing_draft cannot be reviewed without permitted education evidence")
+        draft = deepcopy(existing_draft)
+        # Replay must keep the exact supplied text. Use the Reviewer's rule checks
+        # without a model, and reject even a mismatch that could be auto-repaired.
+        preflight = EducationGuideReview(generator).review(draft, ready)
+        rules = preflight["rule_validation"]
+        if rules["status"] != "checks_passed" or preflight["repair"]["attempts"]:
+            codes = ", ".join(dict.fromkeys(issue["code"] for issue in rules["issues"]))
+            raise ValueError(f"existing_draft does not match the review context ({codes or 'rule_validation_failed'})")
+
     if not prepare_only and ready["evidence"]:
         if llm_factory is None:
             from llm_client import OllamaClient
             llm_factory = lambda: OllamaClient(model=MODEL)
         llm = llm_factory()
         generator = ExperimentGenerator(builder, llm)
-        start = perf_counter()
-        draft = generator.generate(ready, diagnostics=diagnostics["generation_failures"])
-        timings["generator_ms"] = elapsed(start)
+        if existing_draft is None:
+            start = perf_counter()
+            draft = generator.generate(ready, diagnostics=diagnostics["generation_failures"])
+            timings["generator_ms"] = elapsed(start)
         timings.update(rule_validation_ms=0, repair_ms=0, semantic_validation_ms=0)
         workflow = TimedReview(generator, llm, timings)
         start = perf_counter()

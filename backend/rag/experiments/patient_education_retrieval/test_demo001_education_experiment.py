@@ -329,6 +329,62 @@ class DemoExperimentTests(unittest.TestCase):
                         self.assertNotIn("private diagnostic", json.dumps(report))
         llm.generate.assert_not_called()
 
+    def test_existing_draft_is_revalidated_without_generation_and_mismatches_stop(self):
+        modules = self.temp / "replay_modules.json"
+        catalog = read(DEFAULT_MODULES)
+        source_id = "SRC_REPLAY_TEST"
+        item = next(row for row in catalog["knowledge_items"] if row["id"] == "KN_037")
+        item.update(evidence_refs=[{"source_id": source_id, "locator": {"section": "Test"}}],
+                    candidate_patient_education_text="Ask the care team if you have questions.")
+        catalog["source_registry"].append({"id": source_id, "document": "Synthetic source",
+                                           "runtime_use_enabled": False})
+        modules.write_text(json.dumps(catalog), encoding="utf-8")
+        permissions = self.permissions(modules, [{"source_id": source_id, "permission_reference": "Test only",
+                                                "permissions": ["direct_lookup", "local_llm_generation"]}])
+        inputs = load_fixture_inputs(extended=True)
+        factory = Mock()
+        args = {"modules": modules, "index": self.temp, "permission_path": permissions, "llm_factory": factory}
+        prior = run_inputs(*inputs, **args)
+        original = prior["validation"]["draft"]
+        self.assertTrue(original["objective_validation"])
+        original_snapshot = deepcopy(original)
+        factory.reset_mock()
+
+        with (
+            patch.object(ExperimentGenerator, "generate") as generate,
+            patch.object(TimedReview, "_semantic", autospec=True, side_effect=TimedReview._semantic) as semantic,
+            patch("run_demo001_education_experiment._run_review_agent", return_value={"status": "mock"}) as agent,
+        ):
+            report = run_inputs(*inputs, **args, existing_draft=original, enable_agent=True)
+            generate.assert_not_called()
+            semantic.assert_called_once()
+            self.assertEqual(semantic.call_args.args[1], original)
+            agent.assert_called_once()
+            self.assertEqual(agent.call_args.args[0], report["validation"])
+        factory.assert_called_once()
+        self.assertEqual(original, original_snapshot)
+        self.assertEqual(report["validation"], prior["validation"])
+        self.assertEqual(report["agent_result"], {"status": "mock"})
+        self.assertIsNone(report["timings_ms"]["generator_ms"])
+        self.assertFalse(report["patient_release_enabled"])
+
+        clinical, evidence, objective = (deepcopy(original) for _ in range(3))
+        clinical["confirmed_clinical_plan"]["followup_tests"] = None
+        evidence["sections"][0]["evidence"][0]["sources"][0]["locator"] = {"section": "Different"}
+        objective["objective_validation"][0]["objective_id"] = "OTHER"
+        factory.reset_mock()
+        for candidate, reason in ((clinical, "confirmed_clinical_plan_changed"),
+                                  (evidence, "evidence_content_or_source_changed"),
+                                  (objective, "objective_validation_changed")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                run_inputs(*inputs, **args, existing_draft=candidate)
+        with self.assertRaisesRegex(ValueError, "without permitted education evidence"):
+            run_inputs(*inputs, **dict(args, permission_path=None), existing_draft=original)
+        with self.assertRaisesRegex(ValueError, "requires a full review"):
+            run_inputs(*inputs, **args, existing_draft=original, prepare_only=True)
+        factory.assert_not_called()
+        factory.return_value.generate.assert_not_called()
+
     def test_enabled_agent_skips_without_reviewed_draft(self):
         inputs = load_fixture_inputs(extended=True)
         factory = Mock()
