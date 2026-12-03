@@ -13,6 +13,73 @@ from education_guide_composition import compose_education_guide
 
 
 class EducationResponseTests(unittest.TestCase):
+    @staticmethod
+    def objective_metrics(objectives, rule_status="checks_passed"):
+        report = {"status": "clinician_confirmation_required", "subject_id": "SYN", "hadm_id": "ADM",
+                  "validation": {"rule_validation": {"status": rule_status},
+                                 "objective_validation": objectives}}
+        response = build_education_response(report, subject_id="SYN", hadm_id="ADM")
+        return response["validation"]["objective_validation"]
+
+    def test_objective_metrics_separate_required_and_optional_and_allow_optional_omission(self):
+        rows = [
+            {"kind": "fixed_required", "outcome": "supported_inclusion"},
+            {"kind": "fixed_required", "outcome": "not_applicable"},
+            {"kind": "optional", "outcome": "optional_content_omitted"},
+            {"kind": "optional", "outcome": "supported_inclusion"},
+            {"kind": "optional", "outcome": "supported_inclusion"},
+        ]
+        result = self.objective_metrics(rows)
+        self.assertEqual(result["status"], "needs_review")  # Legacy aggregation still flags omission.
+        self.assertEqual(result["objectives"], rows)
+        self.assertEqual(result["required_status"], "checks_passed")
+        self.assertEqual(result["optional_status"], "checks_passed")
+        self.assertEqual(result["summary"], {
+            "required": {"total": 2, "by_outcome": {"supported_inclusion": 1, "not_applicable": 1}},
+            "optional": {"total": 3, "by_outcome": {"optional_content_omitted": 1, "supported_inclusion": 2}},
+        })
+
+    def test_objective_metrics_isolate_unverified_optional_and_insufficient_required_evidence(self):
+        for kind, outcome in (("optional", "inclusion_not_verified"), ("fixed_required", "insufficient_evidence"),
+                              ("fixed_required", "optional_content_omitted")):
+            with self.subTest(kind=kind, outcome=outcome):
+                rows = [{"kind": key, "outcome": outcome if key == kind else "supported_inclusion"}
+                        for key in ("fixed_required", "optional")]
+                result = self.objective_metrics(rows)
+                self.assertEqual(result["required_status"], "needs_review" if kind == "fixed_required" else "checks_passed")
+                self.assertEqual(result["optional_status"], "needs_review" if kind == "optional" else "checks_passed")
+
+    def test_objective_metrics_cannot_pass_when_rule_validation_is_blocked(self):
+        rows = [{"kind": kind, "outcome": "supported_inclusion"} for kind in ("fixed_required", "optional")]
+        result = self.objective_metrics(rows, rule_status="blocked")
+        self.assertEqual(result["status"], "needs_review")
+        self.assertEqual(result["required_status"], "needs_review")
+        self.assertEqual(result["optional_status"], "needs_review")
+        self.assertEqual(result["summary"]["required"]["total"], 1)
+        self.assertEqual(result["summary"]["optional"]["total"], 1)
+
+    def test_objective_metrics_without_objectives_distinguish_applicability_from_not_run(self):
+        for rule_status, expected in (("checks_passed", "not_applicable"), ("not_run", "not_run"),
+                                      ("blocked", "not_run")):
+            with self.subTest(rule_status=rule_status):
+                result = self.objective_metrics([], rule_status=rule_status)
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["required_status"], expected)
+                self.assertEqual(result["optional_status"], expected)
+                self.assertEqual(result["summary"], {
+                    name: {"total": 0, "by_outcome": {}} for name in ("required", "optional")
+                })
+
+    def test_objective_metrics_treat_missing_and_unsupported_kinds_conservatively(self):
+        rows = [{"outcome": "supported_inclusion"}, {"kind": "unrecognized", "outcome": "not_applicable"}]
+        result = self.objective_metrics(rows)
+        self.assertEqual(result["status"], "checks_passed")
+        self.assertEqual(result["objectives"], rows)
+        self.assertEqual(result["required_status"], "needs_review")
+        self.assertEqual(result["optional_status"], "not_applicable")
+        self.assertEqual(result["summary"]["required"],
+                         {"total": 2, "by_outcome": {"supported_inclusion": 1, "not_applicable": 1}})
+
     def test_reviewed_only_projection_preserves_partial_draft_and_exposes_validation_gaps(self):
         mid = "EDU_02c"
         plan = {"discharge_medications": [{"name": "carvedilol"}], "followup_tests": [],

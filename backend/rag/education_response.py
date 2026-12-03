@@ -1,5 +1,6 @@
 """Project the internal education report onto the clinician review response."""
 
+from collections import Counter
 from copy import deepcopy
 import json
 
@@ -21,6 +22,27 @@ _PLAN = ("discharge_medications", "followup_appointments", "followup_tests", "ot
 
 def _project(record, fields):
     return {field: deepcopy(record[field]) for field in fields if field in record}
+
+
+def _objective_metrics(objectives, rule_status):
+    required = [row for row in objectives if row.get("kind") != "optional"]
+    optional = [row for row in objectives if row.get("kind") == "optional"]
+    accepted_required = {"supported_inclusion", "not_applicable"}
+    rules_passed = rule_status == "checks_passed"
+    metrics = {"summary": {}}
+    for name, rows, kind, accepted in (
+            ("required", required, "fixed_required", accepted_required),
+            ("optional", optional, "optional", accepted_required | {"optional_content_omitted"})):
+        counts = Counter(row["outcome"] if isinstance(row.get("outcome"), str) else "unknown" for row in rows)
+        metrics["summary"][name] = {"total": len(rows), "by_outcome": dict(counts)}
+        if not rows:
+            status = "not_applicable" if rules_passed else "not_run"
+        elif rules_passed and counts.keys() <= accepted and all(row.get("kind") == kind for row in rows):
+            status = "checks_passed"
+        else:
+            status = "needs_review"
+        metrics[f"{name}_status"] = status
+    return metrics
 
 
 def _validation(review):
@@ -45,7 +67,8 @@ def _validation(review):
             "status": semantic.get("status", "not_run"),
             "sections": [_project(row, _SEMANTIC) for row in semantic.get("sections", [])],
         },
-        "objective_validation": {"status": objective_status, "objectives": objectives},
+        "objective_validation": {"status": objective_status, "objectives": objectives,
+                                 **_objective_metrics(objectives, rule_status)},
     }
 
 
