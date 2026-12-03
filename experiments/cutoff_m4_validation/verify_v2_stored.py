@@ -1,7 +1,10 @@
 """Common-cohort verification from stored probabilities; no estimator is loaded."""
-import argparse
-from pathlib import Path
 import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments/deep_learning"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments/tabpfn"))
+
+import argparse
 import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr

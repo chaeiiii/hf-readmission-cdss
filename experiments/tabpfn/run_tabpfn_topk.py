@@ -3,7 +3,7 @@ from pathlib import Path
 import math
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 INPUT = ROOT / "results" / "tabpfn_validation_predictions.csv"
 OUTPUT = ROOT / "results" / "tabpfn_topk_comparison.csv"
 MODELS = ("M2_TabPFN", "M4_TabPFN")

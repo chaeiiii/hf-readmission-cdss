@@ -284,7 +284,7 @@ Top-K 분석에서는 상위 10%의 116건 중 실제 재입원 63건, 상위 30
 | `experiments/run_tabpfn.py` | M2·M4 TabPFN 실행 코드 | 완료 |
 | `results/tabpfn_validation_metrics.csv` | Validation 성능 결과 | 완료 |
 | `results/tabpfn_validation_predictions.csv` | 입원별 예측 확률 | 완료 |
-| `experiments/run_tabpfn_topk.py` | Top-K 분석 코드 | 완료 |
+| `experiments/tabpfn/run_tabpfn_topk.py` | Top-K 분석 코드 | 완료 |
 | `results/tabpfn_topk_comparison.csv` | Top-K 평가 결과 | 완료 |
 | `docs/tabpfn_experiment.md` | 통합 분석 보고서 | 작성 내용 완료 |
 
@@ -294,7 +294,7 @@ Top-K 분석에서는 상위 10%의 116건 중 실제 재입원 63건, 상위 30
 
 ```bash
 python experiments/run_tabpfn.py
-python experiments/run_tabpfn_topk.py
+python experiments/tabpfn/run_tabpfn_topk.py
 ```
 
 ## 10. 후속 작업

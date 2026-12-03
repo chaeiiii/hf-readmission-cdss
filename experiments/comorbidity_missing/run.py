@@ -1,11 +1,15 @@
 """One seed, original discharge-time M4_All, changing only seven structural zeros."""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments/deep_learning"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments/tabpfn"))
+
 import argparse
 import gc
 import hashlib
 from importlib.metadata import version
 import json
-from pathlib import Path
-import sys
 import numpy as np
 import pandas as pd
 import torch

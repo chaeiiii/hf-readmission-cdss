@@ -1,9 +1,12 @@
 """Validation follow-up. Run from a new results directory with the project environment."""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments/deep_learning"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments/tabpfn"))
+
 import argparse
 import importlib
 import json
-from pathlib import Path
-import sys
 
 import numpy as np
 import pandas as pd

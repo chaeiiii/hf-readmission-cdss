@@ -1,9 +1,12 @@
 """Score the saved fitted M4_All model, with the original feature builder and batch order."""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments/deep_learning"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments/tabpfn"))
+
 import argparse
 import hashlib
 import json
-import sys
-from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch

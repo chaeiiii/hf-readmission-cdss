@@ -1,11 +1,14 @@
+import sys
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments"))
+
 
 import pandas as pd
 from sklearn.calibration import calibration_curve
 
 from run_tabpfn import m4_predictions_path
 
-results = Path(__file__).resolve().parents[1] / "results" / "tabpfn_multimodal"
+results = Path(__file__).resolve().parents[2] / "results" / "tabpfn_multimodal"
 df = pd.read_csv(m4_predictions_path(results))
 
 # 최종 모델만 선택

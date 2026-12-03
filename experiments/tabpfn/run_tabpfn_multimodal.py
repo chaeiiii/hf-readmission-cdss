@@ -1,16 +1,18 @@
 """TabPFN M4 멀티모달 Validation 비교 실험."""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments"))
+
 
 import argparse
-from pathlib import Path
 import json
-import sys
 import gc
 
 import numpy as np
 import pandas as pd
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "experiments"))
 
 from run_tabpfn import (

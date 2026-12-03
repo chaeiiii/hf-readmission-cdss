@@ -1,9 +1,9 @@
-"""M4_All 기반 MLP 재입원 예측 실험."""
+"""M4_All 기반 TabM 재입원 예측 실험."""
 
 from pathlib import Path
+from importlib.metadata import version
 import copy
 import json
-import random
 
 import joblib
 import numpy as np
@@ -11,16 +11,13 @@ import pandas as pd
 
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
+
+from tabm import TabM
 
 from sklearn.metrics import (
     roc_auc_score,
     average_precision_score,
     brier_score_loss,
-    precision_score,
-    recall_score,
-    f1_score,
-    confusion_matrix,
 )
 
 from preprocessing_dl import (
@@ -30,86 +27,54 @@ from preprocessing_dl import (
     TARGET,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
+from run_mlp import (
+    set_seed,
+    make_loader,
+    evaluate,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
 
 PREPROCESSOR_PATH = (
     ROOT / "results" / "deep_learning"
     / "dl_preprocessor.joblib"
 )
 
-OUT = ROOT / "results" / "deep_learning" / "mlp"
+OUT = ROOT / "results" / "deep_learning" / "tabm"
+
+MODEL_NAME = "M4_All_TabM"
 
 SEED = 42
-BATCH_SIZE = 64
-MAX_EPOCHS = 100
-PATIENCE = 10
-LEARNING_RATE = 0.001
-WEIGHT_DECAY = 0.0001
+K = 32
+N_BLOCKS = 2
+D_BLOCK = 64
 DROPOUT = 0.2
 
-MODEL_NAME = "M4_All_MLP"
+LEARNING_RATE = 0.001
+WEIGHT_DECAY = 0.0001
+MAX_EPOCHS = 100
+PATIENCE = 10
 
 DEVICE = torch.device(
     "cuda" if torch.cuda.is_available() else "cpu"
 )
 
 
-# 1. 재현성 설정
-def set_seed(seed):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
+# 1. TabM 모델 생성
+def build_model(input_dim):
 
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-
-
-# 2. MLP 모델 구조
-class MLP(nn.Module):
-
-    def __init__(self, input_dim):
-        super().__init__()
-
-        self.network = nn.Sequential(
-            nn.Linear(input_dim, 64),
-            nn.ReLU(),
-            nn.Dropout(DROPOUT),
-
-            nn.Linear(64, 32),
-            nn.ReLU(),
-            nn.Dropout(DROPOUT),
-
-            nn.Linear(32, 1),
-        )
-
-    def forward(self, x):
-        return self.network(x).squeeze(-1)
+    return TabM.make(
+        n_num_features=input_dim,
+        d_out=1,
+        k=K,
+        n_blocks=N_BLOCKS,
+        d_block=D_BLOCK,
+        dropout=DROPOUT,
+        arch_type="tabm",
+    ).to(DEVICE)
 
 
-# 3. DataLoader 생성
-def make_loader(X, y, shuffle=False):
-
-    dataset = TensorDataset(
-        torch.from_numpy(X),
-        torch.from_numpy(y),
-    )
-
-    generator = torch.Generator()
-    generator.manual_seed(SEED)
-
-    return DataLoader(
-        dataset,
-        batch_size=BATCH_SIZE,
-        shuffle=shuffle,
-        generator=generator,
-        num_workers=0,
-    )
-
-
-# 4. 한 Epoch 학습
+# 2. 한 Epoch 학습
 def train_one_epoch(
     model, loader, criterion, optimizer
 ):
@@ -125,8 +90,16 @@ def train_one_epoch(
 
         optimizer.zero_grad()
 
-        logits = model(X)
-        loss = criterion(logits, y)
+        # (batch, 32, 1) -> (batch, 32)
+        logits = model(X).squeeze(-1)
+
+        assert logits.shape == (len(y), K)
+
+        # 각 입원의 레이블을 앙상블 멤버에 적용
+        targets = y.unsqueeze(1).expand_as(logits)
+
+        # 개별 앙상블 예측의 평균 Loss
+        loss = criterion(logits, targets)
 
         if not torch.isfinite(loss):
             raise RuntimeError("학습 Loss 비정상")
@@ -139,7 +112,7 @@ def train_one_epoch(
     return total_loss / len(loader.dataset)
 
 
-# 5. Validation 예측
+# 3. Validation 예측
 @torch.no_grad()
 def predict(model, loader, criterion):
 
@@ -149,15 +122,24 @@ def predict(model, loader, criterion):
     labels = []
     total_loss = 0.0
 
+    probability_loss = nn.BCELoss()
+
     for X, y in loader:
 
         X = X.to(DEVICE)
         y = y.to(DEVICE)
 
-        logits = model(X)
-        loss = criterion(logits, y)
+        logits = model(X).squeeze(-1)
 
-        probability = torch.sigmoid(logits)
+        assert logits.shape == (len(y), K)
+
+        # 각 멤버의 확률을 계산한 후 평균
+        member_probabilities = torch.sigmoid(logits)
+
+        probability = member_probabilities.mean(dim=1)
+
+        # 최종 앙상블 확률 기준 Validation Loss
+        loss = probability_loss(probability, y)
 
         total_loss += loss.item() * len(y)
 
@@ -176,87 +158,13 @@ def predict(model, loader, criterion):
     return y, p, total_loss / len(loader.dataset)
 
 
-# 6. 상위 K% 집중관리 대상자 평가
-def evaluate_topk(y, p, fraction):
-
-    k = int(np.ceil(len(y) * fraction))
-
-    indices = np.argsort(
-        -p, kind="stable"
-    )[:k]
-
-    captured = int(y[indices].sum())
-
-    return {
-        "selected": k,
-        "captured": captured,
-        "precision": captured / k,
-        "recall": captured / y.sum(),
-    }
-
-
-# 7. 최종 평가
-def evaluate(y, p):
-
-    pred = (p >= 0.5).astype(int)
-
-    tn, fp, fn, tp = confusion_matrix(
-        y, pred, labels=[0, 1]
-    ).ravel()
-
-    result = {
-        "model": MODEL_NAME,
-        "n_samples": len(y),
-        "AUROC": roc_auc_score(y, p),
-        "AUPRC": average_precision_score(y, p),
-        "Brier_Score": brier_score_loss(y, p),
-        "Precision": precision_score(
-            y, pred, zero_division=0
-        ),
-        "Recall": recall_score(
-            y, pred, zero_division=0
-        ),
-        "F1": f1_score(
-            y, pred, zero_division=0
-        ),
-        "threshold": 0.5,
-        "TN": int(tn),
-        "FP": int(fp),
-        "FN": int(fn),
-        "TP": int(tp),
-    }
-
-    for percent in [10, 20, 30]:
-
-        topk = evaluate_topk(
-            y, p, percent / 100
-        )
-
-        result[f"Selected@{percent}"] = (
-            topk["selected"]
-        )
-
-        result[f"Captured@{percent}"] = (
-            topk["captured"]
-        )
-
-        result[f"Precision@{percent}"] = (
-            topk["precision"]
-        )
-
-        result[f"Recall@{percent}"] = (
-            topk["recall"]
-        )
-
-    return result
-
-
 def main():
 
     set_seed(SEED)
 
     print("[실행 환경]")
     print("PyTorch:", torch.__version__)
+    print("TabM:", version("tabm"))
     print("Device:", DEVICE)
 
     if DEVICE.type == "cuda":
@@ -265,7 +173,7 @@ def main():
     if not PREPROCESSOR_PATH.exists():
         raise FileNotFoundError(PREPROCESSOR_PATH)
 
-    # 8. 기존 데이터 불러오기
+    # 4. 기존 데이터 불러오기
     df = load_data()
 
     train = df[df["split"].eq("train")].copy()
@@ -274,7 +182,7 @@ def main():
     X_train_raw = prepare_features(train)
     X_val_raw = prepare_features(val)
 
-    # 9. 저장된 전처리 객체 재사용
+    # 5. 기존 전처리 객체 재사용
     saved = joblib.load(PREPROCESSOR_PATH)
 
     preprocessor = saved["preprocessor"]
@@ -325,7 +233,7 @@ def main():
     print("Train:", X_train.shape)
     print("Validation:", X_val.shape)
 
-    # 10. DataLoader 생성
+    # 6. DataLoader 생성
     train_loader = make_loader(
         X_train, y_train, shuffle=True
     )
@@ -334,10 +242,8 @@ def main():
         X_val, y_val, shuffle=False
     )
 
-    # 11. 모델 및 학습 설정
-    model = MLP(
-        input_dim=X_train.shape[1]
-    ).to(DEVICE)
+    # 7. 모델 및 학습 설정
+    model = build_model(X_train.shape[1])
 
     criterion = nn.BCEWithLogitsLoss()
 
@@ -347,7 +253,7 @@ def main():
         weight_decay=WEIGHT_DECAY,
     )
 
-    print("\n[MLP 모델 구조]")
+    print("\n[TabM 모델 구조]")
     print(model)
 
     print(
@@ -359,7 +265,7 @@ def main():
         ),
     )
 
-    # 12. 모델 학습 및 Early Stopping
+    # 8. 모델 학습 및 Early Stopping
     best_auprc = -np.inf
     best_epoch = 0
     best_state = None
@@ -367,7 +273,7 @@ def main():
 
     history = []
 
-    print("\n[MLP 학습 시작]")
+    print("\n[TabM 학습 시작]")
 
     for epoch in range(1, MAX_EPOCHS + 1):
 
@@ -426,7 +332,7 @@ def main():
             print("\nEarly Stopping")
             break
 
-    # 13. 최적 모델 복원
+    # 9. 최적 모델 복원
     assert best_state is not None
 
     model.load_state_dict(best_state)
@@ -435,15 +341,17 @@ def main():
     print("Best Epoch:", best_epoch)
     print("Best AUPRC:", best_auprc)
 
-    # 14. 최종 Validation 평가
+    # 10. 최종 Validation 평가
     y, p, val_loss = predict(
         model, val_loader, criterion
     )
 
     np.testing.assert_array_equal(y, y_val)
 
+    # 기존 MLP 평가 함수 재사용
     result = evaluate(y, p)
 
+    result["model"] = MODEL_NAME
     result["best_epoch"] = best_epoch
     result["input_columns"] = X_train.shape[1]
     result["validation_loss"] = val_loss
@@ -453,7 +361,7 @@ def main():
     print("\n[최종 Validation 성능]")
     print(metrics.T.to_string(header=False))
 
-    # 15. 환자별 예측 확률 구성
+    # 11. 입원별 예측 확률 저장
     predictions = pd.DataFrame({
         "model": MODEL_NAME,
         "subject_id": val["subject_id"].to_numpy(),
@@ -462,53 +370,60 @@ def main():
         "risk_probability": p,
     })
 
-    # 16. 결과 저장
     OUT.mkdir(parents=True, exist_ok=True)
 
-    model_path = OUT / "M4_All_MLP.pt"
+    model_path = OUT / "M4_All_TabM.pt"
 
     torch.save({
         "model_state_dict": model.state_dict(),
         "input_dim": X_train.shape[1],
         "feature_names": feature_names,
         "best_epoch": best_epoch,
+        "k": K,
+        "n_blocks": N_BLOCKS,
+        "d_block": D_BLOCK,
         "dropout": DROPOUT,
     }, model_path)
 
     metrics.to_csv(
-        OUT / "mlp_metrics.csv",
+        OUT / "tabm_metrics.csv",
         index=False,
         encoding="utf-8-sig",
     )
 
     predictions.to_csv(
-        OUT / "mlp_predictions.csv",
+        OUT / "tabm_predictions.csv",
         index=False,
         encoding="utf-8-sig",
     )
 
     pd.DataFrame(history).to_csv(
-        OUT / "mlp_training_history.csv",
+        OUT / "tabm_training_history.csv",
         index=False,
         encoding="utf-8-sig",
     )
 
     config = {
         "model": MODEL_NAME,
+        "tabm_version": version("tabm"),
+        "torch_version": str(torch.__version__),
         "seed": SEED,
         "input_dim": X_train.shape[1],
-        "hidden_dims": [64, 32],
-        "activation": "ReLU",
+        "arch_type": "tabm",
+        "k": K,
+        "n_blocks": N_BLOCKS,
+        "d_block": D_BLOCK,
         "dropout": DROPOUT,
         "optimizer": "AdamW",
         "learning_rate": LEARNING_RATE,
         "weight_decay": WEIGHT_DECAY,
-        "batch_size": BATCH_SIZE,
+        "batch_size": train_loader.batch_size,
         "max_epochs": MAX_EPOCHS,
         "patience": PATIENCE,
         "best_epoch": best_epoch,
         "selection_metric": "Validation AUPRC",
         "loss": "BCEWithLogitsLoss",
+        "aggregation": "mean_of_probabilities",
         "class_weight": None,
         "device": str(DEVICE),
         "test_evaluated": False,
@@ -516,7 +431,7 @@ def main():
         "preprocessor": PREPROCESSOR_PATH.relative_to(ROOT).as_posix(),
     }
 
-    (OUT / "mlp_run_config.json").write_text(
+    (OUT / "tabm_run_config.json").write_text(
         json.dumps(
             config,
             ensure_ascii=False,
@@ -525,23 +440,25 @@ def main():
         encoding="utf-8",
     )
 
-    # 17. 모델 저장 및 재로딩 검증
+    # 12. 모델 저장 및 재로딩 검증
     checkpoint = torch.load(
         model_path,
         map_location=DEVICE,
         weights_only=True,
     )
 
-    restored = MLP(
+    restored = build_model(
         checkpoint["input_dim"]
-    ).to(DEVICE)
+    )
 
     restored.load_state_dict(
         checkpoint["model_state_dict"]
     )
 
     _, p_reload, _ = predict(
-        restored, val_loader, criterion
+        restored,
+        val_loader,
+        criterion,
     )
 
     np.testing.assert_allclose(

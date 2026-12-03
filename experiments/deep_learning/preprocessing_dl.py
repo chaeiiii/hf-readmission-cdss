@@ -1,6 +1,9 @@
 """M4_All 기반 딥러닝 모델 공통 전처리."""
-
+import sys
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments"))
+
+
 
 import joblib
 import numpy as np
@@ -21,7 +24,7 @@ from run_tabpfn import (
     TARGET,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "data" / "processed"
 OUT = ROOT / "results" / "deep_learning"
 

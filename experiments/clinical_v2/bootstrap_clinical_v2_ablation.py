@@ -1,5 +1,8 @@
-
+import sys
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments"))
+
+
 import json
 
 import numpy as np
@@ -11,7 +14,6 @@ from sklearn.metrics import (
     brier_score_loss,
 )
 
-import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from run_tabpfn import TARGET
 

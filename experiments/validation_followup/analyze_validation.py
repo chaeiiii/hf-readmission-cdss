@@ -1,8 +1,10 @@
 """Patient-paired validation follow-up, retaining the original admission ranking policy."""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments/deep_learning"))
+
 import argparse
 from itertools import combinations
-from pathlib import Path
-import sys
 
 import matplotlib
 matplotlib.use("Agg")

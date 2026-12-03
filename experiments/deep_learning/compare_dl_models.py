@@ -1,7 +1,10 @@
 
 """기존 TabPFN 및 딥러닝 모델 비교 분석."""
-
+import sys
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments"))
+
+
 
 import numpy as np
 import pandas as pd
@@ -19,7 +22,7 @@ from sklearn.metrics import (
 # 0. 기본 설정
 # ============================================================
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 DATA = ROOT / "data" / "processed"
 RESULTS = ROOT / "results"

@@ -1,4 +1,8 @@
 """Compare fixed-capacity selection globally, also reporting separate within-group ranks."""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments/deep_learning"))
+
 import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score,average_precision_score,brier_score_loss

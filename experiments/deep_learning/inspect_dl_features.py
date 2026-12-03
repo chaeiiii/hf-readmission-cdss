@@ -1,7 +1,10 @@
 """딥러닝 모델 학습 전 M4_All 입력 변수 확인."""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments"))
+
 
 import argparse
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -13,7 +16,7 @@ from run_tabpfn import (
     TARGET,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 DATA = ROOT / "data" / "processed"
 

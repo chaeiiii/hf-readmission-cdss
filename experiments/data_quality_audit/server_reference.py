@@ -1,10 +1,12 @@
 """Read saved validation artifacts and fitted preprocessing only. Executed on team server."""
+import sys
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments/deep_learning"))
+
 import contextlib
 import hashlib
 import io
 import json
-import sys
 import numpy as np
 import pandas as pd
 import joblib

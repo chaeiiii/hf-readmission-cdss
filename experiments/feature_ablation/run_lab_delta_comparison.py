@@ -1,7 +1,11 @@
 """E1: compare M4 and M4_All CatBoost with nine last-minus-first lab features."""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments/threshold"))
+
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from pathlib import Path
 import hashlib
 import importlib.metadata
 import json
@@ -17,7 +21,7 @@ from run_tabpfn import (
 )
 from run_threshold_comparison import evaluate
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "data" / "processed"
 KEYS = ["subject_id", "hadm_id"]
 EXTRA_NUMERIC = [
@@ -179,7 +183,7 @@ def main():
         input_sha256={name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in paths.items()},
         code_sha256={path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in (
             Path(__file__), ROOT / "experiments/run_tabpfn.py",
-            ROOT / "experiments/run_threshold_comparison.py",
+            ROOT / "experiments/threshold/run_threshold_comparison.py",
         )},
         versions={name: importlib.metadata.version(name) for name in (
             "catboost", "numpy", "pandas", "scikit-learn",

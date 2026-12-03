@@ -1,4 +1,8 @@
 """C 담당 M4 TabPFN: CV 선정 설정(8)으로 Validation 평가."""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments"))
+
 
 import gc
 import json

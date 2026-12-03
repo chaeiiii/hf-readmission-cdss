@@ -1,9 +1,12 @@
 """C 담당: M4 TabPFN 공통 5-fold 설정 비교 (Test/Validation 미사용)."""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments"))
+
 
 import gc
 import json
 import time
-from pathlib import Path
 
 import numpy as np
 import pandas as pd

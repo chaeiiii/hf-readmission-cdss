@@ -1,5 +1,8 @@
-
+import sys
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments"))
+
+
 import copy
 import gc
 import json
@@ -16,7 +19,6 @@ from sklearn.model_selection import GroupShuffleSplit
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import average_precision_score
 
-import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from run_tabpfn import make_features, evaluate, TARGET
 

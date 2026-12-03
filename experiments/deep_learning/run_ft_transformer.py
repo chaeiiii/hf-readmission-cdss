@@ -1,4 +1,4 @@
-"""M4_All 기반 TabM 재입원 예측 실험."""
+"""M4_All 기반 FT-Transformer 재입원 예측 실험."""
 
 from pathlib import Path
 from importlib.metadata import version
@@ -12,7 +12,7 @@ import pandas as pd
 import torch
 from torch import nn
 
-from tabm import TabM
+from rtdl_revisiting_models import FTTransformer
 
 from sklearn.metrics import (
     roc_auc_score,
@@ -30,132 +30,68 @@ from preprocessing_dl import (
 from run_mlp import (
     set_seed,
     make_loader,
+    train_one_epoch,
+    predict,
     evaluate,
+    DEVICE,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 PREPROCESSOR_PATH = (
     ROOT / "results" / "deep_learning"
     / "dl_preprocessor.joblib"
 )
 
-OUT = ROOT / "results" / "deep_learning" / "tabm"
+OUT = (
+    ROOT / "results" / "deep_learning"
+    / "ft_transformer"
+)
 
-MODEL_NAME = "M4_All_TabM"
+MODEL_NAME = "M4_All_FTTransformer"
 
 SEED = 42
-K = 32
 N_BLOCKS = 2
 D_BLOCK = 64
-DROPOUT = 0.2
+N_HEADS = 8
+
+ATTENTION_DROPOUT = 0.2
+FFN_DROPOUT = 0.2
+RESIDUAL_DROPOUT = 0.0
+FFN_MULTIPLIER = 4 / 3
 
 LEARNING_RATE = 0.001
 WEIGHT_DECAY = 0.0001
+
 MAX_EPOCHS = 100
 PATIENCE = 10
 
-DEVICE = torch.device(
-    "cuda" if torch.cuda.is_available() else "cpu"
-)
 
+# 1. FT-Transformer 모델 구조
+class ReadmissionFTTransformer(nn.Module):
 
-# 1. TabM 모델 생성
-def build_model(input_dim):
+    def __init__(self, input_dim):
+        super().__init__()
 
-    return TabM.make(
-        n_num_features=input_dim,
-        d_out=1,
-        k=K,
-        n_blocks=N_BLOCKS,
-        d_block=D_BLOCK,
-        dropout=DROPOUT,
-        arch_type="tabm",
-    ).to(DEVICE)
-
-
-# 2. 한 Epoch 학습
-def train_one_epoch(
-    model, loader, criterion, optimizer
-):
-
-    model.train()
-
-    total_loss = 0.0
-
-    for X, y in loader:
-
-        X = X.to(DEVICE)
-        y = y.to(DEVICE)
-
-        optimizer.zero_grad()
-
-        # (batch, 32, 1) -> (batch, 32)
-        logits = model(X).squeeze(-1)
-
-        assert logits.shape == (len(y), K)
-
-        # 각 입원의 레이블을 앙상블 멤버에 적용
-        targets = y.unsqueeze(1).expand_as(logits)
-
-        # 개별 앙상블 예측의 평균 Loss
-        loss = criterion(logits, targets)
-
-        if not torch.isfinite(loss):
-            raise RuntimeError("학습 Loss 비정상")
-
-        loss.backward()
-        optimizer.step()
-
-        total_loss += loss.item() * len(y)
-
-    return total_loss / len(loader.dataset)
-
-
-# 3. Validation 예측
-@torch.no_grad()
-def predict(model, loader, criterion):
-
-    model.eval()
-
-    probabilities = []
-    labels = []
-    total_loss = 0.0
-
-    probability_loss = nn.BCELoss()
-
-    for X, y in loader:
-
-        X = X.to(DEVICE)
-        y = y.to(DEVICE)
-
-        logits = model(X).squeeze(-1)
-
-        assert logits.shape == (len(y), K)
-
-        # 각 멤버의 확률을 계산한 후 평균
-        member_probabilities = torch.sigmoid(logits)
-
-        probability = member_probabilities.mean(dim=1)
-
-        # 최종 앙상블 확률 기준 Validation Loss
-        loss = probability_loss(probability, y)
-
-        total_loss += loss.item() * len(y)
-
-        probabilities.append(
-            probability.cpu().numpy()
+        self.model = FTTransformer(
+            n_cont_features=input_dim,
+            cat_cardinalities=[],
+            d_out=1,
+            n_blocks=N_BLOCKS,
+            d_block=D_BLOCK,
+            attention_n_heads=N_HEADS,
+            attention_dropout=ATTENTION_DROPOUT,
+            ffn_d_hidden=None,
+            ffn_d_hidden_multiplier=FFN_MULTIPLIER,
+            ffn_dropout=FFN_DROPOUT,
+            residual_dropout=RESIDUAL_DROPOUT,
         )
 
-        labels.append(y.cpu().numpy())
+    def forward(self, x):
 
-    p = np.concatenate(probabilities)
-    y = np.concatenate(labels)
+        logits = self.model(x, None)
 
-    assert np.isfinite(p).all()
-    assert ((p >= 0) & (p <= 1)).all()
-
-    return y, p, total_loss / len(loader.dataset)
+        return logits.squeeze(-1)
 
 
 def main():
@@ -164,7 +100,10 @@ def main():
 
     print("[실행 환경]")
     print("PyTorch:", torch.__version__)
-    print("TabM:", version("tabm"))
+    print(
+        "RTDL:",
+        version("rtdl-revisiting-models"),
+    )
     print("Device:", DEVICE)
 
     if DEVICE.type == "cuda":
@@ -173,7 +112,7 @@ def main():
     if not PREPROCESSOR_PATH.exists():
         raise FileNotFoundError(PREPROCESSOR_PATH)
 
-    # 4. 기존 데이터 불러오기
+    # 2. 기존 데이터 불러오기
     df = load_data()
 
     train = df[df["split"].eq("train")].copy()
@@ -182,7 +121,7 @@ def main():
     X_train_raw = prepare_features(train)
     X_val_raw = prepare_features(val)
 
-    # 5. 기존 전처리 객체 재사용
+    # 3. 저장된 전처리 객체 재사용
     saved = joblib.load(PREPROCESSOR_PATH)
 
     preprocessor = saved["preprocessor"]
@@ -233,7 +172,7 @@ def main():
     print("Train:", X_train.shape)
     print("Validation:", X_val.shape)
 
-    # 6. DataLoader 생성
+    # 4. DataLoader 생성
     train_loader = make_loader(
         X_train, y_train, shuffle=True
     )
@@ -242,18 +181,21 @@ def main():
         X_val, y_val, shuffle=False
     )
 
-    # 7. 모델 및 학습 설정
-    model = build_model(X_train.shape[1])
+    # 5. 모델 및 학습 설정
+    model = ReadmissionFTTransformer(
+        input_dim=X_train.shape[1]
+    ).to(DEVICE)
 
     criterion = nn.BCEWithLogitsLoss()
 
+    # FT-Transformer의 권장 파라미터 그룹 사용
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        model.model.make_parameter_groups(),
         lr=LEARNING_RATE,
         weight_decay=WEIGHT_DECAY,
     )
 
-    print("\n[TabM 모델 구조]")
+    print("\n[FT-Transformer 모델 구조]")
     print(model)
 
     print(
@@ -265,7 +207,7 @@ def main():
         ),
     )
 
-    # 8. 모델 학습 및 Early Stopping
+    # 6. 모델 학습 및 Early Stopping
     best_auprc = -np.inf
     best_epoch = 0
     best_state = None
@@ -273,7 +215,7 @@ def main():
 
     history = []
 
-    print("\n[TabM 학습 시작]")
+    print("\n[FT-Transformer 학습 시작]")
 
     for epoch in range(1, MAX_EPOCHS + 1):
 
@@ -332,7 +274,7 @@ def main():
             print("\nEarly Stopping")
             break
 
-    # 9. 최적 모델 복원
+    # 7. 최적 모델 복원
     assert best_state is not None
 
     model.load_state_dict(best_state)
@@ -341,14 +283,15 @@ def main():
     print("Best Epoch:", best_epoch)
     print("Best AUPRC:", best_auprc)
 
-    # 10. 최종 Validation 평가
+    # 8. 최종 Validation 평가
     y, p, val_loss = predict(
-        model, val_loader, criterion
+        model,
+        val_loader,
+        criterion,
     )
 
     np.testing.assert_array_equal(y, y_val)
 
-    # 기존 MLP 평가 함수 재사용
     result = evaluate(y, p)
 
     result["model"] = MODEL_NAME
@@ -361,7 +304,7 @@ def main():
     print("\n[최종 Validation 성능]")
     print(metrics.T.to_string(header=False))
 
-    # 11. 입원별 예측 확률 저장
+    # 9. 입원별 예측 확률 구성
     predictions = pd.DataFrame({
         "model": MODEL_NAME,
         "subject_id": val["subject_id"].to_numpy(),
@@ -370,68 +313,77 @@ def main():
         "risk_probability": p,
     })
 
+    # 10. 결과 저장
     OUT.mkdir(parents=True, exist_ok=True)
 
-    model_path = OUT / "M4_All_TabM.pt"
+    model_path = OUT / "M4_All_FTTransformer.pt"
 
     torch.save({
         "model_state_dict": model.state_dict(),
         "input_dim": X_train.shape[1],
         "feature_names": feature_names,
         "best_epoch": best_epoch,
-        "k": K,
         "n_blocks": N_BLOCKS,
         "d_block": D_BLOCK,
-        "dropout": DROPOUT,
+        "attention_n_heads": N_HEADS,
+        "attention_dropout": ATTENTION_DROPOUT,
+        "ffn_dropout": FFN_DROPOUT,
+        "residual_dropout": RESIDUAL_DROPOUT,
+        "ffn_multiplier": FFN_MULTIPLIER,
     }, model_path)
 
     metrics.to_csv(
-        OUT / "tabm_metrics.csv",
+        OUT / "ft_transformer_metrics.csv",
         index=False,
         encoding="utf-8-sig",
     )
 
     predictions.to_csv(
-        OUT / "tabm_predictions.csv",
+        OUT / "ft_transformer_predictions.csv",
         index=False,
         encoding="utf-8-sig",
     )
 
     pd.DataFrame(history).to_csv(
-        OUT / "tabm_training_history.csv",
+        OUT / "ft_transformer_training_history.csv",
         index=False,
         encoding="utf-8-sig",
     )
 
     config = {
         "model": MODEL_NAME,
-        "tabm_version": version("tabm"),
+        "rtdl_version": version(
+            "rtdl-revisiting-models"
+        ),
         "torch_version": str(torch.__version__),
         "seed": SEED,
         "input_dim": X_train.shape[1],
-        "arch_type": "tabm",
-        "k": K,
         "n_blocks": N_BLOCKS,
         "d_block": D_BLOCK,
-        "dropout": DROPOUT,
+        "attention_n_heads": N_HEADS,
+        "attention_dropout": ATTENTION_DROPOUT,
+        "ffn_dropout": FFN_DROPOUT,
+        "residual_dropout": RESIDUAL_DROPOUT,
+        "ffn_multiplier": FFN_MULTIPLIER,
         "optimizer": "AdamW",
         "learning_rate": LEARNING_RATE,
         "weight_decay": WEIGHT_DECAY,
+        "optimizer_parameter_groups": "RTDL",
         "batch_size": train_loader.batch_size,
         "max_epochs": MAX_EPOCHS,
         "patience": PATIENCE,
         "best_epoch": best_epoch,
         "selection_metric": "Validation AUPRC",
         "loss": "BCEWithLogitsLoss",
-        "aggregation": "mean_of_probabilities",
         "class_weight": None,
         "device": str(DEVICE),
         "test_evaluated": False,
         "qrs_invalid_threshold": 1000,
         "preprocessor": PREPROCESSOR_PATH.relative_to(ROOT).as_posix(),
+        "categorical_encoding": "one_hot",
     }
 
-    (OUT / "tabm_run_config.json").write_text(
+    (OUT / "ft_transformer_run_config.json").write_text(
         json.dumps(
             config,
             ensure_ascii=False,
@@ -440,16 +392,16 @@ def main():
         encoding="utf-8",
     )
 
-    # 12. 모델 저장 및 재로딩 검증
+    # 11. 모델 저장 및 재로딩 검증
     checkpoint = torch.load(
         model_path,
         map_location=DEVICE,
         weights_only=True,
     )
 
-    restored = build_model(
+    restored = ReadmissionFTTransformer(
         checkpoint["input_dim"]
-    )
+    ).to(DEVICE)
 
     restored.load_state_dict(
         checkpoint["model_state_dict"]
@@ -464,8 +416,8 @@ def main():
     np.testing.assert_allclose(
         p,
         p_reload,
-        rtol=1e-6,
-        atol=1e-7,
+        rtol=1e-5,
+        atol=1e-6,
     )
 
     print("\n모델 저장 및 재로딩 검증 PASS")

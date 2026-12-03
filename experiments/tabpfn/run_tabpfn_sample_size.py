@@ -1,6 +1,8 @@
-
-from pathlib import Path
 import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "experiments"))
+
+
 import gc
 import json
 
@@ -10,7 +12,7 @@ import torch
 from tabpfn import TabPFNClassifier
 from tabpfn.model_loading import load_fitted_tabpfn_model
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "experiments"))
 
 from run_tabpfn import load_split, make_features, evaluate
