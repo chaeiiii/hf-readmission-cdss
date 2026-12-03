@@ -1,0 +1,15 @@
+__pycache__/
+*.pth
+*.pt
+*.jpg
+*.jpeg
+*.png
+*.dcm
+*.csv
+*.parquet
+*.npy
+*.npz
+*.jpg.part
+.env
+.netrc
+wgetrc
