@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from threading import Lock
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from backend.rag.experiments.patient_education_retrieval.run_demo001_education_experiment import (
@@ -39,11 +39,30 @@ DEVICE = os.environ.get("HEARTLINK_DEVICE", "cuda")
 
 GENERATION_LOCK = Lock()
 
+ALLOWED_CLIENT_IPS = {
+    "127.0.0.1",
+    "192.168.0.20",
+}
+
 app = FastAPI(
     title="HeartLink Patient Education API",
     description="Internal synthetic patient education generation.",
     version="1.0.0",
 )
+
+
+@app.middleware("http")
+async def restrict_client_ip(request: Request, call_next):
+    client_ip = request.client.host if request.client else None
+
+    if client_ip not in ALLOWED_CLIENT_IPS:
+        logger.warning("Blocked API access from %s", client_ip)
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "Access denied"},
+        )
+
+    return await call_next(request)
 
 
 def check_configuration():
