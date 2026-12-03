@@ -1,7 +1,6 @@
 
 """Adapt the S5 prediction API response to B's education input contract."""
 
-from copy import deepcopy
 from math import isfinite
 
 if __package__:
@@ -60,6 +59,47 @@ def _validate_risk(prediction):
         raise ValueError("Management group mismatch")
 
 
+def _without_raw_responses(value):
+    if isinstance(value, dict):
+        return {key: _without_raw_responses(item) for key, item in value.items() if key != "api_raw_responses"}
+    if isinstance(value, list):
+        return [_without_raw_responses(item) for item in value]
+    return value
+
+
+def _feature_field(row, canonical, alias, *, numeric=False):
+    values = [row[key] for key in (canonical, alias) if key in row]
+    if numeric:
+        values = [_number(value, canonical) for value in values]
+    if len(values) == 2 and (values[0] != values[1] or
+                             (not numeric and type(values[0]) is not type(values[1]))):
+        raise ValueError(f"Conflicting SHAP fields: {canonical} and {alias}")
+    if numeric and not values:
+        raise ValueError(f"Invalid numeric value: {canonical}")
+    return values[0] if values else None
+
+
+def _convert_feature(row, expected_direction=None):
+    if not isinstance(row, dict):
+        raise ValueError("Invalid SHAP feature")
+    name = row.get("feature")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Missing SHAP feature name")
+    direction = row.get("direction")
+    if direction not in ("increase", "decrease") or (expected_direction is not None and direction != expected_direction):
+        raise ValueError("SHAP direction mismatch")
+    contribution = _feature_field(row, "shap_value_pp", "shap_pp", numeric=True)
+    if (direction == "increase" and contribution <= 0) or (direction == "decrease" and contribution >= 0):
+        raise ValueError("Invalid SHAP contribution for direction")
+    return {
+        "feature": FEATURE_ALIASES.get(name, name),
+        "original_feature": row.get("original_feature", name),
+        "value": _feature_field(row, "value", "feature_value"),
+        "shap_value_pp": contribution,
+        "direction": direction,
+    }
+
+
 def _convert_explanation(explanation):
     if explanation is None:
         return {
@@ -90,33 +130,7 @@ def _convert_explanation(explanation):
         if not isinstance(rows, list) or len(rows) > 5:
             raise ValueError(f"Invalid SHAP list: {field}")
 
-        for row in rows:
-            if not isinstance(row, dict):
-                raise ValueError("Invalid SHAP feature")
-
-            name = row.get("feature")
-
-            if not isinstance(name, str) or not name.strip():
-                raise ValueError("Missing SHAP feature name")
-
-            contribution = _number(row.get("shap_pp"), "shap_pp")
-
-            if row.get("direction") != direction:
-                raise ValueError("SHAP direction mismatch")
-
-            if direction == "increase" and contribution <= 0:
-                raise ValueError("Invalid positive SHAP contribution")
-
-            if direction == "decrease" and contribution >= 0:
-                raise ValueError("Invalid negative SHAP contribution")
-
-            features.append({
-                "feature": FEATURE_ALIASES.get(name, name),
-                "original_feature": name,
-                "value": deepcopy(row.get("value")),
-                "shap_value_pp": contribution,
-                "direction": direction,
-            })
+        features.extend(_convert_feature(row, direction) for row in rows)
 
     base = _number(
         explanation.get("base_probability"),
@@ -143,7 +157,7 @@ def adapt_s5_payload(payload):
     if payload.get("is_synthetic") is not True:
         raise ValueError("Only synthetic test payloads are supported")
 
-    result = deepcopy(payload)
+    result = _without_raw_responses(payload)
     prediction = result.get("model_result")
 
     if not isinstance(prediction, dict):
@@ -159,24 +173,23 @@ def adapt_s5_payload(payload):
         result[key] = outer_id
         prediction[key] = model_id
 
+    version = prediction.get("model_version")
     if "risk_probability" in prediction:
-        if prediction.get("model_version") != "S5_48H_FP32":
+        if version != "S5_48H_FP32":
             raise ValueError("Unsupported S5 model version")
-
         if "readmission_probability" in prediction:
             raise ValueError("Ambiguous probability fields")
-
-        explanation = prediction.get("explanation")
-
-        prediction["readmission_probability"] = prediction.pop(
-            "risk_probability"
-        )
-
-        prediction.update(_convert_explanation(explanation))
-
-    elif prediction.get("model_version") != "MOCK_UI_TEST_NOT_CLINICAL":
+        prediction["readmission_probability"] = prediction.pop("risk_probability")
+        prediction.update(_convert_explanation(prediction.get("explanation")))
+    elif version in ("S5_48H_FP32", "MOCK_UI_TEST_NOT_CLINICAL"):
+        features = prediction.get("top_features", [])
+        if not isinstance(features, list):
+            raise ValueError("Invalid SHAP feature list")
+        prediction["top_features"] = [_convert_feature(row) for row in features]
+    else:
         raise ValueError("Unsupported prediction format")
 
+    if prediction.get("management_group") == "일반관리군":
+        prediction["management_group"] = "표준관리군"
     _validate_risk(prediction)
-
     return result

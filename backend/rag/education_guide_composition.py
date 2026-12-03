@@ -158,7 +158,7 @@ def compose_education_guide(response: dict) -> dict:
             item = block(category_id, field, "plan_status", title)
             item["clinical_refs"].append(f"{_PLAN_REF}/{field}")
             item["confirmation_status"] = "unknown" if plan[field] is None else "confirmed_empty"
-            _add_line(item, "확인되지 않았습니다." if plan[field] is None else "확정된 항목이 없습니다.")
+            _add_line(item, "확인 필요" if plan[field] is None else "확정된 항목 없음")
 
     other = plan.get("other_confirmed_instructions") or {}
     for category_id, field, title, unit in _OTHER_FIELDS:
