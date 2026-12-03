@@ -1,0 +1,10 @@
+ECGFounder/
+__pycache__/
+*.pth
+*.pt
+*.dat
+*.hea
+*.csv
+*.parquet
+*.npy
+*.npz
