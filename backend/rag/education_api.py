@@ -42,6 +42,7 @@ GENERATION_LOCK = Lock()
 ALLOWED_CLIENT_IPS = {
     "127.0.0.1",
     "192.168.0.20",
+    "192.168.0.47",
 }
 
 app = FastAPI(
