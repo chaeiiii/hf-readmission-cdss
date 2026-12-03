@@ -1,4 +1,4 @@
-"""Build on the hf_cohort source host. Usage: python -B build_components.py HF_COHORT ICU_STAYS OUTPUT_DIR.
+"""Build on the hf_cohort source host. Usage: python -B extract_vitals_icu.py HF_COHORT ICU_STAYS OUTPUT_DIR.
 Replay the original 6h summaries in memory before publishing 48h components.
 The destination must be private. Only the 35 clinical values and the two join keys are published.
 """

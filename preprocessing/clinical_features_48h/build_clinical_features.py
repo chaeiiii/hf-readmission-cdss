@@ -1,5 +1,5 @@
 """Assemble and independently validate the 48h master on the team GPU host (CPU only).
-Usage: python -B build_master.py /home/team30103/hf-readmission-cdss PRIVATE_COMPONENT_DIRECTORY
+Usage: python -B build_clinical_features.py /home/team30103/hf-readmission-cdss PRIVATE_COMPONENT_DIRECTORY
 Stage the two validated component parquets and component_validation.json there first.
 """
 import argparse
