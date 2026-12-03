@@ -1,0 +1,54 @@
+{
+  "verification_date": "2026-12-03",
+  "model_version": "S5_48H_FP32",
+  "preprocessing": {
+    "admissions": 990,
+    "features": 72,
+    "compared_values": 71280,
+    "schema_failures": 0,
+    "mismatched_features": 0,
+    "status": "PASS"
+  },
+  "http_prediction": {
+    "cases": 10,
+    "mae": 2.1052401396465248e-07,
+    "max_absolute_difference": 1.0640170746700761e-06,
+    "group_mismatches": 0,
+    "tolerance": 1e-05,
+    "status": "PASS"
+  },
+  "http_shap": {
+    "cases": 10,
+    "prediction_max_difference": 0.0,
+    "reference_max_difference": 1.0640170746700761e-06,
+    "max_additivity_error": 2.0463939226500472e-07,
+    "group_mismatches": 0,
+    "repeat_cases": 2,
+    "max_repeat_difference_pp": 0.0,
+    "test_mean_seconds": 8.611396380979567,
+    "test_max_seconds": 8.878071336075664,
+    "production_mean_seconds": 8.641667371056974,
+    "production_max_seconds": 8.867035875096917,
+    "status": "PASS"
+  },
+  "threshold_boundary": {
+    "threshold": 0.3294966258804802,
+    "cases": 5,
+    "passed": 5,
+    "status": "PASS"
+  },
+  "validation_privacy": {
+    "test_cases": 5,
+    "test_passed": 5,
+    "production_cases": 3,
+    "production_passed": 3,
+    "status": "PASS"
+  },
+  "production_deployment": {
+    "model_loading": "PASS",
+    "health_check": "PASS",
+    "prediction_reproduction": "PASS",
+    "shap_verification": "PASS",
+    "validation_privacy": "PASS"
+  }
+}

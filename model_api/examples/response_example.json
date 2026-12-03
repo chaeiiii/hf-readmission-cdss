@@ -1,0 +1,28 @@
+{
+  "subject_id": 1,
+  "hadm_id": 1,
+  "prediction_time": "2026-01-05T09:00:00",
+  "model_version": "S5_48H_FP32",
+  "raw_probability": 0.36,
+  "risk_probability": 0.35,
+  "threshold": 0.3294966258804802,
+  "management_group": "집중관리군",
+  "explanation": {
+    "method": "Permutation SHAP",
+    "probability_type": "platt_calibrated",
+    "base_probability": 0.25,
+    "unit": "percentage_point",
+    "risk_increasing_factors": [
+      {
+        "feature": "age",
+        "value": 70,
+        "shap_pp": 6.0,
+        "direction": "increase"
+      }
+    ],
+    "risk_decreasing_factors": [],
+    "other_contribution_pp": 4.0,
+    "reconstructed_probability": 0.35,
+    "additivity_error": 0.0
+  }
+}

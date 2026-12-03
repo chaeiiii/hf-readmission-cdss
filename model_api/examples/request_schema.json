@@ -1,0 +1,669 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "subject_id": {
+      "title": "Subject Id",
+      "type": "integer"
+    },
+    "hadm_id": {
+      "title": "Hadm Id",
+      "type": "integer"
+    },
+    "admittime": {
+      "format": "date-time",
+      "title": "Admittime",
+      "type": "string"
+    },
+    "prediction_time": {
+      "format": "date-time",
+      "title": "Prediction Time",
+      "type": "string"
+    },
+    "age": {
+      "minimum": 0,
+      "title": "Age",
+      "type": "number"
+    },
+    "gender": {
+      "enum": [
+        "F",
+        "M"
+      ],
+      "title": "Gender",
+      "type": "string"
+    },
+    "prior_admission_count": {
+      "minimum": 0,
+      "title": "Prior Admission Count",
+      "type": "integer"
+    },
+    "prior_admission_count_365d": {
+      "minimum": 0,
+      "title": "Prior Admission Count 365D",
+      "type": "integer"
+    },
+    "prior_admission_count_90d": {
+      "minimum": 0,
+      "title": "Prior Admission Count 90D",
+      "type": "integer"
+    },
+    "prior_admission_count_30d": {
+      "minimum": 0,
+      "title": "Prior Admission Count 30D",
+      "type": "integer"
+    },
+    "days_since_last_discharge": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Days Since Last Discharge"
+    },
+    "prior_mean_interval_days": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Prior Mean Interval Days"
+    },
+    "prior_min_interval_days": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Prior Min Interval Days"
+    },
+    "prior_std_interval_days": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Prior Std Interval Days"
+    },
+    "prior_interval_delta_days": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Prior Interval Delta Days"
+    },
+    "prior_hf_count": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Prior Hf Count"
+    },
+    "prior_hf_count_365d": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Prior Hf Count 365D"
+    },
+    "prior_icu_count": {
+      "minimum": 0,
+      "title": "Prior Icu Count",
+      "type": "integer"
+    },
+    "last_prior_los_days": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Last Prior Los Days"
+    },
+    "prior_mean_los_days": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Prior Mean Los Days"
+    },
+    "prior_max_los_days": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Prior Max Los Days"
+    },
+    "prior_los_delta_days": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Prior Los Delta Days"
+    },
+    "has_af_prior": {
+      "anyOf": [
+        {
+          "enum": [
+            0,
+            1
+          ],
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Has Af Prior"
+    },
+    "has_ihd_prior": {
+      "anyOf": [
+        {
+          "enum": [
+            0,
+            1
+          ],
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Has Ihd Prior"
+    },
+    "has_htn_prior": {
+      "anyOf": [
+        {
+          "enum": [
+            0,
+            1
+          ],
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Has Htn Prior"
+    },
+    "has_vhd_prior": {
+      "anyOf": [
+        {
+          "enum": [
+            0,
+            1
+          ],
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Has Vhd Prior"
+    },
+    "has_ckd_prior": {
+      "anyOf": [
+        {
+          "enum": [
+            0,
+            1
+          ],
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Has Ckd Prior"
+    },
+    "has_dm_prior": {
+      "anyOf": [
+        {
+          "enum": [
+            0,
+            1
+          ],
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Has Dm Prior"
+    },
+    "has_copd_prior": {
+      "anyOf": [
+        {
+          "enum": [
+            0,
+            1
+          ],
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Has Copd Prior"
+    },
+    "creatinine_first": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Creatinine First"
+    },
+    "creatinine_last": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Creatinine Last"
+    },
+    "bun_first": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Bun First"
+    },
+    "bun_last": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Bun Last"
+    },
+    "sodium_first": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Sodium First"
+    },
+    "sodium_last": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Sodium Last"
+    },
+    "potassium_first": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Potassium First"
+    },
+    "potassium_last": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Potassium Last"
+    },
+    "hemoglobin_first": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Hemoglobin First"
+    },
+    "hemoglobin_last": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Hemoglobin Last"
+    },
+    "wbc_first": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Wbc First"
+    },
+    "wbc_last": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Wbc Last"
+    },
+    "bicarbonate_first": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Bicarbonate First"
+    },
+    "bicarbonate_last": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Bicarbonate Last"
+    },
+    "glucose_first": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Glucose First"
+    },
+    "glucose_last": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Glucose Last"
+    },
+    "rx_loop_diuretic_pre24h_enteral": {
+      "enum": [
+        "0",
+        "1",
+        "Unknown"
+      ],
+      "title": "Rx Loop Diuretic Pre24H Enteral",
+      "type": "string"
+    },
+    "rx_beta_blocker_pre24h_enteral": {
+      "enum": [
+        "0",
+        "1",
+        "Unknown"
+      ],
+      "title": "Rx Beta Blocker Pre24H Enteral",
+      "type": "string"
+    },
+    "rx_acei_pre24h_enteral": {
+      "enum": [
+        "0",
+        "1",
+        "Unknown"
+      ],
+      "title": "Rx Acei Pre24H Enteral",
+      "type": "string"
+    },
+    "rx_arb_pre24h_enteral": {
+      "enum": [
+        "0",
+        "1",
+        "Unknown"
+      ],
+      "title": "Rx Arb Pre24H Enteral",
+      "type": "string"
+    },
+    "rx_mra_pre24h_enteral": {
+      "enum": [
+        "0",
+        "1",
+        "Unknown"
+      ],
+      "title": "Rx Mra Pre24H Enteral",
+      "type": "string"
+    },
+    "heart_rate": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Heart Rate"
+    },
+    "qrs_duration": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Qrs Duration"
+    },
+    "qtc_bazett": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Qtc Bazett"
+    },
+    "ecg_af_status": {
+      "enum": [
+        "explicit",
+        "no_ecg",
+        "uncertain",
+        "unmentioned"
+      ],
+      "title": "Ecg Af Status",
+      "type": "string"
+    },
+    "ecg_lbbb_status": {
+      "enum": [
+        "explicit",
+        "no_ecg",
+        "uncertain",
+        "unmentioned"
+      ],
+      "title": "Ecg Lbbb Status",
+      "type": "string"
+    },
+    "ecg_lvh_status": {
+      "enum": [
+        "explicit",
+        "no_ecg",
+        "uncertain",
+        "unmentioned"
+      ],
+      "title": "Ecg Lvh Status",
+      "type": "string"
+    },
+    "echo_lvef": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Echo Lvef"
+    },
+    "echo_lvedd": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Echo Lvedd"
+    },
+    "echo_la_dimen": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Echo La Dimen"
+    }
+  },
+  "required": [
+    "subject_id",
+    "hadm_id",
+    "admittime",
+    "prediction_time",
+    "age",
+    "gender",
+    "prior_admission_count",
+    "prior_admission_count_365d",
+    "prior_admission_count_90d",
+    "prior_admission_count_30d",
+    "days_since_last_discharge",
+    "prior_mean_interval_days",
+    "prior_min_interval_days",
+    "prior_std_interval_days",
+    "prior_interval_delta_days",
+    "prior_hf_count",
+    "prior_hf_count_365d",
+    "prior_icu_count",
+    "last_prior_los_days",
+    "prior_mean_los_days",
+    "prior_max_los_days",
+    "prior_los_delta_days",
+    "has_af_prior",
+    "has_ihd_prior",
+    "has_htn_prior",
+    "has_vhd_prior",
+    "has_ckd_prior",
+    "has_dm_prior",
+    "has_copd_prior",
+    "creatinine_first",
+    "creatinine_last",
+    "bun_first",
+    "bun_last",
+    "sodium_first",
+    "sodium_last",
+    "potassium_first",
+    "potassium_last",
+    "hemoglobin_first",
+    "hemoglobin_last",
+    "wbc_first",
+    "wbc_last",
+    "bicarbonate_first",
+    "bicarbonate_last",
+    "glucose_first",
+    "glucose_last",
+    "rx_loop_diuretic_pre24h_enteral",
+    "rx_beta_blocker_pre24h_enteral",
+    "rx_acei_pre24h_enteral",
+    "rx_arb_pre24h_enteral",
+    "rx_mra_pre24h_enteral",
+    "heart_rate",
+    "qrs_duration",
+    "qtc_bazett",
+    "ecg_af_status",
+    "ecg_lbbb_status",
+    "ecg_lvh_status",
+    "echo_lvef",
+    "echo_lvedd",
+    "echo_la_dimen"
+  ],
+  "title": "PredictionRequest",
+  "type": "object"
+}
