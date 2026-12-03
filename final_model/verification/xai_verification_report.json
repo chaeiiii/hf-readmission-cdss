@@ -1,0 +1,23 @@
+{
+  "model": "S5_48H_FP32",
+  "method": "Permutation SHAP",
+  "feature_count": 72,
+  "background_split": "train",
+  "background_size": 8,
+  "max_evals": 725,
+  "seed": 42,
+  "probability_type": "platt_calibrated",
+  "threshold": 0.3294966258804802,
+  "cases_explained": 10,
+  "repeat_cases": 2,
+  "base_probability": 0.24371940787601878,
+  "max_additivity_error": 1.1858865567315746e-07,
+  "mean_seconds": 6.739074962818995,
+  "median_seconds": 6.785541438730434,
+  "max_seconds": 6.875748215708882,
+  "max_gpu_gib": 9.2269926071167,
+  "max_repeat_shap_difference": 0.0,
+  "json_serialization": "PASS",
+  "model_retrained": false,
+  "threshold_changed": false
+}

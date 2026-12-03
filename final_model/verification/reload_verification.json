@@ -1,0 +1,35 @@
+{
+  "validation_admissions": 926,
+  "validation_patients": 631,
+  "features": 72,
+  "raw_mae": 3.267192490664499e-09,
+  "raw_max_difference": 2.6625823990045205e-08,
+  "calibrated_mae": 4.212716248361035e-09,
+  "calibrated_max_difference": 3.204369780629435e-08,
+  "probability_tolerance": 1e-05,
+  "top25_selected": 232,
+  "top25_captured": 100,
+  "top25_exact_match": true,
+  "fixed_threshold": 0.3294966258804802,
+  "fixed_selected": 232,
+  "fixed_captured": 100,
+  "fixed_mismatches": 0,
+  "fixed_exact_match": true,
+  "raw_metrics": {
+    "AUROC": 0.6758433247692454,
+    "AUPRC": 0.4448428043059144,
+    "Brier": 0.1815472872958798,
+    "LogLoss": 0.5444073431413678,
+    "Mean_probability": 0.2470484649758488
+  },
+  "calibrated_metrics": {
+    "AUROC": 0.6758433247692454,
+    "AUPRC": 0.4448428043059144,
+    "Brier": 0.18034728528252833,
+    "LogLoss": 0.5415004774262538,
+    "Mean_probability": 0.26782581766514824
+  },
+  "predict_seconds": 1.6952918502502143,
+  "peak_gpu_gib": 9.225553512573242,
+  "test_evaluated": false
+}

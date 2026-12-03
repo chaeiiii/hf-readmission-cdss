@@ -1,0 +1,22 @@
+{
+  "model": "S5_48H_FP32",
+  "cutoff_hours": 48,
+  "feature_count": 72,
+  "test_admissions": 990,
+  "test_patients": 637,
+  "test_positives": 252,
+  "threshold": 0.3294966258804802,
+  "top_fraction": 0.25,
+  "bootstrap_iterations": 2000,
+  "bootstrap_unit": "patient",
+  "bootstrap_seed": 42,
+  "bootstrap_completed": 2000,
+  "calibration": "frozen_platt",
+  "model_retrained": false,
+  "calibrator_retrained": false,
+  "threshold_changed": false,
+  "model_sha256": "e6fbc510964b1d7728c55fb168407a67cc015e6f2602d16a658524c57452f6b5",
+  "calibrator_sha256": "1ad44bb5f693d0419992eaf0af6eb8c6f5aa30d26395bbd03effaaf243ed21fd",
+  "predict_seconds": 1.7882550777867436,
+  "peak_gpu_gib": 9.225900650024414
+}
