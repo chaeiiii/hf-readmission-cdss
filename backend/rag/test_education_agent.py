@@ -6,7 +6,10 @@ from types import ModuleType
 import unittest
 from unittest.mock import Mock, patch
 
-from education_agent import EducationAgentState, build_education_agent, create_agent_state, route_objective
+from education_agent import (
+    EducationAgentState, _analyze, _decide, build_education_agent, create_agent_state, execute_revalidation,
+    route_objective,
+)
 
 
 def objective(outcome, *, kind="fixed_required", **extras):
@@ -60,7 +63,10 @@ class EducationAgentTests(unittest.TestCase):
             self.assertIs(build_education_agent(), graph.compile.return_value)
         graph_module.StateGraph.assert_called_once_with(EducationAgentState)
         self.assertEqual([call.args for call in graph.add_edge.call_args_list],
-                         [("start", "analyze"), ("analyze", "decide"), ("decide", "end")])
+                         [("start", "analyze"), ("analyze", "decide"), ("revalidate", "analyze")])
+        origin, choose, destinations = graph.add_conditional_edges.call_args.args
+        self.assertEqual(origin, "decide")
+        self.assertEqual(destinations, {"revalidate": "revalidate", "finish": "end"})
         nodes = dict(call.args for call in graph.add_node.call_args_list)
 
         rows = [objective("inclusion_not_verified"),
@@ -81,6 +87,13 @@ class EducationAgentTests(unittest.TestCase):
         self.assertFalse(state["patient_release_enabled"])
         self.assertEqual(validation, original)
         self.assertIsNot(state["objectives"][0], rows[0])
+        self.assertEqual(choose(state), "revalidate")
+        state.update(nodes["revalidate"](state))
+        self.assertEqual(state["revalidation_result"]["status"], "unavailable")
+        state.update(nodes["analyze"](state))
+        state.update(nodes["decide"](state))
+        self.assertEqual(choose(state), "finish")
+        self.assertEqual(state["decisions"][0]["action"], "clinician_review")
 
         raw = create_agent_state({"rule_validation": {"status": "checks_passed"}, "objective_validation": rows})
         self.assertEqual(nodes["analyze"](raw)["objectives"], rows)
@@ -93,3 +106,108 @@ class EducationAgentTests(unittest.TestCase):
         no_ledger.update(nodes["analyze"](no_ledger))
         decision, = nodes["decide"](no_ledger)["decisions"]
         self.assertEqual((decision["module_id"], decision["action"]), ("EDU_02b", "clinician_review"))
+
+    @staticmethod
+    def revalidation_case():
+        draft = {"sections": [{"module_id": "EDU_08c", "text": "Unchanged text.", "evidence_ids": ["KN_SYN"]}]}
+        baseline = {
+            "draft": draft, "confirmed_clinical_plan": {"followup_tests": []},
+            "patient_release_enabled": False, "rule_validation": {"status": "checks_passed"},
+            "semantic_validation": {"status": "assisted_support", "sections": [
+                {"module_id": "EDU_08c", "verdict": "supported", "supported_evidence_ids": ["KN_SYN"],
+                 "invalid_objective_ids": ["EDU_08c.a", "EDU_08c.b"]}]},
+            "objective_validation": [
+                objective("inclusion_not_verified", objective_id="EDU_08c.a"),
+                objective("inclusion_not_verified", objective_id="EDU_08c.b", kind="optional"),
+                objective("supported_inclusion", objective_id="EDU_01.a", module_id="EDU_01"),
+                objective("insufficient_evidence", objective_id="EDU_07.a", module_id="EDU_07"),
+            ],
+        }
+        context = {"evidence": {"KN_SYN": {"text": "Unchanged source."}}}
+        state = create_agent_state(baseline, original_draft=draft, validation_context=context)
+        state.update(_analyze(state))
+        state.update(_decide(state))
+        candidate = deepcopy(baseline)
+        for row in candidate["objective_validation"][:2]:
+            row["outcome"] = "supported_inclusion"
+        candidate["semantic_validation"]["sections"][0]["invalid_objective_ids"] = []
+        return state, candidate
+
+    def test_revalidation_batches_same_module_and_adopts_without_mutation(self):
+        state, candidate = self.revalidation_case()
+        original_draft = deepcopy(state["original_draft"])
+        original_context = deepcopy(state["validation_context"])
+        original_validation = deepcopy(state["validation"])
+
+        def review(draft, context):
+            self.assertEqual(draft, original_draft)
+            self.assertEqual(context, original_context)
+            draft["tool_local_note"] = True
+            context["evidence"].clear()
+            return candidate
+
+        validator = Mock(side_effect=review)
+        state.update(execute_revalidation(state, validator))
+        result = state["revalidation_result"]
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["objective_ids_by_module"], {"EDU_08c": ["EDU_08c.a", "EDU_08c.b"]})
+        self.assertEqual(result["validation"], candidate)
+        self.assertEqual(state["validation"], original_validation)
+        self.assertEqual(state["original_draft"], original_draft)
+        self.assertEqual(state["validation_context"], original_context)
+        self.assertEqual(state["attempt_counts"], {"EDU_08c.a": 1, "EDU_08c.b": 1})
+        self.assertEqual(state["history"][-1]["event"], "revalidation")
+        state.update(_analyze(state))
+        state.update(_decide(state))
+        self.assertEqual([row["action"] for row in state["decisions"]],
+                         ["keep", "keep", "keep", "check_evidence_availability"])
+        self.assertEqual(execute_revalidation(state, validator), {})
+        validator.assert_called_once()
+        self.assertTrue(state["requires_clinician_review"])
+        self.assertFalse(state["patient_release_enabled"])
+
+    def test_revalidation_rejects_failures_without_retrying_or_changing_validation(self):
+        cases = [
+            (lambda doc: doc["objective_validation"][1].update(outcome="inclusion_not_verified"),
+             "target_inclusion_not_verified"),
+            (lambda doc: doc["objective_validation"][2].update(outcome="insufficient_evidence"),
+             "required_objective_regressed"),
+            (lambda doc: doc["rule_validation"].update(status="blocked"), "safety_checks_regressed"),
+            (lambda doc: doc.update(patient_release_enabled=True), "safety_checks_regressed"),
+            (lambda doc: doc["draft"]["sections"][0].update(text="Changed text."), "draft_or_confirmed_plan_changed"),
+            (lambda doc: doc["draft"]["sections"][0].update(evidence_ids=["OTHER"]), "draft_or_confirmed_plan_changed"),
+            (lambda doc: doc["confirmed_clinical_plan"].update(followup_tests=[{}]), "draft_or_confirmed_plan_changed"),
+            (lambda doc: doc["semantic_validation"]["sections"][0].update(supported_evidence_ids=[]),
+             "semantic_support_regressed"),
+        ]
+        for alter, reason in cases:
+            with self.subTest(reason=reason):
+                state, candidate = self.revalidation_case()
+                original = deepcopy(state["validation"])
+                alter(candidate)
+                validator = Mock(return_value=candidate)
+                state.update(execute_revalidation(state, validator))
+                self.assertEqual(state["revalidation_result"]["reason"], reason)
+                self.assertNotIn("validation", state["revalidation_result"])
+                self.assertEqual(state["validation"], original)
+                state.update(_analyze(state))
+                state.update(_decide(state))
+                self.assertEqual([row["action"] for row in state["decisions"][:2]], ["clinician_review"] * 2)
+                self.assertEqual(execute_revalidation(state, validator), {})
+                validator.assert_called_once()
+
+        state, _ = self.revalidation_case()
+        validator = Mock(side_effect=RuntimeError("private error detail"))
+        state.update(execute_revalidation(state, validator))
+        self.assertEqual(state["revalidation_result"]["reason"], "revalidation_exception")
+        self.assertNotIn("private error detail", repr(state))
+        validator.assert_called_once()
+
+    def test_prior_attempt_count_ends_without_another_validator_call(self):
+        state, _ = self.revalidation_case()
+        state["attempt_counts"] = {"EDU_08c.a": 1, "EDU_08c.b": 1}
+        state.update(_decide(state))
+        self.assertEqual([item["action"] for item in state["decisions"][:2]], ["clinician_review"] * 2)
+        validator = Mock()
+        self.assertEqual(execute_revalidation(state, validator), {})
+        validator.assert_not_called()
