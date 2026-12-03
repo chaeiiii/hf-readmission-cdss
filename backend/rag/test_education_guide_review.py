@@ -107,6 +107,27 @@ class EducationGuideReviewTests(unittest.TestCase):
                 self.assertNotIn(sensitive_marker, json.dumps(diagnostics))
                 self.assertFalse(result["patient_release_enabled"])
 
+    def test_objective_prompt_uses_real_draft_example_without_claiming_fulfillment(self):
+        generator = self.fixture.configure_objectives()
+        context = self.fixture.context
+        draft = generator.generate(context)
+        semantic = Mock()
+        semantic.generate.return_value = json.dumps({
+            "verdict": "supported", "supported_evidence_ids": ["KN_001"], "objective_mentions": {},
+        })
+        result = EducationGuideReview(generator, semantic_llm=semantic).review(draft, context)
+        prompt = semantic.generate.call_args.args[0]
+        example = json.loads(prompt.split("Independently verify each objective.\n", 1)[1].splitlines()[0])
+        self.assertEqual(example, {"objective_mentions": {"role": draft["sections"][0]["text"]}})
+        self.assertIn("Support alone does not establish fulfillment.", prompt)
+        self.assertIn("copied verbatim from the draft_text for that objective's linked knowledge_id", prompt)
+        self.assertIn("omit that objective key and do not invent or paraphrase a quote", prompt)
+        self.assertIn('When no objectives can be verified, return "objective_mentions": {}.', prompt)
+        self.assertIn("never for an individual objective value", prompt)
+        self.assertIn("Do not copy this example into the response.", prompt)
+        self.assertEqual(result["semantic_validation"]["sections"][0]["objective_mentions"], {})
+        semantic.generate.assert_called_once()
+
     def test_invalid_objective_value_does_not_invalidate_support_or_another_quote(self):
         generator = self.fixture.configure_objectives()
         context = self.fixture.context
@@ -131,8 +152,6 @@ class EducationGuideReviewTests(unittest.TestCase):
                 self.assertEqual(diagnostics[0]["objective_id"], "role")
                 self.assertEqual(diagnostics[0]["returned_value"], invalid)
                 self.assertNotIn("returned_value", json.dumps(result))
-                self.assertIn('"objective_mentions": {"EDU_example.purpose": "verbatim quote from draft"}',
-                              semantic.generate.call_args.args[0])
 
         semantic.generate.return_value = json.dumps({
             "verdict": "supported", "supported_evidence_ids": ["KN_001"], "objective_mentions": [],
@@ -276,6 +295,10 @@ class EducationGuideReviewTests(unittest.TestCase):
         self.assertEqual(pairs["SUPPLEMENT"]["confirmed_scope"]["medications"], ["carvedilol"])
         self.assertEqual(pairs["OVERVIEW"]["confirmed_scope"]["medications"], ["furosemide"])
         self.assertNotIn("dehydration", pairs["SUPPLEMENT"]["scoped_evidence"]["text"])
+        example = json.loads(prompt.split("Independently verify each objective.\n", 1)[1].splitlines()[0])
+        oid, quote = next(iter(example["objective_mentions"].items()))
+        self.assertEqual(quote, pairs[oid.removeprefix("EDU_02c.")]["draft_text"])
+        self.assertIn('"evidence_assessments" (or "verdict" and "supported_evidence_ids" for a single item)', prompt)
         self.assertEqual(pairs["SUPPLEMENT"]["draft_text"], "carvedilol " + "\u2014 " + wrong)
         self.assertEqual(result["draft"]["sections"][0]["evidence_ids"], ["KN_001", "OVERVIEW"])
         self.assertEqual(result["draft"]["composition"]["failed_evidence"][0]["knowledge_id"], "SUPPLEMENT")

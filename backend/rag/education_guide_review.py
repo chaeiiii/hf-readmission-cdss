@@ -433,15 +433,28 @@ class EducationGuideReview:
                             "or treatment directions. Support requires every claim to be grounded.\n"
                         )
                 if relevant:
-                    example = ({"evidence_assessments": {"KN_example": "supported"}} if multiple else
-                               {"verdict": "supported", "supported_evidence_ids": ["KN_example"]})
-                    example["objective_mentions"] = {"EDU_example.purpose": "verbatim quote from draft"}
+                    example_mentions = {}
+                    for oid, row in relevant.items():
+                        quote = next((line for line in texts.get(row["knowledge_id"], "").splitlines() if line.strip()), "")
+                        if quote:
+                            example_mentions[oid] = quote
+                            break
                     prompt += (
-                        '\nInclude "objective_mentions" in the same JSON object. Full example: '
-                        + json.dumps(example) + ". "
-                        "Use only the actual IDs below. Quote exactly from the draft text for the linked knowledge_id. "
-                        "Omit the key for any objective the draft does not explain. Use {} if none apply. "
-                        "Never use null, an empty string, an array, or an object as a quote.\n"
+                        '\nInclude "objective_mentions" in the same JSON object. '
+                        '"evidence_assessments" (or "verdict" and "supported_evidence_ids" for a single item) '
+                        'judges whether the evidence supports the draft claims. "objective_mentions" separately '
+                        "records where the draft demonstrably fulfills each education objective. Support alone does not "
+                        "establish fulfillment. Use only objective IDs from the list below. "
+                        "Each value must be a non-empty string copied verbatim from the draft_text for that objective's "
+                        "linked knowledge_id (the draft text above for a single item). "
+                        "If fulfillment cannot be confirmed, omit that objective key and do not invent or paraphrase a quote. "
+                        'When no objectives can be verified, return "objective_mentions": {}. '
+                        "An empty object is allowed only for the whole objective_mentions mapping, never for an individual "
+                        "objective value. Null, blank strings, arrays, objects, and other non-string values are invalid.\n"
+                        "JSON format example using this input (illustration only, not a verification result). "
+                        "Do not copy this example into the response. Independently verify each objective.\n"
+                        + json.dumps({"objective_mentions": example_mentions}, ensure_ascii=False) + "\n"
+                        + "Education objectives to verify:\n"
                         + json.dumps({
                             oid: {"knowledge_id": row["knowledge_id"], "confirmed_tests": row.get("confirmed_tests", [])}
                             for oid, row in relevant.items()
