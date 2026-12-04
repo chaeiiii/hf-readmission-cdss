@@ -25,7 +25,9 @@ from backend.rag.education_input_adapter import adapt_education_input
 from backend.rag.education_response import build_education_response
 from backend.rag.education_guide_composition import compose_education_guide_with_edit_map
 from backend.rag.education_revision import _target_origin, apply_education_revision
-from backend.rag.education_revision_state import SECRET_ENV, issue_revision_state, verify_revision_state
+from backend.rag.education_revision_state import (
+    SECRET_ENV, issue_revision_state, revision_validation_snapshot, verify_revision_state,
+)
 from backend.rag.llm_client import OllamaClient
 
 
@@ -201,7 +203,8 @@ def generate_patient_education(payload: dict, request: Request):
                 try:
                     response["revision_state"] = issue_revision_state(
                         review["draft"], edit_map, **_revision_binding(
-                            (patient, prediction, discharge), report["artifact_hashes"], INITIAL_VERSION, guide_id))
+                            (patient, prediction, discharge), report["artifact_hashes"], INITIAL_VERSION, guide_id),
+                        validation_snapshot=revision_validation_snapshot(review))
                 except ValueError:
                     logger.warning("Reviewed guide could not be issued with revision state")
                 else:
@@ -261,7 +264,8 @@ def revise_patient_education(guide_id: str, payload: dict, request: Request):
             _target_origin(baseline["edit_map"], payload["target"])
             if initial_state_id is not None:
                 # Authenticated C attests that it owns this initial state for this guide.
-                state = issue_revision_state(baseline["draft"], baseline["edit_map"], **binding)
+                state = issue_revision_state(baseline["draft"], baseline["edit_map"], **binding,
+                                             validation_snapshot=baseline.get("validation_snapshot"))
         except ValueError as exc:
             return _revision_failure(409, str(exc))
 
@@ -270,7 +274,7 @@ def revise_patient_education(guide_id: str, payload: dict, request: Request):
         fresh = prepared["permissions"]
         if fresh.scope != permissions.scope or fresh.artifacts != permissions.artifacts:
             return _revision_failure(409, "revision_artifact_or_scope_changed")
-        llm = OllamaClient(model=MODEL)
+        llm = OllamaClient(model=MODEL) if mode == "ai" else None
         result = apply_education_revision(
             state, payload["target"], binding=binding, generator=ExperimentGenerator(prepared["builder"], None),
             context=prepared["ready"], plan=prepared["plan"], withheld_modules=prepared["withheld"],

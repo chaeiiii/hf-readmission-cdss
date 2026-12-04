@@ -86,6 +86,9 @@ class EducationApiRevisionTests(unittest.TestCase):
         self.assertEqual(body["revision_state"]["payload"]["guide_id"], "GUIDE")
         self.assertEqual(body["revision_state"]["payload"]["base_version"], 2)
         self.revise.assert_called_once()
+        self.llm.assert_not_called()
+        self.assertIsNone(self.revise.call_args.kwargs["semantic_llm"])
+        self.assertIsNone(self.revise.call_args.kwargs["llm"])
 
     def test_direct_lookup_target_is_issued_and_forwarded_for_both_edit_modes(self):
         self.component["method"] = "direct"

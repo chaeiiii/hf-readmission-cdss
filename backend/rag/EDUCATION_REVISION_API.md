@@ -35,7 +35,7 @@ The examples below abbreviate generation_request, revision_state and guide_conte
 }
 ```
 
-For a direct edit, use `"edit": {"mode": "direct", "replacement_body": "Replacement education text."}`. Supply the editable body without a medication or test display label. A version can revise one independently displayed, verified component from Direct Lookup or RAG. Both modes use the same semantic and education-objective checks. Direct Lookup is editable only when the current Reviewer can verify its linked education objectives. Each revision preserves the source and the confirmed medication or test binding. Confirmed clinical information, merged lines, unverified text, whole-guide sync, and additions of lines or evidence are outside this operation.
+For a direct edit, use `"edit": {"mode": "direct", "replacement_body": "Replacement education text."}`. Supply the editable body without a medication or test display label. A version can revise one independently displayed, verified component from Direct Lookup or RAG. AI revisions require rules, semantic, and education-objective checks. Direct edits use deterministic rules only and skip both model reviews. Direct Lookup lines become editable when the signed map authorizes them. This remains true for repeat manual edits while clinician review is pending. Each revision preserves the source and the confirmed medication or test binding. Confirmed clinical information, merged lines, unverified text, whole-guide sync, and additions of lines or evidence are outside this operation.
 
 C reads the version's editability from revision_state.payload.edit_map. A previously issued state retains its signed edit permissions. An older state with a locked Direct Lookup line still rejects that edit. A successful revision returns a newly signed map for the next version.
 
@@ -47,12 +47,14 @@ On acceptance B returns HTTP 200 with the complete usual response inside guide_c
   "base_version": 1,
   "version": 2,
   "guide_content": {"composed_guide": {"categories": []}, "patient_release_enabled": false},
-  "validation": {"status": "draft_requires_clinician_review"},
+  "validation": {"status": "draft_requires_clinician_review", "validation_scope": "rules_semantic_objectives"},
   "revision_state": {"payload": {"guide_id": "GUIDE-01", "base_version": 2}, "signature": "<new signature>"},
   "requires_clinician_review": true,
   "patient_release_enabled": false
 }
 ```
+
+The response includes validation.validation_scope. AI uses rules_semantic_objectives. Direct edits use rules_only, list pending_manual_components, and mark edited content as semantic not_run and applicable education objectives inclusion_not_verified. Unchanged verification is preserved only when available in the signed baseline snapshot. A manual edit still requires clinician review and does not carry the old approval forward. C records the editor, edit, and review history in its existing version store, and resets approval for the new version. Any subsequent AI edit reruns full baseline validation and can be rejected if manually edited text fails those checks.
 
 C saves version 2 and its state only if version 1 is still current, using a conditional update or transaction. The process-local creation and revision lock serializes model work within one B worker. It does not replace C's atomic latest-version check across requests or workers.
 

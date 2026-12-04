@@ -1,6 +1,7 @@
 """Build and review a single-component education revision."""
 
 from copy import deepcopy
+from functools import partial
 import json
 
 if __package__:
@@ -10,7 +11,7 @@ if __package__:
     from .education_guide_composition import compose_education_guide_with_edit_map
     from .education_guide_review import EducationGuideReview, _same_json
     from .education_response import build_education_response
-    from .education_revision_state import issue_revision_state, verify_revision_state
+    from .education_revision_state import issue_revision_state, revision_validation_snapshot, verify_revision_state
     from .experiments.patient_education_retrieval.run_demo001_education_experiment import organize_categories
 else:
     from education_guide_generator import (
@@ -19,7 +20,7 @@ else:
     from education_guide_composition import compose_education_guide_with_edit_map
     from education_guide_review import EducationGuideReview, _same_json
     from education_response import build_education_response
-    from education_revision_state import issue_revision_state, verify_revision_state
+    from education_revision_state import issue_revision_state, revision_validation_snapshot, verify_revision_state
     from experiments.patient_education_retrieval.run_demo001_education_experiment import organize_categories
 
 
@@ -247,6 +248,48 @@ def _candidate_review_issue(baseline, review, draft, origin):
     return None
 
 
+def _apply_manual_validation(review, snapshot, origin):
+    """Keep prior judgments for unchanged content and invalidate the edited target."""
+    mid, kid = origin["module_id"], origin["knowledge_id"]
+    pending = {(row["module_id"], row["knowledge_id"]): row
+               for row in snapshot.get("pending_manual_components", [])}
+    pending[mid, kid] = {"module_id": mid, "knowledge_id": kid,
+                         "semantic_status": "not_run", "objective_status": "inclusion_not_verified",
+                         "requires_clinician_review": True}
+
+    prior_objectives = {row["objective_id"]: row for row in snapshot.get("objective_validation", [])}
+    objectives = []
+    edited_ids = set()
+    for row in review.get("objective_validation", []):
+        oid = row["objective_id"]
+        if (row.get("rendered_in"), row.get("knowledge_id")) in pending and row["outcome"] != "not_applicable":
+            objectives.append(dict(row, outcome="inclusion_not_verified", content_status="not_verified",
+                                   reason="manual_review_pending"))
+            if (row["rendered_in"], row["knowledge_id"]) == (mid, kid):
+                edited_ids.add(oid)
+        else:
+            objectives.append(deepcopy(prior_objectives.get(oid, row)))
+
+    checks = {row["module_id"]: deepcopy(row)
+              for row in snapshot.get("semantic_validation", {}).get("sections", [])}
+    check = checks.setdefault(mid, {"module_id": mid})
+    check["verdict"] = "not_run"
+    check["supported_evidence_ids"] = [key for key in check.get("supported_evidence_ids", []) if key != kid]
+    assessment = "revised_direct_assessments" if origin["method"] == "direct" else "rag_assessments"
+    check.setdefault(assessment, {})[kid] = "not_run"
+    check.get("verified_direct", {}).pop(kid, None)
+    check["invalid_objective_ids"] = [oid for oid in check.get("invalid_objective_ids", []) if oid not in edited_ids]
+    for oid in edited_ids:
+        check.get("objective_mentions", {}).pop(oid, None)
+    priority = [row for row in snapshot.get("priority_education", [])
+                if (row["module_id"], row.get("knowledge_id")) not in pending
+                and not (not row.get("knowledge_id") and any(key[0] == row["module_id"] for key in pending))]
+    review.update(validation_scope="rules_only", pending_manual_components=list(pending.values()),
+                  semantic_validation={"status": "not_run", "sections": list(checks.values()),
+                                       "requires_clinician_review": True},
+                  objective_validation=objectives, priority_education=priority)
+
+
 def apply_education_revision(revision_state, target, *, binding, generator, context,
                              mode, semantic_llm, replacement_body=None, instruction=None,
                              llm=None, plan=None, withheld_modules=()):
@@ -260,6 +303,9 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
         return {"status": "rejected", "reason": reason,
                 "requires_clinician_review": True, "patient_release_enabled": False}
 
+    if mode not in ("direct", "ai"):
+        return rejected("invalid_revision_mode")
+    manual = mode == "direct"
     try:
         payload = verify_revision_state(revision_state, **binding)
         origin = _target_origin(payload["edit_map"], target)
@@ -274,12 +320,14 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
         prediction = binding["normalized_inputs"]["prediction"]
         baseline_origins = _signed_direct_origins(baseline_draft)
         target_key = (origin["module_id"], origin["knowledge_id"])
-        baseline = reviewer.review(deepcopy(baseline_draft), context, prediction=prediction,
-                                   direct_revision_origins=baseline_origins)
+        validate = reviewer.review_rules if manual else partial(reviewer.review, prediction=prediction)
+        baseline = validate(deepcopy(baseline_draft), context, direct_revision_origins=baseline_origins)
         if not _rule_passed(baseline):
             return rejected("revision_baseline_rules_or_evidence_failed")
-        if (not _same_json(baseline.get("draft"), baseline_draft)
-                or not _has_target_support(baseline, origin, revised_direct=target_key in baseline_origins)):
+        if manual and not _same_json(baseline.get("draft"), baseline_draft):
+            return rejected("revision_baseline_rules_or_evidence_failed")
+        if not manual and (not _same_json(baseline.get("draft"), baseline_draft)
+                           or not _has_target_support(baseline, origin, revised_direct=target_key in baseline_origins)):
             return rejected("revision_baseline_semantic_validation_failed")
     except Exception:
         return rejected("revision_baseline_review_failed")
@@ -296,21 +344,32 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
         candidate_origins = dict(baseline_origins)
         if origin["method"] == "direct":
             candidate_origins[target_key] = DIRECT_REVISION_ORIGINS[mode]
-        review = reviewer.review(deepcopy(candidate), context, prediction=prediction,
-                                 direct_revision_origins=candidate_origins)
-        if reason := _candidate_review_issue(baseline, review, candidate, origin):
-            return rejected(reason)
+        review = validate(deepcopy(candidate), context, direct_revision_origins=candidate_origins)
+        if manual:
+            if not _rule_passed(review):
+                return rejected("revision_rule_validation_failed")
+            if (not _same_json(review["draft"], candidate)
+                    or not _same_json(review.get("confirmed_clinical_plan", candidate["confirmed_clinical_plan"]),
+                                      candidate["confirmed_clinical_plan"])):
+                return rejected("revision_review_changed_draft")
+            _apply_manual_validation(review, payload.get("validation_snapshot", {}), origin)
+        else:
+            if reason := _candidate_review_issue(baseline, review, candidate, origin):
+                return rejected(reason)
+            review["validation_scope"] = "rules_semantic_objectives"
 
         withheld = list(withheld_modules)
         report = {"status": review["status"], "subject_id": payload["subject_id"], "hadm_id": payload["hadm_id"],
                   "validation": review, "withheld_modules": withheld, "plan": plan,
                   "education_categories": organize_categories(generator.catalog, context, review["draft"], withheld)}
         response = build_education_response(report, subject_id=payload["subject_id"], hadm_id=payload["hadm_id"])
-        response["composed_guide"], edit_map = compose_education_guide_with_edit_map(response, review=review)
+        response["composed_guide"], edit_map = compose_education_guide_with_edit_map(
+            response, review=review, prior_edit_map=payload["edit_map"] if manual else None)
         if not any(row["editable"] and row["origins"] == [origin] for row in edit_map["lines"]):
             return rejected("revision_target_not_independently_displayed")
         version = payload["base_version"] + 1
-        state = issue_revision_state(review["draft"], edit_map, **dict(binding, base_version=version))
+        state = issue_revision_state(review["draft"], edit_map, **dict(binding, base_version=version),
+                                     validation_snapshot=revision_validation_snapshot(review))
         return {"status": "accepted", "base_version": payload["base_version"], "version": version,
                 "guide_content": response, "revision_state": state,
                 "requires_clinician_review": True, "patient_release_enabled": False}

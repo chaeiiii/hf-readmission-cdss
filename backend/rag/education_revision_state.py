@@ -76,8 +76,15 @@ def _check_content(draft, edit_map):
         raise ValueError("invalid_revision_edit_map")
 
 
+def revision_validation_snapshot(review):
+    """Keep server verification results with the version they describe."""
+    return {key: review[key] for key in (
+        "semantic_validation", "objective_validation", "priority_education", "pending_manual_components",
+    ) if key in review}
+
+
 def issue_revision_state(draft, edit_map, *, subject_id, hadm_id, base_version, normalized_inputs,
-                         artifact_hashes, guide_id=None):
+                         artifact_hashes, guide_id=None, validation_snapshot=None):
     """Sign the exact Reviewer draft and internal edit map for one version.
 
     Pass the adapted patient, prediction and discharge objects as normalized_inputs.
@@ -88,6 +95,10 @@ def issue_revision_state(draft, edit_map, *, subject_id, hadm_id, base_version, 
     binding = _binding(subject_id, hadm_id, guide_id, base_version, normalized_inputs, artifact_hashes)
     _check_content(draft, edit_map)
     payload = {"schema_version": SCHEMA_VERSION, "state_id": uuid4().hex, **binding, "draft": draft, "edit_map": edit_map}
+    if validation_snapshot is not None:
+        if not isinstance(validation_snapshot, dict):
+            raise ValueError("invalid_revision_validation_snapshot")
+        payload["validation_snapshot"] = validation_snapshot
     encoded = _canonical_json(payload)
     return {"payload": json.loads(encoded), "signature": _signature(encoded)}
 
@@ -114,7 +125,9 @@ def verify_revision_state(state, *, subject_id, hadm_id, base_version, normalize
     payload = json.loads(encoded)
     if type(payload.get("schema_version")) is not int or payload["schema_version"] != SCHEMA_VERSION:
         raise ValueError("unsupported_revision_state_schema")
-    if (payload.keys() != _PAYLOAD_KEYS or type(payload["base_version"]) is not int
+    fields = payload.keys() - {"validation_snapshot"}
+    if (fields != _PAYLOAD_KEYS or type(payload["base_version"]) is not int
+            or not isinstance(payload.get("validation_snapshot", {}), dict)
             or not isinstance(payload["state_id"], str) or not _STATE_ID.fullmatch(payload["state_id"])):
         raise ValueError("invalid_revision_state")
     expected = _binding(subject_id, hadm_id, guide_id, base_version, normalized_inputs, artifact_hashes)

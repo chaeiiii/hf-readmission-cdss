@@ -694,6 +694,16 @@ class EducationGuideReview:
                 result.get("objective_validation", []))
         return result
 
+    def review_rules(self, draft, context, *, direct_revision_origins=None):
+        """Check the exact clinician draft without repair, semantics, or content filtering."""
+        report = []
+        result = self._review(draft, context, None, report, None, direct_revision_origins or {}, rules_only=True)
+        if report:
+            result["objective_validation"] = self._objective_findings(
+                report, result["draft"], result["semantic_validation"],
+                result["rule_validation"]["status"] == "checks_passed")
+        return result
+
     @staticmethod
     def _direct_revision_failures(result, origins):
         assessments = {row["module_id"]: row.get("revised_direct_assessments", {})
@@ -713,7 +723,7 @@ class EducationGuideReview:
             failures.append({"module_id": module_id, "knowledge_id": kid, "reason": reason})
         return failures
 
-    def _review(self, draft, context, prediction, report, diagnostics, direct_revision_origins):
+    def _review(self, draft, context, prediction, report, diagnostics, direct_revision_origins, *, rules_only=False):
         result = {"status": "clinician_confirmation_required", "patient_release_enabled": False,
                   "draft": None, "priority_education": [],
                   "rule_validation": {"status": "blocked", "issues": [],
@@ -748,7 +758,7 @@ class EducationGuideReview:
             issues, views = self._inspect(*args, blueprints, omitted) if hybrid else self._inspect(*args)
             result["rule_validation"]["issues"] = issues
             if issues:
-                if hybrid or not all(issue["repairable"] for issue in issues):
+                if rules_only or hybrid or not all(issue["repairable"] for issue in issues):
                     return result
                 result["repair"]["attempts"] = 1
                 candidate = self._repair_once(draft, issues, views)
@@ -769,6 +779,9 @@ class EducationGuideReview:
             return result
 
         result["rule_validation"]["status"] = "checks_passed"
+        if rules_only:
+            result["draft"] = deepcopy(draft)
+            return result
         result["semantic_validation"] = self._semantic(draft, report, blueprints, diagnostics=diagnostics)
         result["semantic_validation"]["scope"] = "assistive evidence support review; clinician review required"
         missing = set()

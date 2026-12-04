@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from education_guide_composition import compose_education_guide_with_edit_map
 from education_guide_review import EducationGuideReview
 from education_revision import apply_education_revision, build_revision_candidate
-from education_revision_state import SECRET_ENV, issue_revision_state, verify_revision_state
+from education_revision_state import SECRET_ENV, issue_revision_state, revision_validation_snapshot, verify_revision_state
 import test_education_guide_generator as fixtures
 
 
@@ -49,7 +49,8 @@ class EducationRevisionTests(unittest.TestCase):
             "education_categories": {"EDU_02": {"sections": self.draft["sections"]},
                                      "EDU_11": {"shared_module_ids": ["EDU_02c"]}},
         }, review=review)
-        self.state = issue_revision_state(self.draft, edit_map, **self.binding)
+        self.state = issue_revision_state(self.draft, edit_map, **self.binding,
+                                          validation_snapshot=revision_validation_snapshot(review))
         self.target = self.coordinates(next(row for row in edit_map["lines"]
                                             if row["editable"] and row["origins"][0]["method"] == "rag"))
         direct = next(row for row in edit_map["lines"] if row["editable"] and row["origins"][0]["method"] == "direct")
@@ -239,7 +240,7 @@ class EducationRevisionTests(unittest.TestCase):
 
             with self.subTest(case=case), patch.object(EducationGuideReview, "review", autospec=True,
                                                       side_effect=review_call):
-                result = self.apply()
+                result = self.apply(ai=True)
                 self.assertEqual(len(calls), 2)
                 self.assertEqual(result["status"], "rejected")
                 self.assertEqual(result["reason"], reason)
@@ -277,12 +278,28 @@ class EducationRevisionTests(unittest.TestCase):
     def test_direct_lookup_manual_and_ai_sequential_revisions(self):
         original = deepcopy(self.state)
         manual = "This medicine helps slow a fast heartbeat."
-        result = self.apply_direct_target({"mode": "direct", "replacement_body": manual},
-                                          semantic=self.direct_semantic(revised=manual))
+        semantic = Mock()
+        result = self.apply_direct_target({"mode": "direct", "replacement_body": manual}, semantic=semantic)
         self.assertEqual(result["status"], "accepted", result)
         self.llm.generate.assert_not_called()
+        semantic.generate.assert_not_called()
+        validation = result["guide_content"]["validation"]
+        self.assertEqual(validation["validation_scope"], "rules_only")
+        self.assertEqual(validation["semantic_validation"]["status"], "not_run")
+        outcomes = {row["knowledge_id"]: row["outcome"] for row in validation["objective_validation"]["objectives"]}
+        self.assertEqual(outcomes["KN_001"], "inclusion_not_verified")
+        self.assertEqual(outcomes["SUPPLEMENT"], "supported_inclusion")
         version_two = verify_revision_state(result["revision_state"], **dict(self.binding, base_version=2))
         self.assertEqual(version_two["draft"]["sections"][0]["components"][0]["body_origin"], "manual_revision")
+        self.assertEqual(version_two["validation_snapshot"]["pending_manual_components"],
+                         [{"module_id": "EDU_02c", "knowledge_id": "KN_001", "semantic_status": "not_run",
+                           "objective_status": "inclusion_not_verified", "requires_clinician_review": True}])
+        failure = self.apply_direct_target({"mode": "ai", "instruction": "Use simpler wording."},
+                                           state=result["revision_state"], version=2,
+                                           semantic=self.direct_semantic(prior=manual, quote=False))
+        self.assertEqual(failure["reason"], "revision_baseline_semantic_validation_failed")
+        self.assertNotIn("revision_state", failure)
+        self.llm.generate.assert_not_called()
         self.assertTrue(next(row for row in version_two["edit_map"]["lines"]
                              if self.coordinates(row) == self.direct_target)["editable"])
 
@@ -296,6 +313,8 @@ class EducationRevisionTests(unittest.TestCase):
         data = json.loads(self.llm.generate.call_args.args[0].splitlines()[-1])
         self.assertEqual(data["existing_body"], manual)
         version_three = verify_revision_state(result["revision_state"], **dict(self.binding, base_version=3))
+        self.assertNotIn("pending_manual_components", version_three["validation_snapshot"])
+        self.assertEqual(result["guide_content"]["validation"]["validation_scope"], "rules_semantic_objectives")
         section = version_three["draft"]["sections"][0]
         self.assertEqual(section["components"][0]["body_origin"], "ai_revision")
         self.assertEqual(section["components"][0]["body"], ai)
@@ -322,11 +341,53 @@ class EducationRevisionTests(unittest.TestCase):
             ("Take 10 mg every night.", self.direct_semantic(), "model_supplied_numeric_instruction"),
         ):
             with self.subTest(reason=reason):
-                result = self.apply_direct_target({"mode": "direct", "replacement_body": replacement},
-                                                  semantic=semantic)
+                edit = {"mode": "direct", "replacement_body": replacement}
+                if replacement == body:
+                    self.llm.generate.return_value = json.dumps({"body": replacement})
+                    edit = {"mode": "ai", "instruction": "Rewrite."}
+                result = self.apply_direct_target(edit, semantic=semantic)
                 self.assertEqual((result["status"], result["reason"]), ("rejected", reason))
                 self.assertNotIn("revision_state", result)
                 self.assertEqual(self.state, snapshot)
+        self.assertEqual(self.llm.generate.call_count, 2)
+
+    def test_manual_rag_revision_remains_visible_and_editable_without_semantic_model(self):
+        semantic = Mock()
+        before = deepcopy(self.legacy_state)
+        for version, body in enumerate(("This medicine may cause dizziness.", "You may feel dizzy."), start=1):
+            result = apply_education_revision(
+                before, self.target, binding=dict(self.binding, base_version=version),
+                generator=self.generator, context=self.context, mode="direct",
+                replacement_body=body, semantic_llm=semantic, llm=self.llm,
+            )
+            self.assertEqual(result["status"], "accepted", result)
+            response = result["guide_content"]
+            self.assertTrue(response["requires_clinician_review"])
+            self.assertFalse(response["patient_release_enabled"])
+            self.assertIn(body, json.dumps(response["composed_guide"]))
+            checks = response["validation"]["semantic_validation"]["sections"]
+            self.assertEqual(checks[0]["rag_assessments"]["SUPPLEMENT"], "not_run")
+            snapshot = result["revision_state"]["payload"]["validation_snapshot"]
+            self.assertEqual(len(snapshot["pending_manual_components"]), 1)
+            before = result["revision_state"]
+        tampered = deepcopy(before)
+        tampered["payload"]["validation_snapshot"]["pending_manual_components"].clear()
+        rejected = apply_education_revision(
+            tampered, self.target, binding=dict(self.binding, base_version=3),
+            generator=self.generator, context=self.context, mode="direct",
+            replacement_body="You may feel dizzy while taking this medicine.", semantic_llm=semantic,
+        )
+        self.assertEqual(rejected["reason"], "invalid_revision_signature")
+        semantic.generate.assert_not_called()
+        self.llm.generate.assert_not_called()
+
+    def test_manual_revision_still_rechecks_signatures_and_permissions(self):
+        semantic = Mock()
+        with patch.object(self.generator.catalog, "_source_allowed", return_value=False):
+            result = self.apply(semantic=semantic)
+        self.assertEqual(result["reason"], "revision_baseline_rules_or_evidence_failed")
+        self.assertNotIn("revision_state", result)
+        semantic.generate.assert_not_called()
         self.llm.generate.assert_not_called()
 
 

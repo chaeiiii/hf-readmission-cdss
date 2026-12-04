@@ -64,10 +64,10 @@ def compose_education_guide(response: dict) -> dict:
     return _compose(response)
 
 
-def compose_education_guide_with_edit_map(response: dict, *, review=None) -> tuple[dict, dict]:
+def compose_education_guide_with_edit_map(response: dict, *, review=None, prior_edit_map=None) -> tuple[dict, dict]:
     """Compose the guide and map. Direct editability requires the trusted Reviewer result."""
     line_origins = {}
-    guide = _compose(response, line_origins, _verified_direct_bodies(review))
+    guide = _compose(response, line_origins, _verified_direct_bodies(review), prior_edit_map)
     lines, shared_blocks = [], []
     block_categories = {block["block_id"]: category["category_id"]
                         for category in guide["categories"] for block in category["blocks"]}
@@ -113,7 +113,15 @@ def _verified_direct_bodies(review):
     return bodies
 
 
-def _compose(response, line_origins=None, verified_direct=None):
+def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=None):
+    # Rules-only revisions reuse the signed display and edit boundary of the baseline.
+    prior_visibility = {}
+    if prior_edit_map is not None:
+        for row in prior_edit_map["lines"]:
+            for origin in row["origins"]:
+                if origin.get("kind") == "education":
+                    key = (origin["module_id"], origin["knowledge_id"])
+                    prior_visibility[key] = row["editable"], row["reason"]
     categories = {}
     for index, title in enumerate(_TITLES, 1):
         category_id = f"EDU_{index:02}"
@@ -153,7 +161,10 @@ def _compose(response, line_origins=None, verified_direct=None):
                     kid = part.get("knowledge_id")
                     ids = [kid] if kid is not None else section.get("evidence_ids", [])
                     check = semantic.get(mid, {})
-                    if kid is None:
+                    if prior_edit_map is not None:
+                        if (mid, kid) not in prior_visibility:
+                            continue
+                    elif kid is None:
                         if (check.get("verdict") != "supported" or not ids
                                 or not set(ids) <= set(check.get("supported_evidence_ids", []))):
                             continue
@@ -168,6 +179,9 @@ def _compose(response, line_origins=None, verified_direct=None):
                                             and method in {"direct", "rag"})
                         if not identifiable:
                             reason = "unidentified_component"
+                        elif prior_edit_map is not None:
+                            editable, locked_reason = prior_visibility[mid, kid]
+                            reason = None if editable else locked_reason or "unverified_component"
                         elif method == "direct":
                             reason = (None if (verified_direct or {}).get((mid, kid)) == part["text"]
                                       else "direct_revision_not_verified")

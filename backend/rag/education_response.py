@@ -15,7 +15,8 @@ _OBJECTIVE = ("objective_id", "module_id", "kind", "knowledge_id", "rendered_in"
               "evidence_status", "content_status", "outcome", "reason", "medical_review_required",
               "confirmed_test_codes")
 _ISSUE = ("code", "module_id", "repairable")
-_SEMANTIC = ("module_id", "verdict", "supported_evidence_ids", "rag_assessments", "invalid_objective_ids")
+_SEMANTIC = ("module_id", "verdict", "supported_evidence_ids", "rag_assessments",
+             "revised_direct_assessments", "invalid_objective_ids")
 _SOURCE = ("source_id", "document", "official_url", "locator")
 _PLAN = ("discharge_medications", "followup_appointments", "followup_tests", "other_confirmed_instructions")
 
@@ -58,6 +59,7 @@ def _validation(review):
         objective_status = "not_applicable" if rule_status == "checks_passed" else "not_run"
     return {
         "status": review.get("status", "not_run"),
+        **_project(review, ("validation_scope", "pending_manual_components")),
         "rule_validation": {
             "status": rule_status,
             "issues": [_project(row, _ISSUE) for row in rules.get("issues", [])],
