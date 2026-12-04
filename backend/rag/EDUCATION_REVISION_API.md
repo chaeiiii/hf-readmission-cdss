@@ -35,7 +35,9 @@ The examples below abbreviate generation_request, revision_state and guide_conte
 }
 ```
 
-For a direct edit, use `"edit": {"mode": "direct", "replacement_body": "Replacement education text."}`. Supply the editable body without a medication or test display label. Only one verified RAG component can be revised. The API cannot sync a whole manually edited guide, change confirmed instructions or Direct Lookup text, or add new evidence or lines.
+For a direct edit, use `"edit": {"mode": "direct", "replacement_body": "Replacement education text."}`. Supply the editable body without a medication or test display label. A version can revise one independently displayed, verified component from Direct Lookup or RAG. Both modes use the same semantic and education-objective checks. Direct Lookup is editable only when the current Reviewer can verify its linked education objectives. Each revision preserves the source and the confirmed medication or test binding. Confirmed clinical information, merged lines, unverified text, whole-guide sync, and additions of lines or evidence are outside this operation.
+
+C reads the version's editability from revision_state.payload.edit_map. A previously issued state retains its signed edit permissions. An older state with a locked Direct Lookup line still rejects that edit. A successful revision returns a newly signed map for the next version.
 
 On acceptance B returns HTTP 200 with the complete usual response inside guide_content, matching validation, and an updated state tied to the route's guide ID.
 

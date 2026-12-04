@@ -4,14 +4,18 @@ from copy import deepcopy
 import json
 
 if __package__:
-    from .education_guide_generator import _prompt_medication_pattern, _redact_prompt_rule, _unique_json_object
+    from .education_guide_generator import (
+        DIRECT_REVISION_ORIGINS, _prompt_medication_pattern, _redact_prompt_rule, _unique_json_object,
+    )
     from .education_guide_composition import compose_education_guide_with_edit_map
     from .education_guide_review import EducationGuideReview, _same_json
     from .education_response import build_education_response
     from .education_revision_state import issue_revision_state, verify_revision_state
     from .experiments.patient_education_retrieval.run_demo001_education_experiment import organize_categories
 else:
-    from education_guide_generator import _prompt_medication_pattern, _redact_prompt_rule, _unique_json_object
+    from education_guide_generator import (
+        DIRECT_REVISION_ORIGINS, _prompt_medication_pattern, _redact_prompt_rule, _unique_json_object,
+    )
     from education_guide_composition import compose_education_guide_with_edit_map
     from education_guide_review import EducationGuideReview, _same_json
     from education_response import build_education_response
@@ -40,7 +44,7 @@ def _target_origin(edit_map, target):
     line, = matches
     origins = line.get("origins", [])
     if (line.get("editable") is not True or len(origins) != 1 or origins[0].get("kind") != "education"
-            or origins[0].get("method") != "rag" or origins[0].get("locked_reason") is not None):
+            or origins[0].get("method") not in ("direct", "rag") or origins[0].get("locked_reason") is not None):
         raise ValueError("revision_target_locked")
     return origins[0]
 
@@ -110,7 +114,8 @@ def _build_candidate(draft, origin, generator, context, *, mode, replacement_bod
             or sum(part.get("knowledge_id") == knowledge_id for part in components) != 1):
         raise ValueError("invalid_revision_component")
     original = components[index]
-    if original.get("method") != "rag" or original.get("knowledge_id") != knowledge_id:
+    method = origin["method"]
+    if original.get("method") != method or original.get("knowledge_id") != knowledge_id:
         raise ValueError("invalid_revision_component")
 
     if (draft.get("composition", {}).get("mode") != "hybrid" or not generator._hybrid_enabled()
@@ -128,14 +133,21 @@ def _build_candidate(draft, origin, generator, context, *, mode, replacement_bod
     blueprints, omitted = generator._hybrid_sections(prepared, clinical, context, ledger)
     trusted = next((row for row in prepared if row["module_id"] == module_id), None)
     entries = [entry for entry in blueprints.get(module_id, []) if entry["record"]["knowledge_id"] == knowledge_id]
-    if (trusted is None or len(entries) != 1 or entries[0]["record"]["method"] != "rag"
+    if (trusted is None or len(entries) != 1 or entries[0]["record"]["method"] != method
             or not _same_json(section.get("generation_constraints"), trusted["generation_constraints"])
             or not _same_json(draft["composition"].get("omitted_evidence"), omitted)):
         raise ValueError("revision_context_mismatch")
     entry, = entries
     evidence = [row for row in section["evidence"] if row["knowledge_id"] == knowledge_id]
-    if (not _same_json(evidence, [entry["record"]])
-            or not _same_json(original, generator._supplement_component(trusted, entry, original["body"]))):
+    if method == "rag":
+        expected = generator._supplement_component(trusted, entry, original["body"])
+    elif "body_origin" in original:
+        previous_mode = next((key for key, label in DIRECT_REVISION_ORIGINS.items()
+                              if label == original["body_origin"]), None)
+        expected = generator.build_direct_revision_component(trusted, entry, original["body"], mode=previous_mode)
+    else:
+        expected = generator._component(entry)
+    if not _same_json(evidence, [entry["record"]]) or not _same_json(original, expected):
         raise ValueError("revision_context_mismatch")
 
     body = (replacement_body if mode == "direct" else _ai_body(
@@ -146,7 +158,8 @@ def _build_candidate(draft, origin, generator, context, *, mode, replacement_bod
     body = body.strip()
     if body.split() == original["body"].split():
         raise ValueError("revision_unchanged")
-    component = generator._supplement_component(trusted, entry, body)
+    component = (generator.build_direct_revision_component(trusted, entry, body, mode=mode)
+                 if method == "direct" else generator._supplement_component(trusted, entry, body))
 
     candidate = deepcopy(draft)
     revised = next(row for row in candidate["sections"] if row["module_id"] == module_id)
@@ -161,22 +174,38 @@ def _rule_passed(review):
             and review["patient_release_enabled"] is False and review["repair"]["attempts"] == 0)
 
 
-def _has_target_support(review, origin):
-    return any(row["module_id"] == origin["module_id"]
-               and row.get("rag_assessments", {}).get(origin["knowledge_id"]) == "supported"
-               and origin["knowledge_id"] in row.get("supported_evidence_ids", [])
-               for row in review["semantic_validation"].get("sections", []))
+def _has_target_support(review, origin, *, revised_direct=False):
+    mid, kid = origin["module_id"], origin["knowledge_id"]
+    check = next((row for row in review["semantic_validation"].get("sections", []) if row["module_id"] == mid), {})
+    if kid not in check.get("supported_evidence_ids", []):
+        return False
+    if origin["method"] == "rag":
+        return check.get("rag_assessments", {}).get(kid) == "supported"
+    if revised_direct:
+        return check.get("revised_direct_assessments", {}).get(kid) == "supported"
+    return kid in check.get("verified_direct", {})
+
+
+def _signed_direct_origins(draft):
+    return {(section["module_id"], part["knowledge_id"]): part["body_origin"]
+            for section in draft["sections"] for part in section.get("components", [])
+            if part["method"] == "direct" and "body_origin" in part}
 
 
 def _candidate_review_issue(baseline, review, draft, origin):
     if not _rule_passed(review):
         return "revision_rule_validation_failed"
+    failures = review.get("revised_direct_failures", [])
+    if failures:
+        if any(row["reason"] == "objective_inclusion_not_verified" for row in failures):
+            return "revision_objective_inclusion_not_verified"
+        return "revision_semantic_validation_failed"
     reviewed = review["draft"]
     if not any(part["knowledge_id"] == origin["knowledge_id"]
                for section in (reviewed or {}).get("sections", []) if section["module_id"] == origin["module_id"]
                for part in section.get("components", [])):
         return "revision_target_removed"
-    if not _has_target_support(review, origin):
+    if not _has_target_support(review, origin, revised_direct=origin["method"] == "direct"):
         return "revision_semantic_validation_failed"
     if (not _same_json(reviewed, draft)
             or not _same_json(review.get("confirmed_clinical_plan", draft["confirmed_clinical_plan"]),
@@ -190,6 +219,13 @@ def _candidate_review_issue(baseline, review, draft, origin):
     if (len(previous) != len(before) or len(current) != len(after) or previous.keys() != current.keys()
             or previous.keys() != {row["objective_id"] for row in draft["objective_validation"]}):
         return "revision_objective_ledger_changed"
+
+    if origin["method"] == "direct":
+        outcomes = {row.get("outcome") for row in after
+                    if row.get("rendered_in") == origin["module_id"] and row.get("knowledge_id") == origin["knowledge_id"]
+                    and row.get("outcome") != "not_applicable"}
+        if outcomes != {"supported_inclusion"}:
+            return "revision_objective_inclusion_not_verified"
 
     resolved = {"supported_inclusion", "not_applicable"}
     allowed_optional = resolved | {"optional_content_omitted", "optional_content_omitted_context_budget"}
@@ -234,10 +270,14 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
         baseline_draft = payload["draft"]
         reviewer = EducationGuideReview(generator, semantic_llm=semantic_llm)
         prediction = binding["normalized_inputs"]["prediction"]
-        baseline = reviewer.review(deepcopy(baseline_draft), context, prediction=prediction)
+        baseline_origins = _signed_direct_origins(baseline_draft)
+        target_key = (origin["module_id"], origin["knowledge_id"])
+        baseline = reviewer.review(deepcopy(baseline_draft), context, prediction=prediction,
+                                   direct_revision_origins=baseline_origins)
         if not _rule_passed(baseline):
             return rejected("revision_baseline_rules_or_evidence_failed")
-        if (not _same_json(baseline.get("draft"), baseline_draft) or not _has_target_support(baseline, origin)):
+        if (not _same_json(baseline.get("draft"), baseline_draft)
+                or not _has_target_support(baseline, origin, revised_direct=target_key in baseline_origins)):
             return rejected("revision_baseline_semantic_validation_failed")
     except Exception:
         return rejected("revision_baseline_review_failed")
@@ -251,7 +291,11 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
         return rejected("revision_candidate_failed")
 
     try:
-        review = reviewer.review(deepcopy(candidate), context, prediction=prediction)
+        candidate_origins = dict(baseline_origins)
+        if origin["method"] == "direct":
+            candidate_origins[target_key] = DIRECT_REVISION_ORIGINS[mode]
+        review = reviewer.review(deepcopy(candidate), context, prediction=prediction,
+                                 direct_revision_origins=candidate_origins)
         if reason := _candidate_review_issue(baseline, review, candidate, origin):
             return rejected(reason)
 
@@ -260,7 +304,7 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
                   "validation": review, "withheld_modules": withheld, "plan": plan,
                   "education_categories": organize_categories(generator.catalog, context, review["draft"], withheld)}
         response = build_education_response(report, subject_id=payload["subject_id"], hadm_id=payload["hadm_id"])
-        response["composed_guide"], edit_map = compose_education_guide_with_edit_map(response)
+        response["composed_guide"], edit_map = compose_education_guide_with_edit_map(response, review=review)
         if not any(row["editable"] and row["origins"] == [origin] for row in edit_map["lines"]):
             return rejected("revision_target_not_independently_displayed")
         version = payload["base_version"] + 1

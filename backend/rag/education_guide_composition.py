@@ -64,10 +64,10 @@ def compose_education_guide(response: dict) -> dict:
     return _compose(response)
 
 
-def compose_education_guide_with_edit_map(response: dict) -> tuple[dict, dict]:
-    """Compose the guide and a separate internal map of version-local, zero-based line coordinates."""
+def compose_education_guide_with_edit_map(response: dict, *, review=None) -> tuple[dict, dict]:
+    """Compose the guide and map. Direct editability requires the trusted Reviewer result."""
     line_origins = {}
-    guide = _compose(response, line_origins)
+    guide = _compose(response, line_origins, _verified_direct_bodies(review))
     lines, shared_blocks = [], []
     block_categories = {block["block_id"]: category["category_id"]
                         for category in guide["categories"] for block in category["blocks"]}
@@ -86,7 +86,34 @@ def compose_education_guide_with_edit_map(response: dict) -> tuple[dict, dict]:
     return guide, {"lines": lines, "shared_blocks": shared_blocks}
 
 
-def _compose(response, line_origins=None):
+def _verified_direct_bodies(review):
+    if not review or review.get("rule_validation", {}).get("status") != "checks_passed":
+        return {}
+    draft = review.get("draft") or {}
+    if draft.get("patient_release_enabled") is not False:
+        return {}
+    checks = {row["module_id"]: row for row in review["semantic_validation"].get("sections", [])}
+    outcomes = {}
+    for row in review.get("objective_validation", []):
+        if row.get("outcome") != "not_applicable":
+            key = (row.get("rendered_in"), row.get("knowledge_id"))
+            outcomes.setdefault(key, []).append(row.get("outcome"))
+    bodies = {}
+    for section in draft["sections"]:
+        mid = section["module_id"]
+        check = checks.get(mid, {})
+        for part in section.get("components", []):
+            if part["method"] != "direct":
+                continue
+            kid, text = part["knowledge_id"], part["text"]
+            supported = (check.get("revised_direct_assessments", {}).get(kid) == "supported"
+                         if "body_origin" in part else check.get("verified_direct", {}).get(kid) == text)
+            if supported and set(outcomes.get((mid, kid), ())) == {"supported_inclusion"}:
+                bodies[(mid, kid)] = text
+    return bodies
+
+
+def _compose(response, line_origins=None, verified_direct=None):
     categories = {}
     for index, title in enumerate(_TITLES, 1):
         category_id = f"EDU_{index:02}"
@@ -142,7 +169,8 @@ def _compose(response, line_origins=None):
                         if not identifiable:
                             reason = "unidentified_component"
                         elif method == "direct":
-                            reason = "direct_lookup"
+                            reason = (None if (verified_direct or {}).get((mid, kid)) == part["text"]
+                                      else "direct_revision_not_verified")
                         elif check.get("rag_assessments", {}).get(kid) == "supported":
                             reason = None
                         else:

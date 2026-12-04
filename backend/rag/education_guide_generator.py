@@ -23,6 +23,7 @@ MEDICATION_SLOT = "confirmed_discharge_medications"
 APPOINTMENT_SLOT = "confirmed_followup_appointments"
 TEST_SLOT = "confirmed_followup_tests"
 CODE_ONLY_MODULES = {"EDU_02b", "EDU_08a"}
+DIRECT_REVISION_ORIGINS = {"ai": "ai_revision", "direct": "manual_revision"}
 MEDICATION_CHANGE = re.compile(
     r"(?:약(?:을|는)?\s*(?:늘리|줄이|바꾸)세요|"
     r"(?:추가\s*복용|복용\s*(?:시작|중단|재개)|증량|감량)\s*(?:하세요|하십시오|해 주세요))"
@@ -769,6 +770,11 @@ class EducationGuideGenerator:
         record = entry["record"]
         if record["method"] == "direct":
             text = record["text"].strip()
+        return EducationGuideGenerator._render_component(entry, text)
+
+    @staticmethod
+    def _render_component(entry, text):
+        record = entry["record"]
         display = entry.get("medication_display_names", {})
         labels = [*(display.get(name, name) for name in entry["medications"]),
                   *(test["name"] for test in entry["tests"] if test["name"].casefold() not in text.casefold())]
@@ -800,7 +806,17 @@ class EducationGuideGenerator:
             return [rows]
         return by_module
 
-    def _supplement_component(self, section, entry, text):
+    def build_direct_revision_component(self, section, entry, body, *, mode):
+        """Build a Direct Lookup revision using a server-selected edit mode."""
+        if entry["record"]["method"] != "direct" or mode not in DIRECT_REVISION_ORIGINS:
+            raise _Blocked("invalid_direct_revision_mode")
+        if not isinstance(body, str) or not body.strip():
+            raise _Blocked("empty_revision_body")
+        body = body.strip()
+        self._validate_edited_body(section, entry, body)
+        return dict(self._render_component(entry, body), body_origin=DIRECT_REVISION_ORIGINS[mode])
+
+    def _validate_edited_body(self, section, entry, text):
         projected = self._supplement(section, entry)
         kid = entry["record"]["knowledge_id"]
         # Medication identity is supplied by the code-owned prefix, never by generated prose.
@@ -812,6 +828,9 @@ class EducationGuideGenerator:
             raise _Blocked("prohibited_instruction")
         self._validated_sections(json.dumps({"sections": [{"module_id": projected["module_id"],
                                                           "text": text, "evidence_ids": [kid]}]}), [projected])
+
+    def _supplement_component(self, section, entry, text):
+        self._validate_edited_body(section, entry, text)
         return self._component(entry, text)
 
     def _generate_hybrid(self, prepared, clinical, context, report, constraints, diagnostics):

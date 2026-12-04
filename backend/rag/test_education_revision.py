@@ -40,14 +40,19 @@ class EducationRevisionTests(unittest.TestCase):
             "validation": review, "confirmed_clinical_plan": self.draft["confirmed_clinical_plan"],
             "education_categories": {"EDU_02": {"sections": self.draft["sections"]},
                                      "EDU_11": {"shared_module_ids": ["EDU_02c"]}},
-        })
+        }, review=review)
         encounter = {"subject_id": "SYN", "hadm_id": "ADM"}
         self.binding = {**encounter, "guide_id": "GUIDE", "base_version": 1,
                         "normalized_inputs": {key: encounter for key in ("patient", "prediction", "discharge")},
                         "artifact_hashes": {"catalog_sha256": "a" * 64, "chunks_sha256": "b" * 64}}
         self.state = issue_revision_state(self.draft, edit_map, **self.binding)
-        self.target = self.coordinates(next(row for row in edit_map["lines"] if row["editable"]))
-        self.locked = self.coordinates(next(row for row in edit_map["lines"] if row["reason"] == "direct_lookup"))
+        self.target = self.coordinates(next(row for row in edit_map["lines"]
+                                            if row["editable"] and row["origins"][0]["method"] == "rag"))
+        direct = next(row for row in edit_map["lines"] if row["editable"] and row["origins"][0]["method"] == "direct")
+        self.direct_target = self.coordinates(direct)
+        direct.update(editable=False, reason="direct_lookup")
+        direct["origins"][0]["locked_reason"] = "direct_lookup"
+        self.legacy_state = issue_revision_state(self.draft, edit_map, **self.binding)
         self.llm = Mock()
 
     @staticmethod
@@ -95,14 +100,15 @@ class EducationRevisionTests(unittest.TestCase):
 
     def test_invalid_coordinates_locked_target_and_tampered_state_stop_before_ai(self):
         for target, reason in (
-            (self.locked, "revision_target_locked"),
             (dict(self.target, line_index=100), "invalid_revision_target"),
             (dict(self.target, line_index=True), "invalid_revision_target"),
             (dict(self.target, category_id="EDU_03"), "invalid_revision_target"),
         ):
             with self.subTest(target=target), self.assertRaisesRegex(ValueError, reason):
                 self.revise(mode="ai", target=target, instruction="Rewrite.")
-        tampered = deepcopy(self.state)
+        with self.assertRaisesRegex(ValueError, "revision_target_locked"):
+            self.revise(state=self.legacy_state, target=self.direct_target, mode="ai", instruction="Rewrite.")
+        tampered = deepcopy(self.legacy_state)
         tampered["payload"]["edit_map"]["lines"][0]["editable"] = True
         with self.assertRaisesRegex(ValueError, "invalid_revision_signature"):
             self.revise(state=tampered, mode="ai", instruction="Rewrite.")
@@ -238,3 +244,83 @@ class EducationRevisionTests(unittest.TestCase):
                 self.assertNotIn("guide_content", result)
                 self.assertFalse(result["patient_release_enabled"])
                 self.assertEqual(self.state, before)
+
+
+    def direct_semantic(self, *, prior=None, revised=None, supported=True, quote=True):
+        rag_body = self.draft["sections"][0]["components"][1]["body"]
+        replies = []
+        for body in (prior, revised):
+            if body is None:
+                replies.append({"verdict": "supported", "supported_evidence_ids": ["SUPPLEMENT"],
+                                "objective_mentions": {"EDU_02c.SUPPLEMENT": rag_body}})
+                continue
+            mentions = {"EDU_02c.SUPPLEMENT": rag_body}
+            if quote:
+                mentions["EDU_02c.KN_001"] = body
+            replies.append({"evidence_assessments": {"KN_001": "supported" if supported else "not_supported",
+                                                     "SUPPLEMENT": "supported"}, "objective_mentions": mentions})
+        semantic = Mock()
+        semantic.generate.side_effect = [json.dumps(reply) for reply in replies]
+        return semantic
+
+    def apply_direct_target(self, edit, *, state=None, version=1, semantic=None):
+        return apply_education_revision(
+            self.state if state is None else state, self.direct_target,
+            binding=dict(self.binding, base_version=version), generator=self.generator, context=self.context,
+            semantic_llm=semantic, llm=self.llm, **edit,
+        )
+
+    def test_direct_lookup_manual_and_ai_sequential_revisions(self):
+        original = deepcopy(self.state)
+        manual = "This medicine helps slow a fast heartbeat."
+        result = self.apply_direct_target({"mode": "direct", "replacement_body": manual},
+                                          semantic=self.direct_semantic(revised=manual))
+        self.assertEqual(result["status"], "accepted", result)
+        self.llm.generate.assert_not_called()
+        version_two = verify_revision_state(result["revision_state"], **dict(self.binding, base_version=2))
+        self.assertEqual(version_two["draft"]["sections"][0]["components"][0]["body_origin"], "manual_revision")
+        self.assertTrue(next(row for row in version_two["edit_map"]["lines"]
+                             if self.coordinates(row) == self.direct_target)["editable"])
+
+        ai = "This medicine helps keep a fast heartbeat slower."
+        self.llm.generate.return_value = json.dumps({"body": ai})
+        result = self.apply_direct_target({"mode": "ai", "instruction": "Use simpler wording."},
+                                          state=result["revision_state"], version=2,
+                                          semantic=self.direct_semantic(prior=manual, revised=ai))
+        self.assertEqual(result["status"], "accepted", result)
+        self.llm.generate.assert_called_once()
+        data = json.loads(self.llm.generate.call_args.args[0].splitlines()[-1])
+        self.assertEqual(data["existing_body"], manual)
+        version_three = verify_revision_state(result["revision_state"], **dict(self.binding, base_version=3))
+        section = version_three["draft"]["sections"][0]
+        self.assertEqual(section["components"][0]["body_origin"], "ai_revision")
+        self.assertEqual(section["components"][0]["body"], ai)
+        self.assertEqual(section["components"][1], self.draft["sections"][0]["components"][1])
+        self.assertEqual(section["evidence"], self.draft["sections"][0]["evidence"])
+        self.assertEqual(version_three["draft"]["objective_validation"], self.draft["objective_validation"])
+        self.assertEqual(version_three["draft"]["confirmed_clinical_plan"], self.draft["confirmed_clinical_plan"])
+        self.assertFalse(result["guide_content"]["patient_release_enabled"])
+        self.assertEqual(self.state, original)
+
+        tampered = deepcopy(result["revision_state"])
+        tampered["payload"]["draft"]["sections"][0]["components"][0]["body_origin"] = "manual_revision"
+        rejection = self.apply_direct_target({"mode": "ai", "instruction": "Rewrite."},
+                                             state=tampered, version=3, semantic=Mock())
+        self.assertEqual(rejection["reason"], "invalid_revision_signature")
+        self.llm.generate.assert_called_once()
+
+    def test_direct_lookup_rejects_unverified_purpose_claim_or_clinical_change(self):
+        body = "This medicine helps slow a fast heartbeat."
+        snapshot = deepcopy(self.state)
+        for replacement, semantic, reason in (
+            (body, self.direct_semantic(revised=body, quote=False), "revision_objective_inclusion_not_verified"),
+            (body, self.direct_semantic(revised=body, supported=False), "revision_semantic_validation_failed"),
+            ("Take 10 mg every night.", self.direct_semantic(), "model_supplied_numeric_instruction"),
+        ):
+            with self.subTest(reason=reason):
+                result = self.apply_direct_target({"mode": "direct", "replacement_body": replacement},
+                                                  semantic=semantic)
+                self.assertEqual((result["status"], result["reason"]), ("rejected", reason))
+                self.assertNotIn("revision_state", result)
+                self.assertEqual(self.state, snapshot)
+        self.llm.generate.assert_not_called()

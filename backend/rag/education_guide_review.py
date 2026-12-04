@@ -7,7 +7,9 @@ import re
 from types import SimpleNamespace
 
 if __package__:
-    from .education_guide_generator import PROHIBITED_INSTRUCTION, _Blocked, _test_binding_matches, _unique_json_object
+    from .education_guide_generator import (
+        DIRECT_REVISION_ORIGINS, PROHIBITED_INSTRUCTION, _Blocked, _test_binding_matches, _unique_json_object,
+    )
     from .education_planner import SHAP_TEST_CODES, _risk_policy, _shap_concept
     from .education_evidence_planner import TEST_PURPOSES
     from .evaluate_rag_grounding import VERDICTS, make_prompt
@@ -15,7 +17,9 @@ if __package__:
     from .llm_client import OllamaGenerationError
     from .patient_guide_validator import validate_patient_guide
 else:
-    from education_guide_generator import PROHIBITED_INSTRUCTION, _Blocked, _test_binding_matches, _unique_json_object
+    from education_guide_generator import (
+        DIRECT_REVISION_ORIGINS, PROHIBITED_INSTRUCTION, _Blocked, _test_binding_matches, _unique_json_object,
+    )
     from education_planner import SHAP_TEST_CODES, _risk_policy, _shap_concept
     from education_evidence_planner import TEST_PURPOSES
     from evaluate_rag_grounding import VERDICTS, make_prompt
@@ -36,6 +40,9 @@ PATIENT_DIAGNOSES = (
     ("confirmed_ckd", re.compile(r"(?:만성\s*콩팥병|만성\s*신장질환|CKD)(?:이|가)?\s*(?:있습니다|진단되었|확인되었)", re.I)),
     ("confirmed_diabetes", re.compile(r"당뇨(?:병)?(?:이|가)?\s*(?:있습니다|진단되었|확인되었)")),
 )
+
+
+_DIRECT_REVISION_MODES = {origin: mode for mode, origin in DIRECT_REVISION_ORIGINS.items()}
 
 
 def _same_json(actual, expected):
@@ -112,7 +119,9 @@ def _priority_education(draft, context, semantic_review, prediction, objectives=
         if code and (code not in tests or {row["code"] for row in part.get("confirmed_tests", [])} != {code}):
             continue
         check = checks.get(mid, {})
-        if part.get("method") == "direct":
+        if "body_origin" in part:
+            supported = check.get("revised_direct_assessments", {}).get(kid) == "supported"
+        elif part.get("method") == "direct":
             supported = check.get("verified_direct", {}).get(kid) == part["text"]
         else:
             supported = (kid in check.get("supported_evidence_ids", [])
@@ -273,8 +282,13 @@ class EducationGuideReview:
             body = part.get("body")
             if not isinstance(body, str) or not body.strip():
                 raise _Blocked("invalid_hybrid_components")
-            expected = (self.generator._component(entry) if entry["record"]["method"] == "direct"
-                        else self.generator._supplement_component(trusted, entry, body))
+            if "body_origin" in part:
+                mode = _DIRECT_REVISION_MODES.get(part["body_origin"])
+                expected = self.generator.build_direct_revision_component(trusted, entry, body, mode=mode)
+            elif entry["record"]["method"] == "direct":
+                expected = self.generator._component(entry)
+            else:
+                expected = self.generator._supplement_component(trusted, entry, body)
             if not _same_json(part, expected):
                 raise _Blocked("hybrid_content_or_binding_changed")
             seen.append(kid)
@@ -378,8 +392,12 @@ class EducationGuideReview:
         for section in draft["sections"]:
             mid = section["module_id"]
             direct = {part["knowledge_id"]: part["text"] for part in section.get("components", [])
-                      if part["method"] == "direct"}
+                      if part["method"] == "direct" and "body_origin" not in part}
+            revised = {part["knowledge_id"] for part in section.get("components", []) if "body_origin" in part}
             ids = set(section["evidence_ids"]) - direct.keys()
+            assessment_ids = {"rag_assessments": ids - revised}
+            if revised:
+                assessment_ids["revised_direct_assessments"] = revised
             check = {"module_id": mid, "verdict": "supported", "supported_evidence_ids": list(direct)}
             checks.append(check)
             if hybrid:
@@ -387,7 +405,8 @@ class EducationGuideReview:
                 if not ids:
                     continue
             if self.semantic_llm is None:
-                check.update(verdict="not_run", rag_assessments=dict.fromkeys(ids, "not_run"))
+                check["verdict"] = "not_run"
+                check.update({key: dict.fromkeys(keys, "not_run") for key, keys in assessment_ids.items()})
                 continue
 
             scoped = {entry["record"]["knowledge_id"]: entry for entry in (blueprints or {}).get(mid, [])}
@@ -403,7 +422,8 @@ class EducationGuideReview:
             for kid, binding in bindings.items():
                 if scoped[kid].get("medication_display_names"):
                     binding["medication_display_names"] = scoped[kid]["medication_display_names"]
-            texts = ({part["knowledge_id"]: part["text"] for part in section["components"] if part["method"] == "rag"}
+            texts = ({part["knowledge_id"]: part["text"] for part in section["components"]
+                      if part["knowledge_id"] in ids}
                      if hybrid else dict.fromkeys(ids, section["text"]))
             projection = {"id": mid, "patient_specific_text": "\n".join(texts.values()) if hybrid else section["text"],
                           "patient_data": {"confirmed_scope_by_evidence": bindings} if bindings else {}}
@@ -432,6 +452,13 @@ class EducationGuideReview:
                             "Reject extra drug mentions, unconfirmed clinical facts, new dosing, medication changes "
                             "or treatment directions. Support requires every claim to be grounded.\n"
                         )
+                if revised:
+                    prompt += (
+                        "\nFor the revised Direct Lookup evidence IDs " + json.dumps(sorted(revised))
+                        + ", preserve the original educational meaning within each item's support scopes. "
+                        "Reject omitted or changed clinical qualifiers, conditions, and cautions, "
+                        "even when the remaining words are individually supported.\n"
+                    )
                 if relevant:
                     example_mentions = {}
                     for oid, row in relevant.items():
@@ -469,6 +496,7 @@ class EducationGuideReview:
                     assessments = response["evidence_assessments"]
                     if not isinstance(assessments, dict):
                         raise ValueError(failure)
+                    per_evidence = {}
                     for pair in pairs:
                         kid = pair["knowledge_id"]
                         verdict = assessments.get(kid)
@@ -477,9 +505,9 @@ class EducationGuideReview:
                             if diagnostics is not None:
                                 diagnostics.append({"module_id": mid, "knowledge_id": kid,
                                                     "reason": "missing_or_invalid_evidence_verdict"})
-                        check["rag_assessments"][kid] = verdict
-                    supported_ids = [kid for kid, verdict in check["rag_assessments"].items() if verdict == "supported"]
-                    verdicts = set(check["rag_assessments"].values())
+                        per_evidence[kid] = verdict
+                    supported_ids = [kid for kid, verdict in per_evidence.items() if verdict == "supported"]
+                    verdicts = set(per_evidence.values())
                     verdict = next(iter(verdicts)) if len(verdicts) == 1 else "partially_supported"
                 else:
                     failure = "missing_or_invalid_verdict_field"
@@ -495,13 +523,17 @@ class EducationGuideReview:
                             or (verdict == "supported" and not supported_ids)):
                         raise ValueError(failure)
                     if hybrid:
-                        check["rag_assessments"] = dict.fromkeys(ids, verdict)
+                        per_evidence = dict.fromkeys(ids, verdict)
                         if verdict != "supported":
                             supported_ids = []
+                if hybrid:
+                    check.update({key: {kid: per_evidence[kid] for kid in keys}
+                                  for key, keys in assessment_ids.items()})
             except Exception as exc:
                 check["verdict"] = "evaluation_failed"
                 if hybrid:
-                    check["rag_assessments"] = dict.fromkeys(ids, "evaluation_failed")
+                    check.update({key: dict.fromkeys(keys, "evaluation_failed")
+                                  for key, keys in assessment_ids.items()})
                 if diagnostics is not None:
                     detail = {"module_id": mid, "reason": failure, "error_type": type(exc).__name__}
                     if failure == "llm_call_failed" and isinstance(exc, OllamaGenerationError):
@@ -603,7 +635,8 @@ class EducationGuideReview:
                 citations = section.get("evidence_ids")
                 assessment = assessments.get(owner, {})
                 mentions = assessment.get("objective_mentions")
-                supported = (assessment.get("rag_assessments", {}).get(entry["knowledge_id"]) == "supported"
+                per_evidence = assessment.get("rag_assessments", {}) | assessment.get("revised_direct_assessments", {})
+                supported = (per_evidence.get(entry["knowledge_id"]) == "supported"
                              if "rag_assessments" in assessment else assessment.get("verdict") == "supported")
                 if entry["content_status"] == "omitted_context_budget":
                     row["outcome"] = "optional_content_omitted_context_budget"
@@ -614,8 +647,8 @@ class EducationGuideReview:
                         row.update(content_status="not_generated", outcome="generation_blocked")
                 elif rules_passed and entry["objective_id"] in assessment.get("invalid_objective_ids", []):
                     row.update(content_status="not_verified", outcome="inclusion_not_verified")
-                elif rules_passed and entry["knowledge_id"] in assessment.get("rag_assessments", {}) and not supported:
-                    verdict = assessment["rag_assessments"][entry["knowledge_id"]]
+                elif rules_passed and entry["knowledge_id"] in per_evidence and not supported:
+                    verdict = per_evidence[entry["knowledge_id"]]
                     row.update(content_status="not_verified", outcome=(
                         "insufficient_evidence" if verdict in VERDICTS else "inclusion_not_verified"))
                 elif not isinstance(citations, list) or entry["knowledge_id"] not in citations:
@@ -639,10 +672,11 @@ class EducationGuideReview:
             findings.append(row)
         return findings
 
-    def review(self, draft, context, *, prediction=None, diagnostics=None):
-        """Review a draft and optionally collect failures in an internal-only sink."""
+    def review(self, draft, context, *, prediction=None, diagnostics=None, direct_revision_origins=None):
+        """Review a draft. Revision origins must come from server-verified state or edit logic."""
         report = []
-        result = self._review(draft, context, prediction, report, diagnostics)
+        origins = {} if direct_revision_origins is None else direct_revision_origins
+        result = self._review(draft, context, prediction, report, diagnostics, origins)
         if report:
             result["objective_validation"] = self._objective_findings(
                 report, result["draft"] or (draft if isinstance(draft, dict) else None),
@@ -650,13 +684,36 @@ class EducationGuideReview:
             if any(row["kind"] != "optional" and row["outcome"] not in {"not_applicable", "supported_inclusion"}
                    for row in result["objective_validation"]):
                 result["status"] = "clinician_confirmation_required"
+        if origins and result["rule_validation"]["status"] == "checks_passed":
+            failures = self._direct_revision_failures(result, origins)
+            if failures:
+                result.update(draft=None, status="clinician_confirmation_required", revised_direct_failures=failures)
         if result["draft"] is not None and result["rule_validation"]["status"] == "checks_passed":
             result["priority_education"] = _priority_education(
                 result["draft"], context, result["semantic_validation"], prediction,
                 result.get("objective_validation", []))
         return result
 
-    def _review(self, draft, context, prediction, report, diagnostics):
+    @staticmethod
+    def _direct_revision_failures(result, origins):
+        assessments = {row["module_id"]: row.get("revised_direct_assessments", {})
+                       for row in result["semantic_validation"]["sections"]}
+        failures = []
+        for module_id, kid in origins:
+            verdict = assessments.get(module_id, {}).get(kid, "not_run")
+            objectives = [row for row in result.get("objective_validation", [])
+                          if row.get("rendered_in") == module_id and row.get("knowledge_id") == kid
+                          and row["outcome"] != "not_applicable"]
+            if verdict != "supported":
+                reason = "semantic_" + verdict
+            elif not objectives or any(row["outcome"] != "supported_inclusion" for row in objectives):
+                reason = "objective_inclusion_not_verified"
+            else:
+                continue
+            failures.append({"module_id": module_id, "knowledge_id": kid, "reason": reason})
+        return failures
+
+    def _review(self, draft, context, prediction, report, diagnostics, direct_revision_origins):
         result = {"status": "clinician_confirmation_required", "patient_release_enabled": False,
                   "draft": None, "priority_education": [],
                   "rule_validation": {"status": "blocked", "issues": [],
@@ -679,6 +736,12 @@ class EducationGuideReview:
                                   "context": context["global_generation_constraints"]}
             facts = context["confirmed_patient_data"].get("facts", {})
             hybrid = self.generator._hybrid_enabled()
+            tagged = [((section["module_id"], part["knowledge_id"]), part["body_origin"])
+                      for section in draft.get("sections", []) if isinstance(section, dict)
+                      for part in section.get("components", []) if isinstance(part, dict) and "body_origin" in part]
+            if (dict(tagged) != direct_revision_origins or len(tagged) != len(direct_revision_origins)
+                    or (tagged and not hybrid)):
+                raise _Blocked("untrusted_direct_revision_origin")
             blueprints, omitted = (self.generator._hybrid_sections(prepared, clinical, context, report)
                                    if hybrid else (None, None))
             args = (draft, prepared, clinical, global_constraints, facts)
@@ -710,7 +773,11 @@ class EducationGuideReview:
         result["semantic_validation"]["scope"] = "assistive evidence support review; clinician review required"
         missing = set()
         if hybrid:
-            draft = self._hold_unverified_supplements(draft, result["semantic_validation"])
+            retained = self._hold_unverified_supplements(draft, result["semantic_validation"])
+            if direct_revision_origins and not _same_json(retained, draft):
+                result["revision_rejection_reason"] = "non_target_content_withheld"
+                return result
+            draft = retained
             missing = {(row["module_id"], row["knowledge_id"])
                        for key in ("omitted_evidence", "failed_evidence") for row in draft["composition"][key]}
         required_missing = [{"module_id": section["module_id"], "knowledge_id": kid}

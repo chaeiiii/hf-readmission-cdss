@@ -202,6 +202,30 @@ class EducationPriorityTests(unittest.TestCase):
         self.assertEqual(guide["priority_block_ids"], ["EDU_08.test.0"])
         self.assertFalse(response["patient_release_enabled"])
 
+        revised = deepcopy(review["draft"])
+        ledger = []
+        prepared, clinical, _ = generator._prepare_generation(context, ledger)
+        entries, _ = generator._hybrid_sections(prepared, clinical, context, ledger)
+        potassium = next(entry for entry in entries[mid] if entry["record"]["knowledge_id"] == "KN_063")
+        body = "\uCE7C\uB968 \uAC80\uC0AC\uC5D0 \uAD00\uD574 \uC124\uBA85\uD569\uB2C8\uB2E4."
+        component = generator.build_direct_revision_component(prepared[0], potassium, body, mode="direct")
+        section, = revised["sections"]
+        section["components"] = [component if row["knowledge_id"] == "KN_063" else row
+                                 for row in section["components"]]
+        section["text"] = "\n".join(row["text"] for row in section["components"])
+        origins = {(mid, "KN_063"): "manual_revision"}
+        semantic.generate.return_value = json.dumps({
+            "verdict": "supported", "supported_evidence_ids": ["KN_063"],
+            "objective_mentions": {row["objective_id"]: body for row in ledger if row.get("knowledge_id") == "KN_063"},
+        })
+        workflow = EducationGuideReview(generator, semantic_llm=semantic)
+        validated = workflow.review(revised, context, prediction=prediction, direct_revision_origins=origins)
+        self.assertEqual(validated["priority_education"], [dict(item, text=body)])
+        semantic.generate.return_value = json.dumps({"verdict": "not_supported", "supported_evidence_ids": []})
+        rejected = workflow.review(revised, context, prediction=prediction, direct_revision_origins=origins)
+        self.assertIsNone(rejected["draft"])
+        self.assertEqual(rejected["priority_education"], [])
+
     def test_unverified_or_nonpositive_features_receive_no_priority(self):
         context, generator, _ = self.build_synthetic_review()
         draft = generator.generate(context)

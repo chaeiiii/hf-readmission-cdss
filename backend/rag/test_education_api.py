@@ -87,6 +87,31 @@ class EducationApiRevisionTests(unittest.TestCase):
         self.assertEqual(body["revision_state"]["payload"]["base_version"], 2)
         self.revise.assert_called_once()
 
+    def test_direct_lookup_target_is_issued_and_forwarded_for_both_edit_modes(self):
+        self.component["method"] = "direct"
+        self.review["semantic_validation"]["sections"][0]["verified_direct"] = {
+            "KN_TEST": self.component["text"],
+        }
+        self.review["objective_validation"] = [{"objective_id": "test", "module_id": "EDU_02c",
+                                                "rendered_in": "EDU_02c", "knowledge_id": "KN_TEST",
+                                                "kind": "fixed_required", "outcome": "supported_inclusion"}]
+        state = self.initial_state(guide_id="GUIDE")
+        line, = state["payload"]["edit_map"]["lines"]
+        self.assertTrue(line["editable"])
+        self.assertEqual(line["origins"][0]["method"], "direct")
+        for edit in ({"mode": "ai", "instruction": "Simplify."},
+                     {"mode": "direct", "replacement_body": "New education body."}):
+            with self.subTest(mode=edit["mode"]):
+                result = self.client.post(self.route, json=self.request_body(state, edit=edit), headers=self.auth)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(self.revise.call_args.kwargs["mode"], edit["mode"])
+        rejected = self.client.post(self.route, json=self.request_body(state, edit={
+            "mode": "direct", "replacement_body": "New education body.", "body_origin": "ai_revision",
+        }), headers=self.auth)
+        self.assertEqual(rejected.status_code, 422)
+        self.assertEqual(rejected.json()["reason"], "invalid_revision_edit")
+        self.assertEqual(self.revise.call_count, 2)
+
     def test_unbound_state_requires_explicit_initial_association(self):
         state = self.initial_state()
         self.assertNotEqual(state["payload"]["state_id"], self.initial_state()["payload"]["state_id"])

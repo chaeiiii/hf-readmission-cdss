@@ -195,7 +195,7 @@ def generate_patient_education(payload: dict, request: Request):
         review = report.get("validation") or {}
         if (_authorized_c(request, _revision_credentials())
                 and review.get("rule_validation", {}).get("status") == "checks_passed" and review.get("draft")):
-            _, edit_map = compose_education_guide_with_edit_map(response)
+            _, edit_map = compose_education_guide_with_edit_map(response, review=review)
             guide_id = request.headers.get("X-HeartLink-Guide-Id") or None
             if guide_id is None or guide_id.strip():
                 try:

@@ -222,7 +222,7 @@ class EducationResponseTests(unittest.TestCase):
                           for row in merged["origins"]],
                          [("EDU_02c", "KN_1", 0, "direct"), ("EDU_02c", "KN_2", 1, "rag")])
         self.assertEqual(lines[first["block_id"], 0]["reason"], "confirmed_clinical_information")
-        self.assertEqual(lines[second["block_id"], 1]["reason"], "direct_lookup")
+        self.assertEqual(lines[second["block_id"], 1]["reason"], "direct_revision_not_verified")
         self.assertEqual(edit_map["shared_blocks"], [
             {"category_id": "EDU_11", "block_id": block_id, "source_category_id": "EDU_02"}
             for block_id in categories["EDU_11"]["shared_block_ids"]

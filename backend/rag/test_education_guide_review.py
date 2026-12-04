@@ -235,6 +235,127 @@ class EducationGuideReviewTests(unittest.TestCase):
         semantic.generate.assert_not_called()
         self.assertIn("hybrid_content_or_binding_changed", self.codes(result))
 
+    def revised_direct_fixture(self, mode="ai", body="This medicine helps slow a fast heartbeat."):
+        generator = self.fixture.hybrid_medication_context()
+        draft, context = self.hybrid_candidate(generator, {"SUPPLEMENT": "This medicine may make you feel dizzy."})
+        ledger = []
+        prepared, clinical, _ = generator._prepare_generation(context, ledger)
+        blueprints, _ = generator._hybrid_sections(prepared, clinical, context, ledger)
+        section, = draft["sections"]
+        self.assertEqual(section["components"][0], generator._component(blueprints["EDU_02c"][0]))
+        self.assertNotIn("body_origin", section["components"][0])
+        revised = deepcopy(draft)
+        target = revised["sections"][0]
+        target["components"][0] = generator.build_direct_revision_component(
+            prepared[0], blueprints["EDU_02c"][0], body, mode=mode)
+        target["text"] = "\n".join(part["text"] for part in target["components"])
+        return generator, context, draft, revised
+
+    @staticmethod
+    def revised_direct_reply(candidate, *, verdict="supported", include_objective=True):
+        direct, rag = candidate["sections"][0]["components"]
+        mentions = {"EDU_02c.SUPPLEMENT": rag["body"]}
+        if include_objective:
+            mentions["EDU_02c.KN_001"] = direct["body"]
+        return json.dumps({"evidence_assessments": {"KN_001": verdict, "SUPPLEMENT": "supported"},
+                           "objective_mentions": mentions})
+
+    def test_hybrid_direct_revision_preserves_evidence_for_both_edit_modes(self):
+        for mode, origin in (("ai", "ai_revision"), ("direct", "manual_revision")):
+            with self.subTest(mode=mode):
+                generator, context, original, candidate = self.revised_direct_fixture(mode)
+                snapshot = deepcopy(original)
+                semantic = Mock()
+                semantic.generate.return_value = self.revised_direct_reply(candidate)
+                result = EducationGuideReview(generator, semantic_llm=semantic).review(
+                    candidate, context, direct_revision_origins={("EDU_02c", "KN_001"): origin})
+                self.assertEqual(result["draft"], candidate)
+                self.assertEqual(original, snapshot)
+                self.assertFalse(result["patient_release_enabled"])
+                actual, prior = result["draft"]["sections"][0], original["sections"][0]
+                self.assertEqual(actual["components"][0]["body_origin"], origin)
+                self.assertEqual(actual["components"][0]["method"], "direct")
+                self.assertEqual(actual["components"][0]["confirmed_medications"],
+                                 prior["components"][0]["confirmed_medications"])
+                self.assertEqual(actual["components"][1], prior["components"][1])
+                self.assertEqual(actual["evidence"], prior["evidence"])
+                self.assertEqual(result["draft"]["confirmed_clinical_plan"], original["confirmed_clinical_plan"])
+                check, = result["semantic_validation"]["sections"]
+                self.assertNotIn("KN_001", check["verified_direct"])
+                self.assertEqual(check["revised_direct_assessments"], {"KN_001": "supported"})
+                self.assertEqual(check["rag_assessments"], {"SUPPLEMENT": "supported"})
+                self.assertEqual({row["outcome"] for row in result["objective_validation"]
+                                  if row["knowledge_id"] in ("KN_001", "SUPPLEMENT")}, {"supported_inclusion"})
+                semantic.generate.assert_called_once()
+                prompt = semantic.generate.call_args.args[0]
+                pairs = {pair["knowledge_id"]: pair for pair in json.loads(prompt.splitlines()[1])}
+                self.assertEqual(pairs["KN_001"]["draft_text"], actual["components"][0]["text"])
+                self.assertIn(prior["evidence"][0]["text"], pairs["KN_001"]["scoped_evidence"]["text"])
+
+    def test_hybrid_direct_revision_rejects_unsupported_unverified_or_incomplete_text(self):
+        generator, context, original, candidate = self.revised_direct_fixture()
+        for response, reason in (
+            (self.revised_direct_reply(candidate, verdict="not_supported"), "semantic_not_supported"),
+            (self.revised_direct_reply(candidate, include_objective=False), "objective_inclusion_not_verified"),
+            ("invalid JSON", "semantic_evaluation_failed"),
+            (None, "semantic_not_run"),
+        ):
+            with self.subTest(reason=reason):
+                semantic = Mock() if response is not None else None
+                if semantic is not None:
+                    semantic.generate.return_value = response
+                result = EducationGuideReview(generator, semantic_llm=semantic).review(
+                    candidate, context, direct_revision_origins={("EDU_02c", "KN_001"): "ai_revision"})
+                self.assertIsNone(result["draft"])
+                self.assertEqual(result["status"], "clinician_confirmation_required")
+                self.assertEqual(result["revised_direct_failures"],
+                                 [{"module_id": "EDU_02c", "knowledge_id": "KN_001", "reason": reason}])
+                self.assertEqual(result["confirmed_clinical_plan"], original["confirmed_clinical_plan"])
+                self.assertEqual(candidate["composition"], original["composition"])
+
+    def test_hybrid_direct_revision_is_rejected_if_existing_rag_text_would_be_removed(self):
+        generator, context, original, candidate = self.revised_direct_fixture()
+        semantic = Mock()
+        response = json.loads(self.revised_direct_reply(candidate))
+        response["evidence_assessments"]["SUPPLEMENT"] = "not_supported"
+        semantic.generate.return_value = json.dumps(response)
+        result = EducationGuideReview(generator, semantic_llm=semantic).review(
+            candidate, context, direct_revision_origins={("EDU_02c", "KN_001"): "ai_revision"})
+        self.assertIsNone(result["draft"])
+        self.assertEqual(result["revision_rejection_reason"], "non_target_content_withheld")
+        self.assertEqual(candidate["sections"][0]["components"][1], original["sections"][0]["components"][1])
+
+    def test_hybrid_direct_revision_rejects_origin_and_protected_data_tampering(self):
+        generator, context, _, candidate = self.revised_direct_fixture()
+        origins = {("EDU_02c", "KN_001"): "ai_revision"}
+        semantic = Mock()
+        workflow = EducationGuideReview(generator, semantic_llm=semantic)
+        no_marker, wrong_marker, changed_plan, changed_evidence = (deepcopy(candidate) for _ in range(4))
+        del no_marker["sections"][0]["components"][0]["body_origin"]
+        wrong_marker["sections"][0]["components"][0]["body_origin"] = "manual_revision"
+        changed_plan["confirmed_clinical_plan"]["followup_appointments"] = [{"date": "2030-05-08"}]
+        changed_evidence["sections"][0]["evidence"][0]["text"] = "Forged evidence."
+        for draft, approved, code in (
+            (candidate, None, "untrusted_direct_revision_origin"),
+            (no_marker, origins, "untrusted_direct_revision_origin"),
+            (wrong_marker, origins, "untrusted_direct_revision_origin"),
+            (changed_plan, origins, "confirmed_clinical_plan_changed"),
+            (changed_evidence, origins, "evidence_content_or_source_changed"),
+        ):
+            with self.subTest(code=code):
+                result = workflow.review(draft, context, direct_revision_origins=approved)
+                self.assertIsNone(result["draft"])
+                self.assertIn(code, self.codes(result))
+        semantic.generate.assert_not_called()
+
+    def test_hybrid_direct_revision_reuses_body_safety_rules(self):
+        for mode in ("ai", "direct"):
+            for body, reason in (("Take 10 mg.", "model_supplied_numeric_instruction"),
+                                 ("Carvedilol can make you feel dizzy.", "unbound_medication_mention"),
+                                 ("", "empty_revision_body")):
+                with self.subTest(mode=mode, body=body), self.assertRaisesRegex(ValueError, reason):
+                    self.revised_direct_fixture(mode, body)
+
     def hybrid_candidate(self, generator, texts):
         context = self.fixture.context
         def respond(prompt):
