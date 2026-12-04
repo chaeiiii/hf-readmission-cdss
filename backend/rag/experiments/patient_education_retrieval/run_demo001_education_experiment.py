@@ -341,12 +341,10 @@ def _run_review_agent(review, ready, withheld, workflow, prediction):
     return result
 
 
-def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFAULT_MODULES,
-               chunks_path=BGE_INPUT, index=BGE_INTERNAL_OUTPUT, permission_path=None, device=None,
-               prepare_only=False, llm_factory=None, enable_agent=False, existing_draft=None):
-    """Run the internal pipeline, optionally re-reviewing a prior report's validation.draft."""
-    if existing_draft is not None and prepare_only:
-        raise ValueError("existing_draft requires a full review, not prepare_only")
+def prepare_education_inputs(patient, prediction, discharge, *, modules=DEFAULT_MODULES,
+                             chunks_path=BGE_INPUT, index=BGE_INTERNAL_OUTPUT, permission_path=None,
+                             device=None, prepare_only=False):
+    """Build fresh, permission-checked context for generation or revision."""
     start = perf_counter()
     chunks = _internal_chunks(read(chunks_path))
     permissions = SourcePermissions(permission_path, modules, chunks_path)
@@ -366,8 +364,7 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
     planner = EducationEvidencePlanner(modules)
     planner.planner = TimedPlanner(modules)
     planned, facts, data = planner.plan_inputs(patient, prediction, discharge)
-    subject_id, hadm_id = patient["subject_id"], patient["hadm_id"]
-    permissions.require_encounter_scope(subject_id)
+    permissions.require_encounter_scope(patient["subject_id"])
     timings["planner_and_evidence_planner_ms"] = elapsed(start)
     timings["education_planner_ms"] = planner.planner.elapsed_ms
 
@@ -379,6 +376,23 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
     timings["direct_lookup_ms"] = builder.direct_ms
     timings["rag_search_ms"] = sum(entry["elapsed_ms"] for entry in retriever.trace)
     ready, withheld = generation_context(context, planned)
+    return {"builder": builder, "plan": planned, "context": context, "ready": ready, "withheld": withheld,
+            "permissions": permissions, "inventory": inventory, "retrieval_trace": retriever.trace, "timings": timings}
+
+
+def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFAULT_MODULES,
+               chunks_path=BGE_INPUT, index=BGE_INTERNAL_OUTPUT, permission_path=None, device=None,
+               prepare_only=False, llm_factory=None, enable_agent=False, existing_draft=None):
+    """Run the internal pipeline, optionally re-reviewing a prior report's validation.draft."""
+    if existing_draft is not None and prepare_only:
+        raise ValueError("existing_draft requires a full review, not prepare_only")
+    prepared = prepare_education_inputs(patient, prediction, discharge, modules=modules,
+                                        chunks_path=chunks_path, index=index, permission_path=permission_path,
+                                        device=device, prepare_only=prepare_only)
+    builder, planned, context = prepared["builder"], prepared["plan"], prepared["context"]
+    ready, withheld = prepared["ready"], prepared["withheld"]
+    permissions, timings = prepared["permissions"], prepared["timings"]
+    subject_id, hadm_id = patient["subject_id"], patient["hadm_id"]
     draft, review, workflow = None, None, None
     diagnostics = {"generation_failures": [], "semantic_evaluation_failures": []}
     generator = ExperimentGenerator(builder, None)
@@ -432,8 +446,8 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
         "synthetic_test_only": True, "status": status,
         "runtime_use_enabled": False, "patient_release_enabled": False, "requires_clinician_review": True,
         "model": MODEL, "encoder": BGE_CONFIG, "artifact_hashes": permissions.artifacts,
-        "evidence_inventory": inventory, "plan": planned, "context_sections": context["sections"],
-        "withheld_modules": withheld, "retrieval_trace": retriever.trace, "generated_draft": draft,
+        "evidence_inventory": prepared["inventory"], "plan": planned, "context_sections": context["sections"],
+        "withheld_modules": withheld, "retrieval_trace": prepared["retrieval_trace"], "generated_draft": draft,
         "validation": review, "priority_education": review["priority_education"] if reviewed else [],
         "education_categories": organize_categories(builder, ready, reviewed, withheld),
         "confirmed_clinical_plan": (

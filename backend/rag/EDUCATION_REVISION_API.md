@@ -1,0 +1,75 @@
+# HeartLink Education Revision API
+
+This API is for the authenticated C backend in the existing internal synthetic environment. C stores the generation request and guide versions. B returns a candidate version for clinician review. Patient release remains disabled.
+
+## Configuration
+
+| Variable | Purpose |
+| --- | --- |
+| HEARTLINK_C_BACKEND_TOKEN | C-to-B bearer credential. |
+| HEARTLINK_REVISION_STATE_SECRET | Independent HMAC-SHA256 signing key held by B. Use a separate high-entropy value. |
+| HEARTLINK_PERMISSION_PATH | Existing source permission record for the synthetic scope. |
+| HEARTLINK_DEVICE | Existing model device setting. |
+
+Missing or identical revision credentials disable revisions and leave ordinary generation available. Use a protected internal transport. Keep both credentials and the signed state out of browser responses and logs. The state contains an internal draft and is signed, not encrypted.
+
+## Initial generation and association
+
+Send the existing generation JSON to POST /patient-education. On an authenticated request with a reviewed draft, B adds revision_state for version 1. Other generation fields are unchanged. If C has already reserved a guide ID, send X-HeartLink-Guide-Id at generation to bind the state at issuance. A bound state works only on its own guide route.
+
+If the ID is assigned after generation, C must associate the signed revision_state.payload.state_id with exactly one guide in its database. Record that association uniquely in the same transaction that saves version 1. For the first revision, C loads both generation_request and the initial state from that stored guide and sends X-HeartLink-Initial-State-Id with the stored state ID. B checks the signed state ID and accepts this header only for an unbound version 1. C must never accept the state, guide association, or current version from a browser. B has no guide database and relies on C to prevent reuse of an unbound issuance across two guides.
+
+## Revision
+
+POST /patient-education/{guide_id}/revisions requires Authorization: Bearer <C backend token>. The coordinates are zero-based and refer to the exact saved composed_guide for base_version.
+
+The examples below abbreviate generation_request, revision_state and guide_content. C sends or saves the complete objects.
+
+```json
+{
+  "base_version": 1,
+  "generation_request": {"subject_id": "SYN-01", "hadm_id": "ADM-01", "is_synthetic": true},
+  "revision_state": {"payload": {"state_id": "<stored state ID>"}, "signature": "<stored signature>"},
+  "target": {"category_id": "EDU_02", "block_id": "EDU_02.medication.0", "line_index": 1},
+  "edit": {"mode": "ai", "instruction": "Use simpler wording."}
+}
+```
+
+For a direct edit, use `"edit": {"mode": "direct", "replacement_body": "Replacement education text."}`. Supply the editable body without a medication or test display label. Only one verified RAG component can be revised. The API cannot sync a whole manually edited guide, change confirmed instructions or Direct Lookup text, or add new evidence or lines.
+
+On acceptance B returns HTTP 200 with the complete usual response inside guide_content, matching validation, and an updated state tied to the route's guide ID.
+
+```json
+{
+  "status": "accepted",
+  "base_version": 1,
+  "version": 2,
+  "guide_content": {"composed_guide": {"categories": []}, "patient_release_enabled": false},
+  "validation": {"status": "draft_requires_clinician_review"},
+  "revision_state": {"payload": {"guide_id": "GUIDE-01", "base_version": 2}, "signature": "<new signature>"},
+  "requires_clinician_review": true,
+  "patient_release_enabled": false
+}
+```
+
+C saves version 2 and its state only if version 1 is still current, using a conditional update or transaction. The process-local creation and revision lock serializes model work within one B worker. It does not replace C's atomic latest-version check across requests or workers.
+
+On rejection B returns a reason and no new guide or state. C retains the current version.
+
+```json
+{
+  "status": "rejected",
+  "reason": "revision_target_locked",
+  "requires_clinician_review": true,
+  "patient_release_enabled": false
+}
+```
+
+| HTTP | Result |
+| --- | --- |
+| 401 | Missing or invalid C credential. |
+| 403 | Existing IP allowlist blocks the request. |
+| 409 | State, version, evidence, target or review prevented adoption. |
+| 422 | Invalid request shape, edit or generation input. |
+| 503 | Revisions disabled or busy. Busy responses include Retry-After. |
+| 500 | Server could not prepare the revision. |

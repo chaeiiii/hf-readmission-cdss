@@ -9,7 +9,7 @@ from backend.rag.experiments.patient_education_retrieval.run_demo001_education_e
 )
 from education_planner import S5_RISK_THRESHOLD
 from education_response import build_education_response
-from education_guide_composition import compose_education_guide
+from education_guide_composition import compose_education_guide, compose_education_guide_with_edit_map
 
 
 class EducationResponseTests(unittest.TestCase):
@@ -210,6 +210,68 @@ class EducationResponseTests(unittest.TestCase):
                          ["unknown", "confirmed_empty"])
         self.assertNotIn("REJECTED_TEXT", json.dumps(guide))
         self.assertFalse(guide["patient_release_enabled"])
+
+        mapped_guide, edit_map = compose_education_guide_with_edit_map(response)
+        self.assertEqual(mapped_guide, guide)
+        self.assertEqual(response, original)
+        lines = {(row["block_id"], row["line_index"]): row for row in edit_map["lines"]}
+        merged = lines[first["block_id"], 1]
+        self.assertFalse(merged["editable"])
+        self.assertEqual(merged["reason"], "multiple_origins")
+        self.assertEqual([(row["module_id"], row["knowledge_id"], row["component_index"], row["method"])
+                          for row in merged["origins"]],
+                         [("EDU_02c", "KN_1", 0, "direct"), ("EDU_02c", "KN_2", 1, "rag")])
+        self.assertEqual(lines[first["block_id"], 0]["reason"], "confirmed_clinical_information")
+        self.assertEqual(lines[second["block_id"], 1]["reason"], "direct_lookup")
+        self.assertEqual(edit_map["shared_blocks"], [
+            {"category_id": "EDU_11", "block_id": block_id, "source_category_id": "EDU_02"}
+            for block_id in categories["EDU_11"]["shared_block_ids"]
+        ])
+        self.assertNotIn("KN_BAD", json.dumps(edit_map))
+
+    def test_edit_map_distinguishes_labeled_rag_from_legacy_and_clinical_lines(self):
+        response = {
+            "validation": {"rule_validation": {"status": "checks_passed"}, "semantic_validation": {
+                "sections": [
+                    {"module_id": "EDU_01a", "verdict": "supported", "supported_evidence_ids": ["KN_LEGACY"]},
+                    {"module_id": "EDU_08c", "verdict": "supported",
+                     "supported_evidence_ids": ["KN_TEST", "KN_UNCHECKED"],
+                     "rag_assessments": {"KN_TEST": "supported"}},
+                ],
+            }},
+            "education_categories": {
+                "EDU_01": {"sections": [
+                    {"module_id": "EDU_01a", "text": "General education.", "evidence_ids": ["KN_LEGACY"]},
+                ]},
+                "EDU_08": {"sections": [{"module_id": "EDU_08c", "components": [
+                    {"knowledge_id": "KN_TEST", "method": "rag", "text": "Test label — Test explanation.",
+                     "confirmed_tests": [{"code": "test", "name": "Test label"}]},
+                    {"knowledge_id": "KN_UNCHECKED", "method": "rag", "text": "Missing item verification."},
+                ]}]},
+            },
+            "confirmed_clinical_plan": {"followup_tests": [{"code": "test", "scheduled_date": "2026-12-16"}]},
+        }
+        guide, edit_map = compose_education_guide_with_edit_map(response)
+        self.assertEqual(guide, compose_education_guide(response))
+        lines = {(row["category_id"], row["block_id"], row["line_index"]): row for row in edit_map["lines"]}
+        self.assertEqual(lines.keys(), {
+            (category["category_id"], block["block_id"], index)
+            for category in guide["categories"] for block in category["blocks"] for index, _ in enumerate(block["lines"])
+        })
+        legacy = lines["EDU_01", "EDU_01.EDU_01a.0", 0]
+        self.assertEqual(legacy["reason"], "unidentified_component")
+        self.assertIsNone(legacy["origins"][0]["component_index"])
+        plan = lines["EDU_08", "EDU_08.test.0", 0]
+        self.assertFalse(plan["editable"])
+        self.assertEqual(plan["origins"][0]["clinical_ref"], "/confirmed_clinical_plan/followup_tests/0")
+        rag = lines["EDU_08", "EDU_08.test.0", 1]
+        self.assertTrue(rag["editable"])
+        self.assertIsNone(rag["reason"])
+        self.assertEqual(rag["origins"], [{"kind": "education", "module_id": "EDU_08c", "knowledge_id": "KN_TEST",
+                                           "component_index": 0, "method": "rag", "locked_reason": None}])
+        unchecked = lines["EDU_08", "EDU_08.EDU_08c.1", 0]
+        self.assertFalse(unchecked["editable"])
+        self.assertEqual(unchecked["reason"], "rag_support_not_verified")
 
     def test_composed_plan_survives_without_verified_text(self):
         guide = compose_education_guide({

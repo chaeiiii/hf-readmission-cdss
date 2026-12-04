@@ -44,10 +44,11 @@ def _add_line(block, text, *, module_id=None, evidence_ids=()):
     for evidence_id in evidence_ids:
         if evidence_id not in block["evidence_ids"]:
             block["evidence_ids"].append(evidence_id)
-    for line in block["lines"]:
+    for index, line in enumerate(block["lines"]):
         if " ".join(line["text"].split()) == " ".join(text.split()):
             break
     else:
+        index = len(block["lines"])
         line = {"text": text, "evidence_ids": [], "module_ids": []}
         block["lines"].append(line)
     for evidence_id in evidence_ids:
@@ -55,10 +56,37 @@ def _add_line(block, text, *, module_id=None, evidence_ids=()):
             line["evidence_ids"].append(evidence_id)
     if module_id is not None and module_id not in line["module_ids"]:
         line["module_ids"].append(module_id)
+    return index
 
 
 def compose_education_guide(response: dict) -> dict:
     """Compose an already filtered clinician response, including a saved response."""
+    return _compose(response)
+
+
+def compose_education_guide_with_edit_map(response: dict) -> tuple[dict, dict]:
+    """Compose the guide and a separate internal map of version-local, zero-based line coordinates."""
+    line_origins = {}
+    guide = _compose(response, line_origins)
+    lines, shared_blocks = [], []
+    block_categories = {block["block_id"]: category["category_id"]
+                        for category in guide["categories"] for block in category["blocks"]}
+    for category in guide["categories"]:
+        category_id = category["category_id"]
+        for block in category["blocks"]:
+            block_id = block["block_id"]
+            for index, _ in enumerate(block["lines"]):
+                origins = line_origins[(block_id, index)]
+                reason = "multiple_origins" if len(origins) > 1 else origins[0]["locked_reason"]
+                lines.append({"category_id": category_id, "block_id": block_id, "line_index": index,
+                              "editable": reason is None, "reason": reason, "origins": origins})
+        for block_id in category["shared_block_ids"]:
+            shared_blocks.append({"category_id": category_id, "block_id": block_id,
+                                  "source_category_id": block_categories[block_id]})
+    return guide, {"lines": lines, "shared_blocks": shared_blocks}
+
+
+def _compose(response, line_origins=None):
     categories = {}
     for index, title in enumerate(_TITLES, 1):
         category_id = f"EDU_{index:02}"
@@ -69,6 +97,17 @@ def compose_education_guide(response: dict) -> dict:
                   "module_ids": [], "evidence_ids": [], "clinical_refs": [], "lines": []}
         categories[category_id]["blocks"].append(result)
         return result
+
+    def add_line(target, text, *, module_id=None, evidence_ids=(), origin=None, clinical_ref=None):
+        index = _add_line(target, text, module_id=module_id, evidence_ids=evidence_ids)
+        if line_origins is None or index is None:
+            return
+        if clinical_ref is not None:
+            origin = {"kind": "clinical_plan", "clinical_ref": clinical_ref,
+                      "locked_reason": "confirmed_clinical_information"}
+        origins = line_origins.setdefault((target["block_id"], index), [])
+        if origin not in origins:
+            origins.append(origin)
 
     plan = response.get("confirmed_clinical_plan") or {}
     medications, tests, generic = {}, {}, {}
@@ -81,7 +120,8 @@ def compose_education_guide(response: dict) -> dict:
                 continue
             for section in category.get("sections", []):
                 mid = section["module_id"]
-                for index, part in enumerate(section.get("components") or [section]):
+                components = section.get("components")
+                for index, part in enumerate(components or [section]):
                     meds, labs = part.get("confirmed_medications", []), part.get("confirmed_tests", [])
                     kid = part.get("knowledge_id")
                     ids = [kid] if kid is not None else section.get("evidence_ids", [])
@@ -94,7 +134,23 @@ def compose_education_guide(response: dict) -> dict:
                         if (kid not in check.get("supported_evidence_ids", [])
                                 or check.get("rag_assessments", {}).get(kid, check.get("verdict")) != "supported"):
                             continue
-                    pending = (mid, ids, part["text"])
+                    origin = None
+                    if line_origins is not None:
+                        method = part.get("method")
+                        identifiable = bool(components and isinstance(kid, str) and kid.strip()
+                                            and method in {"direct", "rag"})
+                        if not identifiable:
+                            reason = "unidentified_component"
+                        elif method == "direct":
+                            reason = "direct_lookup"
+                        elif check.get("rag_assessments", {}).get(kid) == "supported":
+                            reason = None
+                        else:
+                            reason = "rag_support_not_verified"
+                        origin = {"kind": "education", "module_id": mid, "knowledge_id": kid,
+                                  "component_index": index if components else None, "method": method,
+                                  "locked_reason": reason}
+                    pending = (mid, ids, part["text"], origin)
                     if category_id == "EDU_02" and len(meds) == 1:
                         medications.setdefault(_key(meds[0]), []).append(pending)
                     elif category_id == "EDU_08" and len(labs) == 1:
@@ -104,7 +160,7 @@ def compose_education_guide(response: dict) -> dict:
                                  " ".join(part["text"].split()))
                         if group not in generic:
                             generic[group] = block(category_id, f"{mid}.{index}", "education")
-                        _add_line(generic[group], part["text"], module_id=mid, evidence_ids=ids)
+                        add_line(generic[group], part["text"], module_id=mid, evidence_ids=ids, origin=origin)
 
     medication_blocks = {}
     for index, row in enumerate(plan.get("discharge_medications") or []):
@@ -113,7 +169,8 @@ def compose_education_guide(response: dict) -> dict:
         if key not in medication_blocks:
             medication_blocks[key] = block("EDU_02", f"medication.{index}", "medication", name)
         target = medication_blocks[key]
-        target["clinical_refs"].append(f"{_PLAN_REF}/discharge_medications/{index}")
+        clinical_ref = f"{_PLAN_REF}/discharge_medications/{index}"
+        target["clinical_refs"].append(clinical_ref)
         dose = _labelled(row.get("dose_value"), "용량", row.get("dose_unit"))
         if not dose:
             dose = _labelled(row.get("dose"), "용량")
@@ -121,44 +178,48 @@ def compose_education_guide(response: dict) -> dict:
         if not frequency and row.get("frequency_per_day") is not None:
             frequency = f"하루 {row['frequency_per_day']}회"
         fields = [dose, frequency, row.get("route"), row.get("formulation"), row.get("administration_instructions")]
-        _add_line(target, " · ".join(str(field) for field in fields if field))
+        add_line(target, " · ".join(str(field) for field in fields if field), clinical_ref=clinical_ref)
     for key, entries in medications.items():
         target = medication_blocks.get(key)
         if target is None:
             target = block("EDU_02", f"education.{len(categories['EDU_02']['blocks'])}", "education")
-        for mid, ids, text in entries:
+        for mid, ids, text, origin in entries:
             prefix = f"{target['heading']} — "
             if target["heading"] and text.startswith(prefix):
                 text = text[len(prefix):]
-            _add_line(target, text, module_id=mid, evidence_ids=ids)
+            add_line(target, text, module_id=mid, evidence_ids=ids, origin=origin)
 
     for index, row in enumerate(plan.get("followup_appointments") or []):
         item = block("EDU_08", f"appointment.{index}", "appointment", "외래 예약")
-        item["clinical_refs"].append(f"{_PLAN_REF}/followup_appointments/{index}")
-        _add_line(item, " · ".join(_row_fields(row, (
+        clinical_ref = f"{_PLAN_REF}/followup_appointments/{index}"
+        item["clinical_refs"].append(clinical_ref)
+        add_line(item, " · ".join(_row_fields(row, (
             ("date", "", None), ("appointment_time", "", None), ("department", "", None), ("facility_name", "", None),
-        ))))
+        ))), clinical_ref=clinical_ref)
     for index, row in enumerate(plan.get("followup_tests") or []):
         name = row.get("test_name") or row.get("name") or row.get("code")
         item = block("EDU_08", f"test.{index}", "test", name)
         item["confirmed_test_code"] = row.get("code")
-        item["clinical_refs"].append(f"{_PLAN_REF}/followup_tests/{index}")
-        _add_line(item, _labelled(row.get("scheduled_date"), "예정일"))
-        for mid, ids, text in tests.pop(row.get("code"), []):
-            _add_line(item, text, module_id=mid, evidence_ids=ids)
+        clinical_ref = f"{_PLAN_REF}/followup_tests/{index}"
+        item["clinical_refs"].append(clinical_ref)
+        add_line(item, _labelled(row.get("scheduled_date"), "예정일"), clinical_ref=clinical_ref)
+        for mid, ids, text, origin in tests.pop(row.get("code"), []):
+            add_line(item, text, module_id=mid, evidence_ids=ids, origin=origin)
     for code, entries in tests.items():
         item = block("EDU_08", f"test_education.{code}", "education")
-        for mid, ids, text in entries:
-            _add_line(item, text, module_id=mid, evidence_ids=ids)
+        for mid, ids, text, origin in entries:
+            add_line(item, text, module_id=mid, evidence_ids=ids, origin=origin)
 
     for category_id, field, title in (("EDU_02", "discharge_medications", "퇴원 처방"),
                                       ("EDU_08", "followup_appointments", "외래 예약"),
                                       ("EDU_08", "followup_tests", "추적 검사")):
         if field in plan and (plan[field] is None or plan[field] == []):
             item = block(category_id, field, "plan_status", title)
-            item["clinical_refs"].append(f"{_PLAN_REF}/{field}")
+            clinical_ref = f"{_PLAN_REF}/{field}"
+            item["clinical_refs"].append(clinical_ref)
             item["confirmation_status"] = "unknown" if plan[field] is None else "confirmed_empty"
-            _add_line(item, "확인 필요" if plan[field] is None else "확정된 항목 없음")
+            add_line(item, "확인 필요" if plan[field] is None else "확정된 항목 없음",
+                     clinical_ref=clinical_ref)
 
     other = plan.get("other_confirmed_instructions") or {}
     for category_id, field, title, unit in _OTHER_FIELDS:
@@ -166,9 +227,10 @@ def compose_education_guide(response: dict) -> dict:
         if value is None:
             continue
         item = block(category_id, field, "confirmed_instruction", title)
-        item["clinical_refs"].append(f"{_PLAN_REF}/other_confirmed_instructions/{field}")
+        clinical_ref = f"{_PLAN_REF}/other_confirmed_instructions/{field}"
+        item["clinical_refs"].append(clinical_ref)
         for line in _row_fields(value, _FIELDS.get(field, ())) if isinstance(value, dict) else [_labelled(value, unit=unit)]:
-            _add_line(item, line)
+            add_line(item, line, clinical_ref=clinical_ref)
 
     module_blocks = {}
     for category in categories.values():

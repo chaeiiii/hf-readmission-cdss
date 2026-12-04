@@ -1,0 +1,192 @@
+"""HTTP contract tests with mocked generation, retrieval and semantic models."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from copy import deepcopy
+import os
+from threading import Event
+import unittest
+from unittest.mock import Mock, patch
+
+try:
+    from fastapi.testclient import TestClient
+except ImportError as exc:
+    raise unittest.SkipTest("FastAPI and httpx are required for the HTTP tests") from exc
+
+from backend.rag import education_api as api
+from backend.rag.education_revision_state import SECRET_ENV, issue_revision_state, verify_revision_state
+
+
+class EducationApiRevisionTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(os.environ, {SECRET_ENV: "test signing key", api.C_TOKEN_ENV: "test-api-token"}))
+        stack.enter_context(patch.object(api, "ALLOWED_CLIENT_IPS", api.ALLOWED_CLIENT_IPS | {"testclient"}))
+        self.client = stack.enter_context(TestClient(api.app))
+        self.auth = {"Authorization": "Bearer test-api-token"}
+        self.encounter = {"subject_id": "SYN", "hadm_id": "ADM"}
+        self.generation_request = {"is_synthetic": True, **self.encounter}
+        self.inputs = tuple(deepcopy(self.encounter) for _ in range(3))
+        self.artifacts = {"catalog_sha256": "a" * 64, "chunks_sha256": "b" * 64}
+        permission = Mock(scope="internal_synthetic_education_generation", artifacts=self.artifacts)
+        stack.enter_context(patch.object(api, "check_configuration", return_value=permission))
+        stack.enter_context(patch.object(api, "adapt_s5_payload", side_effect=lambda data: data))
+        stack.enter_context(patch.object(api, "adapt_education_input", return_value=self.inputs))
+        self.prepare = stack.enter_context(patch.object(api, "prepare_education_inputs", return_value={
+            "builder": Mock(), "ready": {}, "plan": {}, "withheld": [], "permissions": permission,
+        }))
+        self.llm = stack.enter_context(patch.object(api, "OllamaClient"))
+        self.revise = stack.enter_context(patch.object(api, "apply_education_revision", side_effect=self.accept))
+        self.target = {"category_id": "EDU_02", "block_id": "EDU_02.EDU_02c.0", "line_index": 0}
+        self.component = {"knowledge_id": "KN_TEST", "method": "rag", "body": "Synthetic text.", "text": "Synthetic text."}
+        section = {"module_id": "EDU_02c", "text": self.component["text"], "components": [self.component],
+                   "evidence_ids": ["KN_TEST"], "evidence": []}
+        self.draft = {"status": "draft_requires_clinician_review", "patient_release_enabled": False,
+                      "confirmed_clinical_plan": {}, "global_generation_constraints": {}, "sections": [section]}
+        self.review = {"status": "draft_requires_clinician_review", "draft": self.draft,
+                       "rule_validation": {"status": "checks_passed"},
+                       "semantic_validation": {"sections": [{"module_id": "EDU_02c",
+                                                             "rag_assessments": {"KN_TEST": "supported"},
+                                                             "supported_evidence_ids": ["KN_TEST"]}]}}
+        self.report = {**self.encounter, "status": "internal_draft", "artifact_hashes": self.artifacts,
+                       "validation": self.review, "education_categories": {"EDU_02": {"sections": [section]}}}
+        self.generate = stack.enter_context(patch.object(api, "run_inputs", return_value=self.report))
+        self.route = "/patient-education/GUIDE/revisions"
+
+    def request_body(self, state, **overrides):
+        return {"base_version": 1, "generation_request": self.generation_request, "revision_state": state,
+                "target": self.target, "edit": {"mode": "direct", "replacement_body": "Revised body."}, **overrides}
+
+    def initial_state(self, *, guide_id=None):
+        headers = dict(self.auth)
+        if guide_id is not None:
+            headers["X-HeartLink-Guide-Id"] = guide_id
+        response = self.client.post("/patient-education", json=self.generation_request, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        return response.json()["revision_state"]
+
+    def accept(self, state, target, *, binding, **kwargs):
+        baseline = verify_revision_state(state, **binding)
+        self.assertEqual(target, self.target)
+        new_state = issue_revision_state(baseline["draft"], baseline["edit_map"], **dict(binding, base_version=2))
+        return {"status": "accepted", "base_version": 1, "version": 2, "revision_state": new_state,
+                "guide_content": {"validation": {"status": "verified"}, "patient_release_enabled": False},
+                "requires_clinician_review": True, "patient_release_enabled": False}
+
+    def test_authenticated_success_returns_full_content_and_bound_new_state(self):
+        state = self.initial_state(guide_id="GUIDE")
+        response = self.client.post(self.route, json=self.request_body(state), headers=self.auth)
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["status"], "accepted")
+        self.assertEqual(body["validation"], body["guide_content"]["validation"])
+        self.assertFalse(body["patient_release_enabled"])
+        self.assertEqual(body["revision_state"]["payload"]["guide_id"], "GUIDE")
+        self.assertEqual(body["revision_state"]["payload"]["base_version"], 2)
+        self.revise.assert_called_once()
+
+    def test_unbound_state_requires_explicit_initial_association(self):
+        state = self.initial_state()
+        self.assertNotEqual(state["payload"]["state_id"], self.initial_state()["payload"]["state_id"])
+        request = self.request_body(state)
+        for headers, reason in ((self.auth, "revision_guide_id_mismatch"),
+                                ({**self.auth, "X-HeartLink-Initial-State-Id": "wrong"},
+                                 "initial_revision_state_id_mismatch")):
+            response = self.client.post(self.route, json=request, headers=headers)
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json()["reason"], reason)
+        self.llm.assert_not_called()
+        headers = {**self.auth, "X-HeartLink-Initial-State-Id": state["payload"]["state_id"]}
+        response = self.client.post(self.route, json=request, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["revision_state"]["payload"]["guide_id"], "GUIDE")
+
+    def test_auth_tampering_stale_version_locked_target_and_other_guide_short_circuit(self):
+        state = self.initial_state(guide_id="GUIDE")
+        tampered = deepcopy(state)
+        tampered["payload"]["draft"]["sections"][0]["components"][0]["body"] = "Changed"
+        baseline = verify_revision_state(state, **api._revision_binding(self.inputs, self.artifacts, 1, "GUIDE"))
+        baseline["edit_map"]["lines"][0].update(editable=False, reason="direct_lookup")
+        locked = issue_revision_state(baseline["draft"], baseline["edit_map"],
+                                      **api._revision_binding(self.inputs, self.artifacts, 1, "GUIDE"))
+        cases = [
+            (self.route, self.request_body(state), {"Authorization": "Bearer wrong"}, 401, "revision_authentication_failed"),
+            (self.route, self.request_body(tampered), self.auth, 409, "invalid_revision_signature"),
+            (self.route, self.request_body(state, base_version=2), self.auth, 409, "revision_base_version_mismatch"),
+            (self.route, self.request_body(locked), self.auth, 409, "revision_target_locked"),
+            ("/patient-education/OTHER/revisions", self.request_body(state), self.auth, 409, "revision_guide_id_mismatch"),
+            (self.route, self.request_body(state, guide_content={}), self.auth, 422, "invalid_revision_request"),
+        ]
+        for route, request, headers, code, reason in cases:
+            with self.subTest(reason=reason):
+                response = self.client.post(route, json=request, headers=headers)
+                self.assertEqual(response.status_code, code)
+                self.assertEqual(response.json()["reason"], reason)
+                self.assertNotIn("revision_state", response.json())
+        self.prepare.assert_not_called()
+        self.revise.assert_not_called()
+        self.llm.assert_not_called()
+
+    def test_changed_input_or_artifacts_are_rejected_before_model_setup(self):
+        state = self.initial_state(guide_id="GUIDE")
+        self.inputs[0]["changed"] = True
+        response = self.client.post(self.route, json=self.request_body(state), headers=self.auth)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["reason"], "revision_generation_input_sha256_mismatch")
+        self.inputs[0].pop("changed")
+        self.prepare.return_value["permissions"] = Mock(
+            scope="internal_synthetic_education_generation",
+            artifacts=dict(self.artifacts, chunks_sha256="c" * 64),
+        )
+        response = self.client.post(self.route, json=self.request_body(state), headers=self.auth)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["reason"], "revision_artifact_or_scope_changed")
+        self.llm.assert_not_called()
+
+    def test_validation_failure_returns_reason_without_a_new_version(self):
+        state = self.initial_state(guide_id="GUIDE")
+        self.revise.side_effect = None
+        self.revise.return_value = {"status": "rejected", "reason": "revision_rule_validation_failed"}
+        response = self.client.post(self.route, json=self.request_body(state), headers=self.auth)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), {"status": "rejected", "reason": "revision_rule_validation_failed",
+                                           "requires_clinician_review": True, "patient_release_enabled": False})
+
+    def test_generation_lock_is_shared_with_revision(self):
+        state = self.initial_state(guide_id="GUIDE")
+        started, finish = Event(), Event()
+
+        def generate(*args, **kwargs):
+            started.set()
+            if not finish.wait(timeout=5):
+                raise RuntimeError("Mock generation wait timed out")
+            return self.report
+
+        self.generate.side_effect = generate
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            current = executor.submit(self.client.post, "/patient-education", json=self.generation_request)
+            try:
+                self.assertTrue(started.wait(timeout=5))
+                response = self.client.post(self.route, json=self.request_body(state), headers=self.auth)
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.headers["Retry-After"], "30")
+                self.llm.assert_not_called()
+            finally:
+                finish.set()
+            self.assertEqual(current.result(timeout=5).status_code, 200)
+        self.assertFalse(api.GENERATION_LOCK.locked())
+
+    def test_legacy_generation_is_unchanged_without_auth_or_signing_key(self):
+        state = self.initial_state(guide_id="GUIDE")
+        legacy = self.client.post("/patient-education", json=self.generation_request).json()
+        self.assertNotIn("revision_state", legacy)
+        with patch.dict(os.environ, {SECRET_ENV: ""}):
+            response = self.client.post("/patient-education", json=self.generation_request, headers=self.auth)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), legacy)
+            disabled = self.client.post(self.route, json=self.request_body(state), headers=self.auth)
+        self.assertEqual(disabled.status_code, 503)
+        self.assertEqual(disabled.json()["reason"], "revision_disabled")
+        self.llm.assert_not_called()

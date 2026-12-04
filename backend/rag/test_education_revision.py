@@ -1,0 +1,240 @@
+"""Exercise revision candidates with the existing Hybrid fixtures and mock models."""
+
+from copy import deepcopy
+import json
+import os
+import unittest
+from unittest.mock import Mock, patch
+
+from education_guide_composition import compose_education_guide_with_edit_map
+from education_guide_review import EducationGuideReview
+from education_revision import apply_education_revision, build_revision_candidate
+from education_revision_state import SECRET_ENV, issue_revision_state, verify_revision_state
+import test_education_guide_generator as fixtures
+
+
+class EducationRevisionTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {SECRET_ENV: "synthetic revision test key"}))
+        fixture = fixtures.EducationGuideGeneratorTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        self.generator = fixture.hybrid_medication_context()
+        self.generator.catalog.modules["EDU_02c"]["parent_education_ids"] = ["EDU_02", "EDU_11"]
+        self.context = fixture.context
+        fixture.llm.generate.return_value = json.dumps({"sections": [{
+            "module_id": "EDU_02c.SUPPLEMENT", "evidence_ids": ["SUPPLEMENT"],
+            "text": "This medicine can make you feel dizzy.",
+        }]})
+        draft = self.generator.generate(self.context)
+        supplement = draft["sections"][0]["components"][1]
+        semantic = Mock()
+        semantic.generate.return_value = json.dumps({
+            "verdict": "supported", "supported_evidence_ids": ["SUPPLEMENT"],
+            "objective_mentions": {"EDU_02c.SUPPLEMENT": supplement["text"]},
+        })
+        review = EducationGuideReview(self.generator, semantic_llm=semantic).review(draft, self.context)
+        self.assertEqual(review["rule_validation"]["status"], "checks_passed")
+        self.draft = review["draft"]
+        _, edit_map = compose_education_guide_with_edit_map({
+            "validation": review, "confirmed_clinical_plan": self.draft["confirmed_clinical_plan"],
+            "education_categories": {"EDU_02": {"sections": self.draft["sections"]},
+                                     "EDU_11": {"shared_module_ids": ["EDU_02c"]}},
+        })
+        encounter = {"subject_id": "SYN", "hadm_id": "ADM"}
+        self.binding = {**encounter, "guide_id": "GUIDE", "base_version": 1,
+                        "normalized_inputs": {key: encounter for key in ("patient", "prediction", "discharge")},
+                        "artifact_hashes": {"catalog_sha256": "a" * 64, "chunks_sha256": "b" * 64}}
+        self.state = issue_revision_state(self.draft, edit_map, **self.binding)
+        self.target = self.coordinates(next(row for row in edit_map["lines"] if row["editable"]))
+        self.locked = self.coordinates(next(row for row in edit_map["lines"] if row["reason"] == "direct_lookup"))
+        self.llm = Mock()
+
+    @staticmethod
+    def coordinates(line):
+        return {key: line[key] for key in ("category_id", "block_id", "line_index")}
+
+    def revise(self, *, mode="direct", target=None, state=None, context=None, **kwargs):
+        return build_revision_candidate(
+            self.state if state is None else state, self.target if target is None else target,
+            binding=self.binding, generator=self.generator, context=self.context if context is None else context,
+            mode=mode, llm=self.llm, **kwargs,
+        )
+
+    def test_direct_candidate_changes_only_the_target_body_and_rendered_text(self):
+        state_before, context_before = deepcopy(self.state), deepcopy(self.context)
+        body = "You might feel dizzy while taking this medicine."
+        result = self.revise(replacement_body=body)
+        self.assertEqual(result["status"], "pending_review")
+        self.assertFalse(result["patient_release_enabled"])
+        expected = deepcopy(self.draft)
+        section, = expected["sections"]
+        edited = section["components"][1]
+        edited.update(body=body, text=f"carvedilol \u2014 {body}")
+        section["text"] = "\n".join(row["text"] for row in section["components"])
+        self.assertEqual(result["draft"], expected)
+        self.assertEqual(self.state, state_before)
+        self.assertEqual(self.context, context_before)
+        self.llm.generate.assert_not_called()
+
+    def test_ai_receives_only_target_body_and_scoped_evidence(self):
+        body = "This medicine may make you feel dizzy."
+        self.llm.generate.return_value = json.dumps({"body": body})
+        shared = dict(self.target, category_id="EDU_11")
+        result = self.revise(mode="ai", target=shared, instruction="Make it easier to read.")
+        self.assertEqual(result["draft"]["sections"][0]["components"][1]["body"], body)
+        self.llm.generate.assert_called_once()
+        prompt = self.llm.generate.call_args.args[0]
+        data = json.loads(prompt.splitlines()[-1])
+        self.assertEqual(data["instruction"], "Make it easier to read.")
+        self.assertEqual(data["existing_body"], self.draft["sections"][0]["components"][1]["body"])
+        self.assertTrue(data["scoped_evidence"])
+        self.assertNotIn("carvedilol", prompt)
+        self.assertNotIn(self.draft["sections"][0]["components"][0]["body"], prompt)
+        self.assertNotIn("confirmed_clinical_plan", data)
+
+    def test_invalid_coordinates_locked_target_and_tampered_state_stop_before_ai(self):
+        for target, reason in (
+            (self.locked, "revision_target_locked"),
+            (dict(self.target, line_index=100), "invalid_revision_target"),
+            (dict(self.target, line_index=True), "invalid_revision_target"),
+            (dict(self.target, category_id="EDU_03"), "invalid_revision_target"),
+        ):
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, reason):
+                self.revise(mode="ai", target=target, instruction="Rewrite.")
+        tampered = deepcopy(self.state)
+        tampered["payload"]["edit_map"]["lines"][0]["editable"] = True
+        with self.assertRaisesRegex(ValueError, "invalid_revision_signature"):
+            self.revise(state=tampered, mode="ai", instruction="Rewrite.")
+        self.llm.generate.assert_not_called()
+
+    def test_unverified_context_and_blocked_body_cannot_produce_a_candidate(self):
+        unapproved = dict(self.context, patient_release_enabled=True)
+        with self.assertRaisesRegex(ValueError, "revision_context_mismatch"):
+            self.revise(context=unapproved, mode="ai", instruction="Rewrite.")
+        stale = deepcopy(self.state["payload"]["draft"])
+        stale["sections"][0]["evidence"][1]["text"] = "Stale evidence text."
+        state = issue_revision_state(stale, self.state["payload"]["edit_map"], **self.binding)
+        with self.assertRaisesRegex(ValueError, "revision_context_mismatch"):
+            self.revise(state=state, mode="ai", instruction="Rewrite.")
+        for body, reason in (
+            ("", "empty_revision_body"),
+            (" This medicine   can make you feel dizzy. ", "revision_unchanged"),
+            ("Take 10 mg tonight.", "model_supplied_numeric_instruction"),
+            ("Carvedilol can make you feel dizzy.", "unbound_medication_mention"),
+            ("\uc57d\uc744 \ub04a\uc73c\uc138\uc694.", "prohibited_instruction"),
+        ):
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, reason):
+                self.revise(replacement_body=body)
+        self.llm.generate.assert_not_called()
+
+    def test_ai_distinguishes_invalid_response_empty_body_and_no_change(self):
+        for output, reason in (
+            ("not json", "invalid_revision_llm_response"),
+            ('{"body":"text","knowledge_id":"OTHER"}', "invalid_revision_llm_response"),
+            ('{"body":"first","body":"second"}', "invalid_revision_llm_response"),
+            ('{"body":null}', "invalid_revision_llm_response"),
+            ('{"body":" "}', "empty_revision_body"),
+            ('{"body":"This medicine can make you feel dizzy."}', "revision_unchanged"),
+        ):
+            with self.subTest(output=output), self.assertRaisesRegex(ValueError, reason):
+                self.llm.generate.return_value = output
+                self.revise(mode="ai", instruction="Rewrite.")
+
+
+    def apply(self, *, ai=False, semantic=None):
+        candidate_body = "You might feel dizzy while taking this medicine."
+        if semantic is None:
+            semantic = Mock()
+            semantic.generate.side_effect = [
+                json.dumps({"verdict": "supported", "supported_evidence_ids": ["SUPPLEMENT"],
+                            "objective_mentions": {"EDU_02c.SUPPLEMENT": text}})
+                for text in (self.draft["sections"][0]["components"][1]["text"], candidate_body)
+            ]
+        if ai:
+            self.llm.generate.return_value = json.dumps({"body": candidate_body})
+        edit = {"mode": "ai", "instruction": "Make it easier to read."} if ai else {
+            "mode": "direct", "replacement_body": candidate_body,
+        }
+        return apply_education_revision(self.state, self.target, binding=self.binding, generator=self.generator,
+                                        context=self.context, semantic_llm=semantic, llm=self.llm, **edit)
+
+    def test_apply_rebuilds_response_and_signs_next_version(self):
+        before = deepcopy(self.state)
+        result = self.apply(ai=True)
+        self.assertEqual(result["status"], "accepted", result)
+        self.llm.generate.assert_called_once()
+        self.assertTrue(result["requires_clinician_review"])
+        self.assertFalse(result["patient_release_enabled"])
+        self.assertEqual((result["base_version"], result["version"]), (1, 2))
+        self.assertEqual(self.state, before)
+        response = result["guide_content"]
+        self.assertEqual(response["subject_id"], self.binding["subject_id"])
+        self.assertFalse(response["composed_guide"]["patient_release_enabled"])
+        self.assertEqual(response["confirmed_clinical_plan"], self.draft["confirmed_clinical_plan"])
+        self.assertTrue(response["evidence_sources"])
+        state = verify_revision_state(result["revision_state"], **dict(self.binding, base_version=2))
+        self.assertTrue(any(row["editable"] for row in state["edit_map"]["lines"]))
+        self.assertEqual(state["draft"]["sections"][0]["components"][1]["body"],
+                         "You might feel dizzy while taking this medicine.")
+        self.assertEqual(state["draft"]["sections"][0]["components"][0], self.draft["sections"][0]["components"][0])
+
+    def test_apply_checks_current_permission_before_any_llm(self):
+        semantic = Mock()
+        with patch.object(self.generator.catalog, "_source_allowed", return_value=False):
+            result = self.apply(ai=True, semantic=semantic)
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "revision_baseline_rules_or_evidence_failed")
+        self.assertNotIn("revision_state", result)
+        self.llm.generate.assert_not_called()
+        semantic.generate.assert_not_called()
+
+    def test_apply_rejects_failures_and_preserves_base_state(self):
+        before = deepcopy(self.state)
+        original_review = EducationGuideReview.review
+        for case, reason in (
+            ("rule", "revision_rule_validation_failed"),
+            ("meaning", "revision_semantic_validation_failed"),
+            ("required", "revision_required_objective_regressed"),
+            ("optional", "revision_objective_inclusion_not_verified"),
+            ("removed", "revision_target_removed"),
+            ("outside", "revision_review_changed_draft"),
+            ("clinical", "revision_review_changed_draft"),
+            ("exception", "revision_review_or_response_failed"),
+        ):
+            calls = []
+
+            def review_call(reviewer, draft, context, **kwargs):
+                calls.append(draft)
+                reviewed = original_review(reviewer, draft, context, **kwargs)
+                if len(calls) == 1:
+                    return reviewed
+                if case == "rule":
+                    reviewed["rule_validation"]["status"] = "blocked"
+                elif case == "meaning":
+                    reviewed["semantic_validation"]["sections"][0]["rag_assessments"]["SUPPLEMENT"] = "not_supported"
+                elif case in {"required", "optional"}:
+                    kind = "optional" if case == "optional" else "fixed_required"
+                    row = next(item for item in reviewed["objective_validation"]
+                               if item["kind"] == kind and item["outcome"] == "supported_inclusion")
+                    row["outcome"] = "inclusion_not_verified"
+                elif case == "removed":
+                    reviewed["draft"]["sections"][0]["components"].pop()
+                elif case == "outside":
+                    reviewed["draft"]["sections"][0]["components"][0]["body"] = "Changed outside the target."
+                elif case == "clinical":
+                    reviewed["confirmed_clinical_plan"]["discharge_medications"] = []
+                else:
+                    raise RuntimeError("PRIVATE FAILURE")
+                return reviewed
+
+            with self.subTest(case=case), patch.object(EducationGuideReview, "review", autospec=True,
+                                                      side_effect=review_call):
+                result = self.apply()
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(result["status"], "rejected")
+                self.assertEqual(result["reason"], reason)
+                self.assertNotIn("revision_state", result)
+                self.assertNotIn("guide_content", result)
+                self.assertFalse(result["patient_release_enabled"])
+                self.assertEqual(self.state, before)
