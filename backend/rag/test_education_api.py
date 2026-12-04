@@ -3,6 +3,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import os
 from threading import Event
 import unittest
@@ -205,6 +208,35 @@ class EducationApiRevisionTests(unittest.TestCase):
                 finish.set()
             self.assertEqual(current.result(timeout=5).status_code, 200)
         self.assertFalse(api.GENERATION_LOCK.locked())
+
+    def test_prompt_comparison_keeps_rejections_and_skips_reviewer_by_default(self):
+        from backend.rag.experiments.patient_education_retrieval import compare_education_revision_prompts as experiment
+
+        state = self.initial_state(guide_id="GUIDE")
+        model = Mock()
+        model.generate.side_effect = ['{"body":"Synthetic text."}', '{"body":"Simpler text."}']
+
+        def candidate(*args, llm, prompt_variant, **kwargs):
+            body = json.loads(llm.generate(prompt_variant))["body"]
+            if prompt_variant == "legacy":
+                raise ValueError("revision_unchanged")
+            draft = deepcopy(self.draft)
+            draft["sections"][0]["components"][0]["body"] = body
+            return {"status": "pending_review", "draft": draft}
+
+        case = {"case_id": "med-rag", "domain": "medication", "method": "rag",
+                "instruction": "Make it easier to read.", "request_file": "request.json"}
+        with TemporaryDirectory() as folder, patch.object(experiment, "build_revision_candidate", side_effect=candidate):
+            directory = Path(folder)
+            (directory / "request.json").write_text(json.dumps(self.request_body(state)), encoding="utf-8")
+            result = experiment.compare_case(case, directory, model)
+        legacy, improved = result["results"]
+        self.assertEqual((legacy["status"], legacy["reason"]), ("rejected", "revision_unchanged"))
+        self.assertEqual((improved["status"], improved["after"]), ("pending_review", "Simpler text."))
+        self.assertEqual([row["llm_calls"] for row in result["results"]], [1, 1])
+        self.assertEqual([row["reviewer_calls"] for row in result["results"]], [0, 0])
+        self.assertIsNone(improved["request_fulfilled"])
+        self.revise.assert_not_called()
 
     def test_legacy_generation_is_unchanged_without_auth_or_signing_key(self):
         state = self.initial_state(guide_id="GUIDE")

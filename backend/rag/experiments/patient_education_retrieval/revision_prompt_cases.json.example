@@ -1,0 +1,44 @@
+[
+  {
+    "case_id": "med-direct-easy",
+    "domain": "medication",
+    "method": "direct",
+    "instruction": "환자 눈높이에 맞춰 풀어 써 주세요.",
+    "request_file": "revision_prompt_requests/med-direct-easy.json"
+  },
+  {
+    "case_id": "med-rag-friendly",
+    "domain": "medication",
+    "method": "rag",
+    "instruction": "좀 더 친절하게 설명해 주세요.",
+    "request_file": "revision_prompt_requests/med-rag-friendly.json"
+  },
+  {
+    "case_id": "test-direct-detail",
+    "domain": "test",
+    "method": "direct",
+    "instruction": "검사의 목적을 조금 더 자세히 설명해 주세요.",
+    "request_file": "revision_prompt_requests/test-direct-detail.json"
+  },
+  {
+    "case_id": "test-rag-concise",
+    "domain": "test",
+    "method": "rag",
+    "instruction": "핵심만 짧게 정리해 주세요.",
+    "request_file": "revision_prompt_requests/test-rag-concise.json"
+  },
+  {
+    "case_id": "self-care-direct-friendly",
+    "domain": "self_management",
+    "method": "direct",
+    "instruction": "부드럽고 짧게 바꿔 주세요.",
+    "request_file": "revision_prompt_requests/self-care-direct-friendly.json"
+  },
+  {
+    "case_id": "self-care-rag-easy",
+    "domain": "self_management",
+    "method": "rag",
+    "instruction": "쉽고 구체적으로 설명해 주세요.",
+    "request_file": "revision_prompt_requests/self-care-rag-easy.json"
+  }
+]

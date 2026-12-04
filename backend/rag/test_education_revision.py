@@ -102,6 +102,45 @@ class EducationRevisionTests(unittest.TestCase):
         self.assertNotIn(self.draft["sections"][0]["components"][0]["body"], prompt)
         self.assertNotIn("confirmed_clinical_plan", data)
 
+    def test_revision_prompt_adds_short_request_guidance_and_preserves_original_request(self):
+        body = "You may feel dizzy while taking this medicine."
+        self.llm.generate.return_value = json.dumps({"body": body})
+        requests = (
+            ("환자 눈높이에서 풀어 써 주세요.", ("이미 쉬운 말은 유지",)),
+            ("핵심만 짧게 정리해 주세요.", ("반복과 군더더기를 줄이고",)),
+            ("왜 그런지 구체적으로 알려 주세요.", ("근거에 이미 있는 역할과 이유",)),
+            ("짧고 부드러우면서 좀 더 상세하게 설명해 주세요.",
+             ("반복과 군더더기를 줄이고", "부드러운 말투", "근거에 이미 있는 역할과 이유")),
+        )
+        for instruction, criteria in requests:
+            with self.subTest(instruction=instruction):
+                self.llm.reset_mock()
+                self.revise(mode="ai", instruction=instruction)
+                self.llm.generate.assert_called_once()
+                prompt = self.llm.generate.call_args.args[0]
+                for criterion in criteria:
+                    self.assertIn(criterion, prompt)
+                self.assertIn("유의어만 바꾸기보다", prompt)
+                self.assertIn("원문을 그대로 반환", prompt)
+                self.assertIn("필수 교육 목적", prompt)
+                self.assertEqual(json.loads(prompt.splitlines()[-1])["instruction"], instruction)
+
+        instruction = requests[0][0]
+        self.revise(mode="ai", instruction=instruction)
+        enhanced = self.llm.generate.call_args.args[0]
+        self.revise(mode="ai", instruction=instruction, prompt_variant="legacy")
+        legacy = self.llm.generate.call_args.args[0]
+        self.assertNotIn("작성 기준", legacy)
+        self.assertEqual(enhanced.splitlines()[-1], legacy.splitlines()[-1])
+        self.assertEqual(enhanced.split("\n\n작성 기준")[0] + "\n" + enhanced.splitlines()[-1], legacy)
+
+    def test_revision_unchanged_has_no_forced_rewrite(self):
+        original = self.draft["sections"][0]["components"][1]["body"]
+        self.llm.generate.return_value = json.dumps({"body": original})
+        with self.assertRaisesRegex(ValueError, "revision_unchanged"):
+            self.revise(mode="ai", instruction="더 쉽게 설명해 주세요.")
+        self.llm.generate.assert_called_once()
+
     def test_invalid_coordinates_locked_target_and_tampered_state_stop_before_ai(self):
         for target, reason in (
             (dict(self.target, line_index=100), "invalid_revision_target"),
