@@ -270,7 +270,7 @@ class EducationGuideGeneratorTests(unittest.TestCase):
 
 
     def hybrid_medication_context(self, names=("carvedilol",), *, distinct_scopes=False, formulations=None,
-                                  supplement_requires_formulation=False):
+                                  supplement_requires_formulation=False, direct_role=None):
         mid = "EDU_02c"
         target = module(mid)
         rows = [
@@ -281,6 +281,8 @@ class EducationGuideGeneratorTests(unittest.TestCase):
              "confirmed_discharge_medication_matches_beta_blocker_or_digoxin",
              "베타차단제·디곡신 복용 중 어지러움이 나타날 수 있습니다."),
         ]
+        if direct_role is not None:
+            rows[0] = direct_role
         if distinct_scopes:
             rows[1] = ("OVERVIEW", "rag_detail", "diuretic_dehydration",
                        "confirmed_discharge_furosemide", "This medicine can cause dehydration.")

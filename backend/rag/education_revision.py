@@ -160,6 +160,8 @@ def _build_candidate(draft, origin, generator, context, *, mode, replacement_bod
         raise ValueError("revision_unchanged")
     component = (generator.build_direct_revision_component(trusted, entry, body, mode=mode)
                  if method == "direct" else generator._supplement_component(trusted, entry, body))
+    if component["body"].split() == original["body"].split():
+        raise ValueError("revision_unchanged")
 
     candidate = deepcopy(draft)
     revised = next(row for row in candidate["sections"] if row["module_id"] == module_id)

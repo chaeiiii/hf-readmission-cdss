@@ -25,13 +25,13 @@ TEST_SLOT = "confirmed_followup_tests"
 CODE_ONLY_MODULES = {"EDU_02b", "EDU_08a"}
 DIRECT_REVISION_ORIGINS = {"ai": "ai_revision", "direct": "manual_revision"}
 MEDICATION_CHANGE = re.compile(
-    r"(?:약(?:을|는)?\s*(?:늘리|줄이|바꾸)세요|"
+    r"(?:약(?:들)?(?:으로|로|[은는을를])?\s*(?:늘리|줄이|바꾸)세요|"
     r"(?:추가\s*복용|복용\s*(?:시작|중단|재개)|증량|감량)\s*(?:하세요|하십시오|해 주세요))"
 )
 
 PROHIBITED_INSTRUCTION = re.compile(
     r"(?:복용량|약 용량|용량)(?:을|를)?\s*(?:바꾸|늘리|줄이)세요|"
-    r"(?:약을?\s*(?:끊으|멈추)세요|(?:약|약물|투약)(?:을|를)?\s*(?:중단|시작|재개)하세요)|"
+    r"(?:약(?:들)?[은는을를]?\s*(?:끊으|멈추)세요|(?:약|약물|투약)(?:을|를)?\s*(?:중단|시작|재개)하세요)|"
     r"(?:수분|물)(?:을|를)?\s*(?:제한|늘리|줄이)세요"
 )
 
@@ -90,6 +90,54 @@ _MEDICATION_TERMS = re.compile(
     "|".join(f"(?P<{key}>(?<![A-Za-z])(?:{pattern})(?![A-Za-z]))"
              for key, pattern in _MEDICATION_ALIASES.items()), re.IGNORECASE
 )
+
+
+_MEDICATION_CLASS_PARTICLES = {
+    "는": "은", "은": "은", "가": "이", "이": "이", "를": "을", "을": "을",
+    "와": "과", "과": "과", "로": "으로", "으로": "으로",
+    "나": "이나", "이나": "이나", "랑": "이랑", "이랑": "이랑",
+    **dict.fromkeys(("도", "만", "의", "에", "에는", "에서", "에게", "처럼", "보다", "부터", "까지",
+                     "입니다", "이며", "이고"), None),
+}
+_MEDICATION_CLASS_PARTICLE = re.compile(
+    r"(?:" + "|".join(sorted(_MEDICATION_CLASS_PARTICLES, key=len, reverse=True)) + r")(?!\w)"
+)
+
+
+def _medication_class_mentions(text, medication_class):
+    for match in _MEDICATION_TERMS.finditer(text):
+        if (match.lastgroup != medication_class
+                or (medication_class == "arni" and _normalized(match.group()) != "arni")
+                or (match.start() > 0 and re.match(r"\w", text[match.start() - 1]))):
+            continue
+        particle = _MEDICATION_CLASS_PARTICLE.match(text, match.end())
+        if particle or not re.match(r"\w", text[match.end():match.end() + 1]):
+            yield match, particle
+
+
+def _normalize_revision_medication_class(body, entry):
+    medication_class = entry.get("revision_medication_class")
+    if medication_class not in {"acei", "arb", "arni", "beta_blocker", "diuretic", "mra", "sglt2i"}:
+        return body
+    source_terms = {_normalized(match.group())
+                    for match, _ in _medication_class_mentions(entry["record"]["text"], medication_class)}
+    if not source_terms:
+        return body
+
+    plural = len(entry["medications"]) > 1
+    reference = "이 약들" if plural else "이 약"
+    parts, start = [], 0
+    for match, particle in _medication_class_mentions(body, medication_class):
+        if _normalized(match.group()) not in source_terms:
+            continue
+        suffix = ""
+        if particle:
+            suffix = _MEDICATION_CLASS_PARTICLES[particle.group()] or particle.group()
+            if suffix == "으로" and plural:
+                suffix = "로"
+        parts.extend((body[start:match.start()], reference + suffix))
+        start = particle.end() if particle else match.end()
+    return "".join([*parts, body[start:]])
 
 
 def _mask_medications(text, drugs, prescriptions):
@@ -762,6 +810,16 @@ class EducationGuideGenerator:
                          "source": source, "medication_scoped": medication_scoped, "required": kid in required,
                          "prescribed_names": prescribed_names,
                          "medication_display_names": {name: display_names[name] for name in drugs if name in display_names}}
+                if record["method"] == "direct" and drugs:
+                    names = {_normalized(name) for name in drugs}
+                    classes = {_normalized(row.get("drug_class")) for row in medications
+                               if _normalized(row["name"]) in names
+                               and row.get("education_applicability_confirmed") is not False}
+                    if len(classes) == 1:
+                        entry["revision_medication_class"] = next(iter(classes))
+                        scoped_text = _normalize_revision_medication_class(record["text"], entry)
+                        if scoped_text != record["text"]:
+                            entry["source"] = _mask_medications(scoped_text, drugs, medications)
                 blueprints[mid].append(entry)
         return blueprints, exclusions
 
@@ -812,7 +870,7 @@ class EducationGuideGenerator:
             raise _Blocked("invalid_direct_revision_mode")
         if not isinstance(body, str) or not body.strip():
             raise _Blocked("empty_revision_body")
-        body = body.strip()
+        body = _normalize_revision_medication_class(body.strip(), entry)
         self._validate_edited_body(section, entry, body)
         return dict(self._render_component(entry, body), body_origin=DIRECT_REVISION_ORIGINS[mode])
 

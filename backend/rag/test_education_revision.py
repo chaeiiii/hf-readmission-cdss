@@ -16,10 +16,18 @@ import test_education_guide_generator as fixtures
 class EducationRevisionTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {SECRET_ENV: "synthetic revision test key"}))
+        encounter = {"subject_id": "SYN", "hadm_id": "ADM"}
+        self.binding = {**encounter, "guide_id": "GUIDE", "base_version": 1,
+                        "normalized_inputs": {key: encounter for key in ("patient", "prediction", "discharge")},
+                        "artifact_hashes": {"catalog_sha256": "a" * 64, "chunks_sha256": "b" * 64}}
+        self.llm = Mock()
+        self.configure_hybrid()
+
+    def configure_hybrid(self, names=("carvedilol",), *, direct_role=None):
         fixture = fixtures.EducationGuideGeneratorTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        self.generator = fixture.hybrid_medication_context()
+        self.generator = fixture.hybrid_medication_context(names, direct_role=direct_role)
         self.generator.catalog.modules["EDU_02c"]["parent_education_ids"] = ["EDU_02", "EDU_11"]
         self.context = fixture.context
         fixture.llm.generate.return_value = json.dumps({"sections": [{
@@ -41,10 +49,6 @@ class EducationRevisionTests(unittest.TestCase):
             "education_categories": {"EDU_02": {"sections": self.draft["sections"]},
                                      "EDU_11": {"shared_module_ids": ["EDU_02c"]}},
         }, review=review)
-        encounter = {"subject_id": "SYN", "hadm_id": "ADM"}
-        self.binding = {**encounter, "guide_id": "GUIDE", "base_version": 1,
-                        "normalized_inputs": {key: encounter for key in ("patient", "prediction", "discharge")},
-                        "artifact_hashes": {"catalog_sha256": "a" * 64, "chunks_sha256": "b" * 64}}
         self.state = issue_revision_state(self.draft, edit_map, **self.binding)
         self.target = self.coordinates(next(row for row in edit_map["lines"]
                                             if row["editable"] and row["origins"][0]["method"] == "rag"))
@@ -53,7 +57,6 @@ class EducationRevisionTests(unittest.TestCase):
         direct.update(editable=False, reason="direct_lookup")
         direct["origins"][0]["locked_reason"] = "direct_lookup"
         self.legacy_state = issue_revision_state(self.draft, edit_map, **self.binding)
-        self.llm = Mock()
 
     @staticmethod
     def coordinates(line):
@@ -247,7 +250,8 @@ class EducationRevisionTests(unittest.TestCase):
 
 
     def direct_semantic(self, *, prior=None, revised=None, supported=True, quote=True):
-        rag_body = self.draft["sections"][0]["components"][1]["body"]
+        direct, supplement = self.draft["sections"][0]["components"]
+        kid, rag_body = direct["knowledge_id"], supplement["body"]
         replies = []
         for body in (prior, revised):
             if body is None:
@@ -256,8 +260,8 @@ class EducationRevisionTests(unittest.TestCase):
                 continue
             mentions = {"EDU_02c.SUPPLEMENT": rag_body}
             if quote:
-                mentions["EDU_02c.KN_001"] = body
-            replies.append({"evidence_assessments": {"KN_001": "supported" if supported else "not_supported",
+                mentions[f"EDU_02c.{kid}"] = body
+            replies.append({"evidence_assessments": {kid: "supported" if supported else "not_supported",
                                                      "SUPPLEMENT": "supported"}, "objective_mentions": mentions})
         semantic = Mock()
         semantic.generate.side_effect = [json.dumps(reply) for reply in replies]
@@ -324,3 +328,72 @@ class EducationRevisionTests(unittest.TestCase):
                 self.assertNotIn("revision_state", result)
                 self.assertEqual(self.state, snapshot)
         self.llm.generate.assert_not_called()
+
+
+    def configure_diuretic(self, *names):
+        self.configure_hybrid(names or ("carvedilol", "furosemide"), direct_role=(
+            "KN_012", "direct_lookup", "diuretic_purpose", "confirmed_discharge_medication_matches_diuretic",
+            "이뇨제는 몸에 쌓인 여분의 물과 소금이 소변으로 빠져나가도록 돕습니다.",
+        ))
+
+    def test_kn012_ai_then_manual_revision_preserves_other_content(self):
+        self.configure_diuretic()
+        base = deepcopy(self.state)
+        ai_body = "이 약은 몸에 쌓인 과도한 수분과 소금을 소변으로 배출하도록 도와줍니다."
+        self.llm.generate.return_value = json.dumps({"body": ai_body})
+        first = self.apply_direct_target({"mode": "ai", "instruction": "Use simpler wording."},
+                                         semantic=self.direct_semantic(revised=ai_body))
+        self.assertEqual(first["status"], "accepted", first)
+        scoped = json.loads(self.llm.generate.call_args.args[0].splitlines()[-1])["scoped_evidence"]
+        self.assertTrue(scoped.startswith("이 약은 "))
+
+        body = "이뇨제는 몸에 쌓인 불필요한 물과 소금을 소변으로 내보내는 데 도움을 줍니다."
+        normalized = "이 약은" + body.removeprefix("이뇨제는")
+        second = self.apply_direct_target({"mode": "direct", "replacement_body": body},
+                                          state=first["revision_state"], version=2,
+                                          semantic=self.direct_semantic(prior=ai_body, revised=normalized))
+        self.assertEqual(second["status"], "accepted", second)
+        signed = verify_revision_state(second["revision_state"], **dict(self.binding, base_version=3))
+        result = signed["draft"]
+        section = result["sections"][0]
+        self.assertEqual(section["components"][0]["body"], normalized)
+        self.assertEqual(section["components"][0]["confirmed_medications"], ["furosemide"])
+        self.assertEqual(section["components"][1], self.draft["sections"][0]["components"][1])
+        self.assertEqual(section["evidence"], self.draft["sections"][0]["evidence"])
+        self.assertEqual(result["objective_validation"], self.draft["objective_validation"])
+        self.assertEqual(result["confirmed_clinical_plan"], self.draft["confirmed_clinical_plan"])
+        self.assertEqual(self.state, base)
+        self.llm.generate.assert_called_once()
+
+        unchanged = self.apply_direct_target(
+            {"mode": "direct", "replacement_body": body}, state=second["revision_state"], version=3,
+            semantic=self.direct_semantic(prior=normalized))
+        self.assertEqual(unchanged["reason"], "revision_unchanged")
+
+    def test_kn012_normalizes_particles_and_blocks_unbound_terms_in_both_modes(self):
+        for names, subject, direction in (
+            (("carvedilol", "furosemide"), "이 약이", "이 약으로"),
+            (("carvedilol", "furosemide", "torsemide"), "이 약들이", "이 약들로"),
+        ):
+            self.configure_diuretic(*names)
+            for mode in ("direct", "ai"):
+                for body, expected in (
+                    ("이뇨제가 수분 배출을 돕습니다.", f"{subject} 수분 배출을 돕습니다."),
+                    ("이뇨제로 수분을 배출합니다.", f"{direction} 수분을 배출합니다."),
+                ):
+                    edit = {"replacement_body": body}
+                    if mode == "ai":
+                        self.llm.generate.return_value = json.dumps({"body": body})
+                        edit = {"instruction": "Rewrite."}
+                    with self.subTest(names=names, mode=mode, body=body):
+                        result = self.revise(mode=mode, target=self.direct_target, **edit)
+                        self.assertEqual(result["draft"]["sections"][0]["components"][0]["body"], expected)
+            for body, reason in (
+                ("이뇨제와 베타차단제는 수분 배출을 돕습니다.", "unbound_medication_mention"),
+                ("이뇨제와 디곡신은 수분 배출을 돕습니다.", "unbound_medication_mention"),
+                ("Diuretics can help remove excess fluid.", "unbound_medication_mention"),
+                ("이뇨제는 늘리세요.", "model_supplied_medication_change"),
+                ("이뇨제는 끊으세요.", "prohibited_instruction"),
+            ):
+                with self.subTest(names=names, body=body), self.assertRaisesRegex(ValueError, reason):
+                    self.revise(target=self.direct_target, replacement_body=body)
