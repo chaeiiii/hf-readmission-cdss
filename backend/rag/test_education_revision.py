@@ -431,6 +431,62 @@ class EducationRevisionTests(unittest.TestCase):
             semantic=self.direct_semantic(prior=normalized))
         self.assertEqual(unchanged["reason"], "revision_unchanged")
 
+    def test_kn012_manual_blocks_new_medication_directions_without_issuing_state(self):
+        self.configure_diuretic()
+        base = issue_revision_state(self.draft, self.state["payload"]["edit_map"], **dict(self.binding, base_version=4))
+        snapshot = deepcopy(base)
+        original = self.draft["sections"][0]["components"][0]["body"]
+        semantic = Mock()
+        cases = (
+            ("아스피린을 추가로 복용하세요.", "manual_medication_instruction_blocked"),
+            ("가상의약품을 새로 복용하세요.", "manual_medication_instruction_blocked"),
+            ("가상의약품을 추가하세요.", "manual_medication_instruction_blocked"),
+            ("복용량을 절반으로 조절하세요.", "manual_medication_instruction_blocked"),
+            ("복용 횟수를 두 번 더 늘려 주세요.", "manual_medication_instruction_blocked"),
+            ("복용을 중단하시기 바랍니다.", "manual_medication_instruction_blocked"),
+            ("복용을 시작하세요.", "manual_medication_instruction_blocked"),
+            ("복용을 다시 시작하세요.", "manual_medication_instruction_blocked"),
+            ("다시 복용하세요.", "manual_medication_instruction_blocked"),
+            ("변경하지 말고 아스피린을 추가로 복용하세요.", "manual_medication_instruction_blocked"),
+            ("가상의약품을 추가로 복용할 수도 있습니다.", "manual_medication_instruction_needs_review"),
+            ("아스피린을 추가로 복용한 뒤 의료진에게 문의하세요.", "manual_medication_instruction_needs_review"),
+        )
+        with patch("education_revision.issue_revision_state") as issue:
+            for sentence, reason in cases:
+                with self.subTest(sentence=sentence):
+                    result = self.apply_direct_target({"mode": "direct", "replacement_body": f"{original} {sentence}"},
+                                                      version=4, state=base, semantic=semantic)
+                    self.assertEqual((result["status"], result.get("reason")), ("rejected", reason))
+                    self.assertTrue(result["requires_clinician_review"])
+                    self.assertFalse(result["patient_release_enabled"])
+                    self.assertNotIn("version", result)
+                    self.assertNotIn("revision_state", result)
+            issue.assert_not_called()
+        self.assertEqual(base, snapshot)
+        self.llm.generate.assert_not_called()
+        semantic.generate.assert_not_called()
+
+    def test_kn012_manual_allows_cautions_consultation_and_education_without_llm(self):
+        self.configure_diuretic()
+        semantic = Mock()
+        for sentence in (
+            "임의로 복용량을 변경하지 마세요.",
+            "복용을 중단할지 의료진과 상의하세요.",
+            "복용량을 바꾸기 전에, 담당의와 상의하세요.",
+            "복용해야 하는지 의료진에게 문의하세요.",
+            "이 약은 소변량을 늘려 여분의 수분이 나가도록 돕습니다.",
+            "몸 상태가 나빠지면 운동을 중단하고 쉬세요.",
+        ):
+            with self.subTest(sentence=sentence):
+                result = self.apply_direct_target(
+                    {"mode": "direct", "replacement_body": sentence}, semantic=semantic)
+                self.assertEqual(result["status"], "accepted", result)
+                self.assertEqual(result["guide_content"]["validation"]["validation_scope"], "rules_only")
+                self.assertTrue(result["requires_clinician_review"])
+                self.assertFalse(result["patient_release_enabled"])
+        semantic.generate.assert_not_called()
+        self.llm.generate.assert_not_called()
+
     def test_kn012_normalizes_particles_and_blocks_unbound_terms_in_both_modes(self):
         for names, subject, direction in (
             (("carvedilol", "furosemide"), "이 약이", "이 약으로"),

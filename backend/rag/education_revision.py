@@ -3,13 +3,15 @@
 from copy import deepcopy
 from functools import partial
 import json
+import re
+from unicodedata import normalize
 
 if __package__:
     from .education_guide_generator import (
         DIRECT_REVISION_ORIGINS, _prompt_medication_pattern, _redact_prompt_rule, _unique_json_object,
     )
     from .education_guide_composition import compose_education_guide_with_edit_map
-    from .education_guide_review import EducationGuideReview, _same_json
+    from .education_guide_review import EducationGuideReview, _same_json, _sentences, _text_key
     from .education_response import build_education_response
     from .education_revision_state import issue_revision_state, revision_validation_snapshot, verify_revision_state
     from .experiments.patient_education_retrieval.run_demo001_education_experiment import organize_categories
@@ -18,10 +20,58 @@ else:
         DIRECT_REVISION_ORIGINS, _prompt_medication_pattern, _redact_prompt_rule, _unique_json_object,
     )
     from education_guide_composition import compose_education_guide_with_edit_map
-    from education_guide_review import EducationGuideReview, _same_json
+    from education_guide_review import EducationGuideReview, _same_json, _sentences, _text_key
     from education_response import build_education_response
     from education_revision_state import issue_revision_state, revision_validation_snapshot, verify_revision_state
     from experiments.patient_education_retrieval.run_demo001_education_experiment import organize_categories
+
+
+_CHANGE = r"시작|추가|중단|재개|변경|조절|늘리|늘려|줄이|줄여|바꾸|바꿔|끊|멈추|멈춰|건너뛰"
+_USE = r"복용|투약|투여|복약"
+_DOSE = r"복용량|투여량|약\s*용량|용량|(?:복용|투약|투여)\s*(?:횟수|빈도|간격|시간|일정)"
+_DOSE_MODIFIER = r"(?:평소보다|기존보다|처방보다|임의로|스스로|갑자기|지금|다시|새로|절반(?:으로)?|[한두세네]\s*(?:번|배)(?:으로|로|씩)?|더|덜)"
+_MEDICATION_ACTION = re.compile(
+    rf"(?P<change>(?:{_DOSE}|{_USE}|약(?:물|들)?)\s*[은는이가을를]?\s*(?:{_DOSE_MODIFIER}\s*)*(?:{_CHANGE})"
+    rf"|(?:추가(?:로)?|새로|다시|더)\s*(?:{_USE}|드|먹)"
+    r"|증량|감량)"
+    rf"|(?P<use>(?:{_USE})(?!량|법|\s*(?:횟수|빈도|간격|시간|일정)))"
+    r"|(?P<bare>시작|추가|중단|재개|끊|멈추|멈춰)"
+)
+_NON_MEDICATION_ACTIVITY = re.compile(r"(?:운동|신체\s*활동|걷기|달리기)(?:을|를|은|는)?\s*$")
+_NEGATIVE_ACTION = re.compile(r"\s*(?:하?지\s*(?:마세요|마십시오|말(?:고|아|아\s*주세요)|않)|하면\s*안)")
+_ACTION_DIRECTION = re.compile(
+    r"\s*(?:하(?:세요|십시오|시고|시기\s*바랍|셔야)|(?:으)?(?:세요|십시오)|"
+    r"해\s*(?:주세요|주십시오)|주세요|해야|해야만|(?:는|하는)\s*(?:게|것이)\s*좋|"
+    r"(?:이|가)\s*필요|(?:하)?면\s*됩니다|(?:해)?도\s*됩니다|하시기\s*바랍니다)"
+)
+_CLINICIAN_COUNSEL = re.compile(
+    r"\s*(?:하?(?:기|시기)\s*전(?:에)?|할지(?:는)?|해야\s*하는지|(?:\s*가능)?\s*여부(?:는|를)?|에\s*대해)"
+    r"[\s,]*(?:의료진|담당의(?:사)?|의사|약사|진료팀)"
+    r"(?:과|와|에게|에)?\s*(?:먼저\s*)?(?:상의|상담|문의|확인)(?:하세요|하십시오|해\s*주세요)"
+)
+_AMBIGUOUS_USE = re.compile(r"\s*(?:하?는\s*(?:게|것)|할\s*수|해도|하시면|하시거나|하도록|할까요)")
+
+
+def _check_manual_medication_actions(original, replacement, module_id):
+    """Conservatively screen new Korean medication directions, without inferring clinical intent."""
+    existing = {_text_key(row) for row in _sentences(normalize("NFKC", original))}
+    unresolved = False
+    for sentence in _sentences(normalize("NFKC", replacement)):
+        if _text_key(sentence) in existing:
+            continue
+        for match in _MEDICATION_ACTION.finditer(sentence):
+            if match.lastgroup == "bare" and (
+                    not module_id.startswith("EDU_02") or _NON_MEDICATION_ACTIVITY.search(sentence[:match.start()])):
+                continue
+            tail = sentence[match.end():]
+            if _NEGATIVE_ACTION.match(tail) or _CLINICIAN_COUNSEL.match(tail):
+                continue
+            if _ACTION_DIRECTION.match(tail):
+                raise ValueError("manual_medication_instruction_blocked")
+            if match.lastgroup != "use" or _AMBIGUOUS_USE.match(tail):
+                unresolved = True
+    if unresolved:
+        raise ValueError("manual_medication_instruction_needs_review")
 
 
 def _target_origin(edit_map, target):
@@ -163,6 +213,8 @@ def _build_candidate(draft, origin, generator, context, *, mode, replacement_bod
                  if method == "direct" else generator._supplement_component(trusted, entry, body))
     if component["body"].split() == original["body"].split():
         raise ValueError("revision_unchanged")
+    if mode == "direct":
+        _check_manual_medication_actions(original["body"], component["body"], module_id)
 
     candidate = deepcopy(draft)
     revised = next(row for row in candidate["sections"] if row["module_id"] == module_id)

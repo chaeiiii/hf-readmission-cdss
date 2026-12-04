@@ -60,6 +60,8 @@ C saves version 2 and its state only if version 1 is still current, using a cond
 
 On rejection B returns a reason and no new guide or state. C retains the current version.
 
+A direct edit also screens newly added or changed sentences for medication directions, including initiating, adding, stopping, restarting, and changing dose or frequency. A clear instruction returns HTTP 409 with manual_medication_instruction_blocked. An ambiguous direction returns HTTP 409 with manual_medication_instruction_needs_review. Both retain the current version and issue no new state. C should present ambiguous edits for clinician clarification before approval. This deterministic screening covers common patterns. Clinicians still review the revised wording before approving a saved version.
+
 ```json
 {
   "status": "rejected",
