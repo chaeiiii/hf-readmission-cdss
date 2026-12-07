@@ -21,6 +21,12 @@ _FIELDS = {
 }
 
 
+if __package__:
+    from .education_guide_generator import _protected_education_content
+else:
+    from education_guide_generator import _protected_education_content
+
+
 def _labelled(value, label="", unit=None):
     if value is None or value == "":
         return ""
@@ -108,7 +114,10 @@ def _verified_direct_bodies(review):
             kid, text = part["knowledge_id"], part["text"]
             supported = (check.get("revised_direct_assessments", {}).get(kid) == "supported"
                          if "body_origin" in part else check.get("verified_direct", {}).get(kid) == text)
-            if supported and set(outcomes.get((mid, kid), ())) == {"supported_inclusion"}:
+            explicit = outcomes.get((mid, kid), ())
+            source_based = kid in check.get("source_based_direct_ids", []) and (
+                "body_origin" not in part or kid in check.get("source_preserved_direct_ids", []))
+            if supported and (set(explicit) == {"supported_inclusion"} or (not explicit and source_based)):
                 bodies[(mid, kid)] = text
     return bodies
 
@@ -179,6 +188,8 @@ def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=N
                                             and method in {"direct", "rag"})
                         if not identifiable:
                             reason = "unidentified_component"
+                        elif _protected_education_content(mid, part["text"]):
+                            reason = "protected_education_content"
                         elif prior_edit_map is not None:
                             editable, locked_reason = prior_visibility[mid, kid]
                             reason = None if editable else locked_reason or "unverified_component"

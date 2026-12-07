@@ -160,6 +160,69 @@ class EducationApiRevisionTests(unittest.TestCase):
         self.revise.assert_not_called()
         self.llm.assert_not_called()
 
+    def test_revision_http_logs_link_ids_and_redact_runtime_data(self):
+        state = self.initial_state(guide_id="13")
+        route = "/patient-education/13/revisions"
+        correlation = "3fd3c600-0357-4d40-aa34-062a3d121b50"
+        headers = {**self.auth, "X-Request-ID": correlation}
+        request = self.request_body(state, edit={"mode": "ai", "instruction": "PRIVATE_INSTRUCTION"})
+        with self.assertLogs(api.revision_logger.name, level="INFO") as capture:
+            response = self.client.post(route, json=request, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        event = json.loads(capture.records[0].getMessage())
+        self.assertEqual(len(capture.records), 1)
+        self.assertEqual(event["request_id"], response.headers["X-Request-ID"])
+        self.assertEqual(event["correlation_id"], correlation)
+        self.assertEqual(event["guide_id"], "13")
+        self.assertEqual(event["base_version"], 1)
+        self.assertEqual(event["mode"], "ai")
+        self.assertEqual(event["category_id"], "EDU_02")
+        self.assertEqual(event["block_id"], self.target["block_id"])
+        self.assertEqual(event["line_index"], 0)
+        self.assertEqual(event["http_status"], 200)
+        self.assertIsNone(event["reason"])
+        self.assertTrue(event["started_at"] and event["finished_at"])
+        self.assertGreaterEqual(event["elapsed_ms"], 0)
+        self.assertIn("preparation_and_retrieval", event["stages"])
+        self.assertNotIn("generator_llm", event["stages"])
+        for value in ("PRIVATE_INSTRUCTION", "test-api-token", "test signing key",
+                      state["signature"], "Synthetic text.", "clinical_context", "generation_request"):
+            self.assertNotIn(value, capture.records[0].getMessage())
+
+        self.prepare.side_effect = RuntimeError("PRIVATE_EXCEPTION_TOKEN")
+        with self.assertLogs(api.revision_logger.name, level="INFO") as capture:
+            failed = self.client.post(route, json=request, headers=headers)
+        event = json.loads(capture.records[0].getMessage())
+        self.assertEqual(failed.status_code, 500)
+        self.assertEqual(event["reason"], "education_revision_failed")
+        self.assertEqual(event["failure_stage"], "preparation_and_retrieval")
+        self.assertNotEqual(event["request_id"], response.headers["X-Request-ID"])
+        self.assertNotIn("PRIVATE_EXCEPTION_TOKEN", capture.records[0].getMessage())
+
+    def test_revision_http_logs_auth_signature_and_framework_input_failures(self):
+        state = self.initial_state(guide_id="GUIDE")
+        tampered = deepcopy(state)
+        tampered["signature"] = "0" * 64
+        scenarios = [
+            ("401", {"Authorization": "Bearer PRIVATE_TOKEN"}, {"json": self.request_body(state)},
+             "revision_authentication_failed", "authentication"),
+            ("409", self.auth, {"json": self.request_body(tampered)}, "invalid_revision_signature", "signature_validation"),
+            ("422", self.auth, {"content": "{PRIVATE_RAW", "headers": {"Content-Type": "application/json"}},
+             "invalid_request_body", "input_validation"),
+        ]
+        for code, auth, kwargs, reason, stage in scenarios:
+            with self.subTest(reason=reason), self.assertLogs(api.revision_logger.name, level="INFO") as capture:
+                headers = {**auth, **kwargs.pop("headers", {})}
+                response = self.client.post(self.route, headers=headers, **kwargs)
+                event = json.loads(capture.records[0].getMessage())
+                self.assertEqual(str(response.status_code), code)
+                self.assertEqual(event["request_id"], response.headers["X-Request-ID"])
+                self.assertEqual(event["reason"], reason)
+                self.assertEqual(event["failure_stage"], stage)
+                self.assertEqual(event["llm_calls"], 0)
+                self.assertNotIn("preparation_and_retrieval", event["stages"])
+                self.assertNotIn("PRIVATE", capture.records[0].getMessage())
+
     def test_changed_input_or_artifacts_are_rejected_before_model_setup(self):
         state = self.initial_state(guide_id="GUIDE")
         self.inputs[0]["changed"] = True

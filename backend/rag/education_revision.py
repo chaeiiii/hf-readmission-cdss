@@ -8,20 +8,24 @@ from unicodedata import normalize
 
 if __package__:
     from .education_guide_generator import (
-        DIRECT_REVISION_ORIGINS, _prompt_medication_pattern, _redact_prompt_rule, _unique_json_object,
+        DIRECT_REVISION_ORIGINS, _protected_education_content, _prompt_medication_pattern,
+        _redact_prompt_rule, _unique_json_object,
     )
     from .education_guide_composition import compose_education_guide_with_edit_map
     from .education_guide_review import EducationGuideReview, _same_json, _sentences, _text_key
     from .education_response import build_education_response
+    from .education_revision_diagnostics import RevisionModelMetrics, measure
     from .education_revision_state import issue_revision_state, revision_validation_snapshot, verify_revision_state
     from .experiments.patient_education_retrieval.run_demo001_education_experiment import organize_categories
 else:
     from education_guide_generator import (
-        DIRECT_REVISION_ORIGINS, _prompt_medication_pattern, _redact_prompt_rule, _unique_json_object,
+        DIRECT_REVISION_ORIGINS, _protected_education_content, _prompt_medication_pattern,
+        _redact_prompt_rule, _unique_json_object,
     )
     from education_guide_composition import compose_education_guide_with_edit_map
     from education_guide_review import EducationGuideReview, _same_json, _sentences, _text_key
     from education_response import build_education_response
+    from education_revision_diagnostics import RevisionModelMetrics, measure
     from education_revision_state import issue_revision_state, revision_validation_snapshot, verify_revision_state
     from experiments.patient_education_retrieval.run_demo001_education_experiment import organize_categories
 
@@ -72,6 +76,16 @@ def _check_manual_medication_actions(original, replacement, module_id):
                 unresolved = True
     if unresolved:
         raise ValueError("manual_medication_instruction_needs_review")
+
+
+def _manual_source_revision_key(text):
+    # Recognize a small set of presentation-only changes. Preserve the actual
+    # teaching text and its qualifiers when a clinician elects rules-only editing.
+    text = normalize("NFKC", text)
+    text = re.sub(r"(?:도움이 됩니다|도움을 줍니다)", "도움이 됩니다", text)
+    text = re.sub(r"(?:해\s*주세요|하세요)", "하세요", text)
+    text = re.sub(r"(?:이에요|예요|입니다)(?=[.!?\s]|$)", "입니다", text)
+    return _text_key(text.rstrip(".!。！"))
 
 
 def _target_origin(edit_map, target):
@@ -220,6 +234,9 @@ def _build_candidate(draft, origin, generator, context, *, mode, replacement_bod
         raise ValueError("revision_context_mismatch")
     entry, = entries
     evidence = [row for row in section["evidence"] if row["knowledge_id"] == knowledge_id]
+    if (_protected_education_content(module_id, original["body"])
+            or _protected_education_content(module_id, entry["record"]["text"])):
+        raise ValueError("revision_protected_education_content")
     if method == "rag":
         expected = generator._supplement_component(trusted, entry, original["body"])
     elif "body_origin" in original:
@@ -244,8 +261,13 @@ def _build_candidate(draft, origin, generator, context, *, mode, replacement_bod
                  if method == "direct" else generator._supplement_component(trusted, entry, body))
     if component["body"].split() == original["body"].split():
         raise ValueError("revision_unchanged")
+    if _protected_education_content(module_id, component["body"]):
+        raise ValueError("revision_protected_education_content")
     if mode == "direct":
         _check_manual_medication_actions(original["body"], component["body"], module_id)
+        if (entry.get("source_based_revision")
+                and _manual_source_revision_key(original["body"]) != _manual_source_revision_key(component["body"])):
+            raise ValueError("revision_manual_source_content_changed")
 
     candidate = deepcopy(draft)
     revised = next(row for row in candidate["sections"] if row["module_id"] == module_id)
@@ -285,6 +307,8 @@ def _candidate_review_issue(baseline, review, draft, origin):
     if failures:
         if any(row["reason"] == "objective_inclusion_not_verified" for row in failures):
             return "revision_objective_inclusion_not_verified"
+        if any(row["reason"] == "source_preservation_not_verified" for row in failures):
+            return "revision_source_preservation_not_verified"
         return "revision_semantic_validation_failed"
     reviewed = review["draft"]
     if not any(part["knowledge_id"] == origin["knowledge_id"]
@@ -310,7 +334,12 @@ def _candidate_review_issue(baseline, review, draft, origin):
         outcomes = {row.get("outcome") for row in after
                     if row.get("rendered_in") == origin["module_id"] and row.get("knowledge_id") == origin["knowledge_id"]
                     and row.get("outcome") != "not_applicable"}
-        if outcomes != {"supported_inclusion"}:
+        preserved_source = not outcomes and any(
+            check["module_id"] == origin["module_id"]
+            and origin["knowledge_id"] in check.get("source_preserved_direct_ids", [])
+            for check in review["semantic_validation"].get("sections", [])
+        )
+        if outcomes != {"supported_inclusion"} and not preserved_source:
             return "revision_objective_inclusion_not_verified"
 
     resolved = {"supported_inclusion", "not_applicable"}
@@ -361,6 +390,8 @@ def _apply_manual_validation(review, snapshot, origin):
     assessment = "revised_direct_assessments" if origin["method"] == "direct" else "rag_assessments"
     check.setdefault(assessment, {})[kid] = "not_run"
     check.get("verified_direct", {}).pop(kid, None)
+    if "source_preserved_direct_ids" in check:
+        check["source_preserved_direct_ids"] = [key for key in check["source_preserved_direct_ids"] if key != kid]
     check["invalid_objective_ids"] = [oid for oid in check.get("invalid_objective_ids", []) if oid not in edited_ids]
     for oid in edited_ids:
         check.get("objective_mentions", {}).pop(oid, None)
@@ -375,14 +406,16 @@ def _apply_manual_validation(review, snapshot, origin):
 
 def apply_education_revision(revision_state, target, *, binding, generator, context,
                              mode, semantic_llm, replacement_body=None, instruction=None,
-                             llm=None, plan=None, withheld_modules=(), prompt_variant="intent"):
+                             llm=None, plan=None, withheld_modules=(), prompt_variant="intent", trace=None):
     """Review and stage the next version. On rejection C keeps its current version.
 
     Pass a generator with the current server permission checks and a freshly
     rebuilt context from those checks. binding, plan and withheld_modules are
     server-derived; prior validation claims are never accepted from the caller.
     """
-    def rejected(reason):
+    def rejected(reason, stage="pipeline_input"):
+        if trace is not None:
+            trace.fail(reason, stage)
         return {"status": "rejected", "reason": reason,
                 "requires_clinician_review": True, "patient_release_enabled": False}
 
@@ -390,8 +423,9 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
         return rejected("invalid_revision_mode")
     manual = mode == "direct"
     try:
-        payload = verify_revision_state(revision_state, **binding)
-        origin = _target_origin(payload["edit_map"], target)
+        with measure(trace, "pipeline_input"):
+            payload = verify_revision_state(revision_state, **binding)
+            origin = _target_origin(payload["edit_map"], target)
     except ValueError as exc:
         return rejected(str(exc))
     except Exception:
@@ -399,63 +433,97 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
 
     try:
         baseline_draft = payload["draft"]
-        reviewer = EducationGuideReview(generator, semantic_llm=semantic_llm)
+        if trace is not None:
+            if semantic_llm is not None:
+                semantic_llm = RevisionModelMetrics(semantic_llm, trace, "reviewer_llm")
+            if llm is not None:
+                llm = RevisionModelMetrics(llm, trace, "generator_llm")
+        reviewer = EducationGuideReview(generator, semantic_llm=semantic_llm, revision_trace=trace)
         prediction = binding["normalized_inputs"]["prediction"]
         baseline_origins = _signed_direct_origins(baseline_draft)
         target_key = (origin["module_id"], origin["knowledge_id"])
         validate = reviewer.review_rules if manual else partial(reviewer.review, prediction=prediction)
-        baseline = validate(deepcopy(baseline_draft), context, direct_revision_origins=baseline_origins)
+
+        def review_at(stage, draft, origins):
+            diagnostics = []
+            extra = {"diagnostics": diagnostics} if trace is not None and not manual else {}
+            with measure(trace, stage):
+                result = validate(deepcopy(draft), context, direct_revision_origins=origins, **extra)
+            if trace is not None:
+                trace.record_review(stage, result, diagnostics)
+            return result
+
+        baseline = review_at("baseline_reviewer", baseline_draft, baseline_origins)
         if not _rule_passed(baseline):
-            return rejected("revision_baseline_rules_or_evidence_failed")
+            return rejected("revision_baseline_rules_or_evidence_failed", "baseline_rules")
         if manual and not _same_json(baseline.get("draft"), baseline_draft):
-            return rejected("revision_baseline_rules_or_evidence_failed")
+            return rejected("revision_baseline_rules_or_evidence_failed", "baseline_rules")
         if not manual and (not _same_json(baseline.get("draft"), baseline_draft)
                            or not _has_target_support(baseline, origin, revised_direct=target_key in baseline_origins)):
-            return rejected("revision_baseline_semantic_validation_failed")
+            failures = baseline.get("revised_direct_failures", [])
+            stage = "baseline_objectives" if any(
+                row["reason"] in ("objective_inclusion_not_verified", "source_preservation_not_verified")
+                for row in failures
+            ) else "baseline_semantic"
+            return rejected("revision_baseline_semantic_validation_failed", stage)
     except Exception:
-        return rejected("revision_baseline_review_failed")
+        return rejected("revision_baseline_review_failed", "baseline_reviewer")
 
     try:
-        candidate = _build_candidate(baseline_draft, origin, generator, context, mode=mode,
-                                     replacement_body=replacement_body, instruction=instruction, llm=llm,
-                                     prompt_variant=prompt_variant)["draft"]
+        with measure(trace, "candidate_build"):
+            candidate = _build_candidate(baseline_draft, origin, generator, context, mode=mode,
+                                         replacement_body=replacement_body, instruction=instruction, llm=llm,
+                                         prompt_variant=prompt_variant)["draft"]
     except ValueError as exc:
-        return rejected(str(exc))
+        return rejected(str(exc), "candidate_build")
     except Exception:
-        return rejected("revision_candidate_failed")
+        return rejected("revision_candidate_failed", "candidate_build")
 
+    stage = "candidate_reviewer"
     try:
         candidate_origins = dict(baseline_origins)
         if origin["method"] == "direct":
             candidate_origins[target_key] = DIRECT_REVISION_ORIGINS[mode]
-        review = validate(deepcopy(candidate), context, direct_revision_origins=candidate_origins)
+        review = review_at(stage, candidate, candidate_origins)
+        stage = "adoption_checks"
         if manual:
-            if not _rule_passed(review):
-                return rejected("revision_rule_validation_failed")
-            if (not _same_json(review["draft"], candidate)
-                    or not _same_json(review.get("confirmed_clinical_plan", candidate["confirmed_clinical_plan"]),
-                                      candidate["confirmed_clinical_plan"])):
-                return rejected("revision_review_changed_draft")
-            _apply_manual_validation(review, payload.get("validation_snapshot", {}), origin)
+            with measure(trace, stage):
+                if not _rule_passed(review):
+                    return rejected("revision_rule_validation_failed", "candidate_rules")
+                if (not _same_json(review["draft"], candidate)
+                        or not _same_json(review.get("confirmed_clinical_plan", candidate["confirmed_clinical_plan"]),
+                                          candidate["confirmed_clinical_plan"])):
+                    return rejected("revision_review_changed_draft", stage)
+                _apply_manual_validation(review, payload.get("validation_snapshot", {}), origin)
         else:
-            if reason := _candidate_review_issue(baseline, review, candidate, origin):
-                return rejected(reason)
+            with measure(trace, stage):
+                reason = _candidate_review_issue(baseline, review, candidate, origin)
+            if reason:
+                if "objective" in reason or "source_preservation" in reason:
+                    stage = "candidate_objectives"
+                elif "semantic" in reason or reason == "revision_target_removed":
+                    stage = "candidate_semantic"
+                elif "rule_validation" in reason:
+                    stage = "candidate_rules"
+                return rejected(reason, stage)
             review["validation_scope"] = "rules_semantic_objectives"
 
-        withheld = list(withheld_modules)
-        report = {"status": review["status"], "subject_id": payload["subject_id"], "hadm_id": payload["hadm_id"],
-                  "validation": review, "withheld_modules": withheld, "plan": plan,
-                  "education_categories": organize_categories(generator.catalog, context, review["draft"], withheld)}
-        response = build_education_response(report, subject_id=payload["subject_id"], hadm_id=payload["hadm_id"])
-        response["composed_guide"], edit_map = compose_education_guide_with_edit_map(
-            response, review=review, prior_edit_map=payload["edit_map"] if manual else None)
-        if not any(row["editable"] and row["origins"] == [origin] for row in edit_map["lines"]):
-            return rejected("revision_target_not_independently_displayed")
-        version = payload["base_version"] + 1
-        state = issue_revision_state(review["draft"], edit_map, **dict(binding, base_version=version),
-                                     validation_snapshot=revision_validation_snapshot(review))
-        return {"status": "accepted", "base_version": payload["base_version"], "version": version,
-                "guide_content": response, "revision_state": state,
-                "requires_clinician_review": True, "patient_release_enabled": False}
+        stage = "response_build"
+        with measure(trace, stage):
+            withheld = list(withheld_modules)
+            report = {"status": review["status"], "subject_id": payload["subject_id"], "hadm_id": payload["hadm_id"],
+                      "validation": review, "withheld_modules": withheld, "plan": plan,
+                      "education_categories": organize_categories(generator.catalog, context, review["draft"], withheld)}
+            response = build_education_response(report, subject_id=payload["subject_id"], hadm_id=payload["hadm_id"])
+            response["composed_guide"], edit_map = compose_education_guide_with_edit_map(
+                response, review=review, prior_edit_map=payload["edit_map"] if manual else None)
+            if not any(row["editable"] and row["origins"] == [origin] for row in edit_map["lines"]):
+                return rejected("revision_target_not_independently_displayed", stage)
+            version = payload["base_version"] + 1
+            state = issue_revision_state(review["draft"], edit_map, **dict(binding, base_version=version),
+                                         validation_snapshot=revision_validation_snapshot(review))
+            return {"status": "accepted", "base_version": payload["base_version"], "version": version,
+                    "guide_content": response, "revision_state": state,
+                    "requires_clinician_review": True, "patient_release_enabled": False}
     except Exception:
-        return rejected("revision_review_or_response_failed")
+        return rejected("revision_review_or_response_failed", stage)

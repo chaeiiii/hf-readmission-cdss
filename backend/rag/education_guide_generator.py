@@ -24,6 +24,18 @@ APPOINTMENT_SLOT = "confirmed_followup_appointments"
 TEST_SLOT = "confirmed_followup_tests"
 CODE_ONLY_MODULES = {"EDU_02b", "EDU_08a"}
 DIRECT_REVISION_ORIGINS = {"ai": "ai_revision", "direct": "manual_revision"}
+_PROTECTED_EDUCATION_CONTENT = re.compile(
+    r"\b119\b|응급실|구급차|응급\s*(?:처치|상황|대응)|(?:흉통|가슴\s*통증).{0,18}(?:지속|심하)|의식을?\s*잃"
+    r"|(?:즉시|즉각|지체\s*없이|바로).{0,20}(?:전화|연락|호출|신고|방문|진료|이동|상의|상담|가세요|받으세요)"
+    r"|\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}:\d{2}|\d+(?:[.,]\d+)?\s*(?:mg|kg|g|ml|l|밀리그램|킬로그램|밀리리터|리터|시간|분|회|정|일|주|개월|월|시)(?![a-z])",
+    re.IGNORECASE,
+)
+
+
+def _protected_education_content(module_id, text):
+    return module_id == "EDU_04c" or bool(_PROTECTED_EDUCATION_CONTENT.search(text))
+
+
 MEDICATION_CHANGE = re.compile(
     r"(?:약(?:들)?(?:으로|로|[은는을를])?\s*(?:늘리|줄이|바꾸)세요|"
     r"(?:추가\s*복용|복용\s*(?:시작|중단|재개)|증량|감량)\s*(?:하세요|하십시오|해 주세요))"
@@ -852,6 +864,11 @@ class EducationGuideGenerator:
                     continue
                 entry = {"record": record, "medications": drugs, "tests": tests,
                          "source": source, "medication_scoped": medication_scoped, "required": kid in required,
+                         "source_based_revision": (record["method"] == "direct" and not definitions
+                                                   and not any(row.get("rendered_in") == mid
+                                                               and row.get("knowledge_id") == kid for row in report)
+                                                   and bool(record["sources"] and source.strip())
+                                                   and not _protected_education_content(mid, record["text"])),
                          "prescribed_names": prescribed_names,
                          "medication_display_names": {name: display_names[name] for name in drugs if name in display_names}}
                 if record["method"] == "direct" and drugs:
@@ -864,6 +881,8 @@ class EducationGuideGenerator:
                         scoped_text = _normalize_revision_medication_class(record["text"], entry)
                         if scoped_text != record["text"]:
                             entry["source"] = _mask_medications(scoped_text, drugs, medications)
+                if entry["source_based_revision"]:
+                    entry["source_applicability"] = self.catalog.knowledge[kid]["applicability"]
                 blueprints[mid].append(entry)
         return blueprints, exclusions
 

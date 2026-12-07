@@ -2,6 +2,8 @@
 """HeartLink B API for internal synthetic patient education."""
 
 from hmac import compare_digest
+import json
+import re
 import logging
 import os
 from pathlib import Path
@@ -28,10 +30,13 @@ from backend.rag.education_revision import _target_origin, apply_education_revis
 from backend.rag.education_revision_state import (
     SECRET_ENV, issue_revision_state, revision_validation_snapshot, verify_revision_state,
 )
+from backend.rag.education_revision_diagnostics import RevisionDiagnostics
 from backend.rag.llm_client import OllamaClient
 
 
 logger = logging.getLogger(__name__)
+revision_logger = logging.getLogger("uvicorn.error.heartlink.revision")
+_REVISION_PATH = re.compile(r"/patient-education/([^/]+)/revisions/?")
 
 PERMISSION_PATH = Path(
     os.environ.get(
@@ -66,16 +71,40 @@ app = FastAPI(
 
 @app.middleware("http")
 async def restrict_client_ip(request: Request, call_next):
+    path = _REVISION_PATH.fullmatch(request.url.path) if request.method == "POST" else None
+    trace = None
+    if path:
+        correlation = request.headers.get("X-Request-ID")
+        if correlation in (request.headers.get("Authorization", "").partition(" ")[2],
+                           os.environ.get(C_TOKEN_ENV), os.environ.get(SECRET_ENV)):
+            correlation = None
+        trace = RevisionDiagnostics(correlation)
+    if trace:
+        trace.capture(path.group(1))
+        request.state.revision_diagnostics = trace
+
     client_ip = request.client.host if request.client else None
-
     if client_ip not in ALLOWED_CLIENT_IPS:
-        logger.warning("Blocked API access from %s", client_ip)
-        return JSONResponse(
-            status_code=403,
-            content={"detail": "Access denied"},
-        )
+        if trace:
+            trace.fail("access_denied", "access_control")
+        else:
+            logger.warning("Blocked API access from %s", client_ip)
+        response = JSONResponse(status_code=403, content={"detail": "Access denied"})
+    elif trace:
+        try:
+            response = await call_next(request)
+        except Exception:
+            trace.fail("education_revision_failed", "api_execution")
+            response = _revision_failure(500, "education_revision_failed")
+    else:
+        return await call_next(request)
 
-    return await call_next(request)
+    if trace:
+        if response.status_code == 422:
+            trace.fail("invalid_request_body", "input_validation")
+        response.headers["X-Request-ID"] = trace.request_id
+        revision_logger.info("%s", json.dumps(trace.event(response.status_code), ensure_ascii=True))
+    return response
 
 
 def check_configuration():
@@ -226,65 +255,91 @@ def generate_patient_education(payload: dict, request: Request):
 
 @app.post("/patient-education/{guide_id}/revisions")
 def revise_patient_education(guide_id: str, payload: dict, request: Request):
-    token = _revision_credentials()
-    if token is None:
-        return _revision_failure(503, "revision_disabled")
-    if not _authorized_c(request, token):
-        return _revision_failure(401, "revision_authentication_failed", headers={"WWW-Authenticate": "Bearer"})
-    if (not guide_id.strip()
-            or payload.keys() != {"base_version", "generation_request", "revision_state", "target", "edit"}
-            or type(payload["base_version"]) is not int or payload["base_version"] < INITIAL_VERSION):
-        return _revision_failure(422, "invalid_revision_request")
+    trace = getattr(request.state, "revision_diagnostics", None) or RevisionDiagnostics()
+    trace.capture(guide_id, payload)
 
-    edit = payload["edit"]
-    mode = edit.get("mode") if isinstance(edit, dict) else None
-    field = {"direct": "replacement_body", "ai": "instruction"}.get(mode) if isinstance(mode, str) else None
-    if field is None or edit.keys() != {"mode", field} or not isinstance(edit[field], str) or not edit[field].strip():
-        return _revision_failure(422, "invalid_revision_edit")
-    try:
-        inputs = adapt_education_input(adapt_s5_payload(payload["generation_request"]))
-    except ValueError:
-        return _revision_failure(422, "invalid_generation_request")
+    def fail(status, reason, stage, **kwargs):
+        trace.fail(reason, stage)
+        return _revision_failure(status, reason, **kwargs)
+
+    with trace.measure("authentication"):
+        token = _revision_credentials()
+        if token is None:
+            return fail(503, "revision_disabled", "authentication")
+        if not _authorized_c(request, token):
+            return fail(401, "revision_authentication_failed", "authentication",
+                        headers={"WWW-Authenticate": "Bearer"})
+
+    with trace.measure("input_validation"):
+        if (not guide_id.strip()
+                or payload.keys() != {"base_version", "generation_request", "revision_state", "target", "edit"}
+                or type(payload["base_version"]) is not int or payload["base_version"] < INITIAL_VERSION):
+            return fail(422, "invalid_revision_request", "input_validation")
+
+        edit = payload["edit"]
+        mode = edit.get("mode") if isinstance(edit, dict) else None
+        field = {"direct": "replacement_body", "ai": "instruction"}.get(mode) if isinstance(mode, str) else None
+        if field is None or edit.keys() != {"mode", field} or not isinstance(edit[field], str) or not edit[field].strip():
+            return fail(422, "invalid_revision_edit", "input_validation")
+        try:
+            inputs = adapt_education_input(adapt_s5_payload(payload["generation_request"]))
+        except ValueError:
+            return fail(422, "invalid_generation_request", "input_validation")
 
     if not GENERATION_LOCK.acquire(blocking=False):
-        return _revision_failure(503, "education_generation_busy", headers={"Retry-After": "30"})
+        return fail(503, "education_generation_busy", "generation_lock", headers={"Retry-After": "30"})
+    stage = "configuration"
     try:
-        permissions = check_configuration()
+        with trace.measure(stage):
+            permissions = check_configuration()
         version = payload["base_version"]
         state = payload["revision_state"]
         binding = _revision_binding(inputs, permissions.artifacts, version, guide_id)
         initial_state_id = request.headers.get("X-HeartLink-Initial-State-Id")
-        try:
-            if initial_state_id is not None and version != INITIAL_VERSION:
-                return _revision_failure(409, "invalid_initial_revision_binding")
-            expected = binding if initial_state_id is None else dict(binding, guide_id=None)
-            baseline = verify_revision_state(state, **expected)
-            if initial_state_id is not None and baseline["state_id"] != initial_state_id:
-                return _revision_failure(409, "initial_revision_state_id_mismatch")
-            _target_origin(baseline["edit_map"], payload["target"])
-            if initial_state_id is not None:
-                # Authenticated C attests that it owns this initial state for this guide.
-                state = issue_revision_state(baseline["draft"], baseline["edit_map"], **binding,
-                                             validation_snapshot=baseline.get("validation_snapshot"))
-        except ValueError as exc:
-            return _revision_failure(409, str(exc))
+        stage = "signature_validation"
+        with trace.measure(stage):
+            try:
+                if initial_state_id is not None and version != INITIAL_VERSION:
+                    return fail(409, "invalid_initial_revision_binding", stage)
+                expected = binding if initial_state_id is None else dict(binding, guide_id=None)
+                baseline = verify_revision_state(state, **expected)
+                if initial_state_id is not None and baseline["state_id"] != initial_state_id:
+                    return fail(409, "initial_revision_state_id_mismatch", stage)
+            except ValueError as exc:
+                return fail(409, str(exc), stage)
+        stage = "target_validation"
+        with trace.measure(stage):
+            try:
+                _target_origin(baseline["edit_map"], payload["target"])
+                if initial_state_id is not None:
+                    # C attests that it owns this initial state for this guide.
+                    state = issue_revision_state(baseline["draft"], baseline["edit_map"], **binding,
+                                                 validation_snapshot=baseline.get("validation_snapshot"))
+            except ValueError as exc:
+                return fail(409, str(exc), stage)
 
-        prepared = prepare_education_inputs(*inputs, modules=DEFAULT_MODULES, chunks_path=BGE_INPUT,
-                                            index=BGE_INTERNAL_OUTPUT, permission_path=PERMISSION_PATH, device=DEVICE)
-        fresh = prepared["permissions"]
-        if fresh.scope != permissions.scope or fresh.artifacts != permissions.artifacts:
-            return _revision_failure(409, "revision_artifact_or_scope_changed")
-        llm = OllamaClient(model=MODEL) if mode == "ai" else None
-        result = apply_education_revision(
-            state, payload["target"], binding=binding, generator=ExperimentGenerator(prepared["builder"], None),
-            context=prepared["ready"], plan=prepared["plan"], withheld_modules=prepared["withheld"],
-            semantic_llm=llm, llm=llm, **edit,
-        )
+        stage = "preparation_and_retrieval"
+        with trace.measure(stage):
+            prepared = prepare_education_inputs(*inputs, modules=DEFAULT_MODULES, chunks_path=BGE_INPUT,
+                                                index=BGE_INTERNAL_OUTPUT, permission_path=PERMISSION_PATH,
+                                                device=DEVICE)
+            fresh = prepared["permissions"]
+            if fresh.scope != permissions.scope or fresh.artifacts != permissions.artifacts:
+                return fail(409, "revision_artifact_or_scope_changed", stage)
+        stage = "revision_pipeline"
+        with trace.measure(stage):
+            llm = OllamaClient(model=MODEL) if mode == "ai" else None
+            result = apply_education_revision(
+                state, payload["target"], binding=binding, generator=ExperimentGenerator(prepared["builder"], None),
+                context=prepared["ready"], plan=prepared["plan"], withheld_modules=prepared["withheld"],
+                semantic_llm=llm, llm=llm, trace=trace, **edit,
+            )
         if result["status"] != "accepted":
-            return _revision_failure(409, result["reason"])
-        return JSONResponse(content={**result, "validation": result["guide_content"]["validation"]}, headers=NO_STORE)
+            return fail(409, result["reason"], stage)
+        stage = "api_response"
+        with trace.measure(stage):
+            return JSONResponse(content={**result, "validation": result["guide_content"]["validation"]}, headers=NO_STORE)
     except Exception:
-        logger.exception("Patient education revision failed")
-        return _revision_failure(500, "education_revision_failed")
+        return fail(500, "education_revision_failed", stage)
     finally:
         GENERATION_LOCK.release()

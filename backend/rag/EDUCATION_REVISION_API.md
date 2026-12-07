@@ -79,3 +79,12 @@ A direct edit also screens newly added or changed sentences for medication direc
 | 422 | Invalid request shape, edit or generation input. |
 | 503 | Revisions disabled or busy. Busy responses include Retry-After. |
 | 500 | Server could not prepare the revision. |
+
+
+## Revision diagnostics
+
+C may send a UUID in X-Request-ID. B records it as correlation_id and emits its own unique request_id in the response X-Request-ID header. C can keep both IDs with the HTTP status and its own elapsed time. The request and response JSON formats remain the same.
+
+Search B's INFO logs for event education_revision from uvicorn.error.heartlink.revision and filter by either ID. Documented guide IDs are recorded directly. Other guide identifiers appear as a short SHA-256 fingerprint. The event contains a fixed rejection code, failure stage, and UTC start and end timestamps. It omits education and patient text, credentials, and signed state.
+
+Stage timings use a monotonic clock. Missing stages did not execute. Timings for nested stages overlap and should not be summed. The LLM counters count each attempted model call. The baseline_reviewer and candidate_reviewer counters measure reviewer invocations, including rule-only runs whose LLM count is zero.

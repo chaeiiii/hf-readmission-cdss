@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from education_guide_composition import compose_education_guide_with_edit_map
 from education_guide_review import EducationGuideReview
 from education_revision import apply_education_revision, build_revision_candidate
+from education_revision_diagnostics import RevisionDiagnostics
 from education_revision_state import SECRET_ENV, issue_revision_state, revision_validation_snapshot, verify_revision_state
 import test_education_guide_generator as fixtures
 
@@ -191,7 +192,7 @@ class EducationRevisionTests(unittest.TestCase):
                 self.revise(mode="ai", instruction="Rewrite.")
 
 
-    def apply(self, *, ai=False, semantic=None):
+    def apply(self, *, ai=False, semantic=None, trace=None):
         candidate_body = "You might feel dizzy while taking this medicine."
         if semantic is None:
             semantic = Mock()
@@ -206,7 +207,7 @@ class EducationRevisionTests(unittest.TestCase):
             "mode": "direct", "replacement_body": candidate_body,
         }
         return apply_education_revision(self.state, self.target, binding=self.binding, generator=self.generator,
-                                        context=self.context, semantic_llm=semantic, llm=self.llm, **edit)
+                                        context=self.context, semantic_llm=semantic, llm=self.llm, trace=trace, **edit)
 
     def test_apply_rebuilds_response_and_signs_next_version(self):
         before = deepcopy(self.state)
@@ -227,6 +228,57 @@ class EducationRevisionTests(unittest.TestCase):
         self.assertEqual(state["draft"]["sections"][0]["components"][1]["body"],
                          "You might feel dizzy while taking this medicine.")
         self.assertEqual(state["draft"]["sections"][0]["components"][0], self.draft["sections"][0]["components"][0])
+
+    def test_diagnostics_counts_real_model_calls_and_skipped_stages(self):
+        trace = RevisionDiagnostics()
+        result = self.apply(ai=True, trace=trace)
+        self.assertEqual(result["status"], "accepted", result)
+        event = trace.event(200)
+        self.assertEqual((event["generator_llm_calls"], event["reviewer_llm_calls"], event["llm_calls"]), (1, 2, 3))
+        for stage in ("baseline_reviewer", "candidate_reviewer", "rule_validation", "objective_validation"):
+            self.assertGreaterEqual(event["stages"][stage]["elapsed_ms"], 0)
+            self.assertGreater(event["stages"][stage]["calls"], 0)
+
+        trace = RevisionDiagnostics()
+        existing = self.draft["sections"][0]["components"][1]["body"]
+        self.llm.generate.return_value = json.dumps({"body": existing})
+        semantic = self.direct_semantic()
+        result = apply_education_revision(
+            self.state, self.target, binding=self.binding, generator=self.generator, context=self.context,
+            mode="ai", instruction="Rewrite.", llm=self.llm, semantic_llm=semantic, trace=trace,
+        )
+        self.assertEqual(result["reason"], "revision_unchanged")
+        event = trace.event(409)
+        self.assertEqual(event["failure_stage"], "candidate_build")
+        self.assertEqual((event["generator_llm_calls"], event["reviewer_llm_calls"]), (1, 1))
+        self.assertNotIn("candidate_reviewer", event["stages"])
+
+        trace = RevisionDiagnostics()
+        self.assertEqual(self.apply(trace=trace)["status"], "accepted")
+        event = trace.event(200)
+        self.assertEqual(event["llm_calls"], 0)
+        self.assertNotIn("semantic_validation", event["stages"])
+        self.assertEqual(event["stages"]["rule_validation"]["calls"], 2)
+
+    def test_objective_quote_diagnostic_logs_code_without_returned_value(self):
+        trace = RevisionDiagnostics()
+        revised = "This medicine helps slow a fast heartbeat."
+        self.llm.generate.return_value = json.dumps({"body": revised})
+        semantic = self.direct_semantic(revised=revised)
+        baseline, candidate = list(semantic.generate.side_effect)
+        invalid = json.loads(candidate)
+        invalid["objective_mentions"]["EDU_02c.KN_001"] = {"private": "PRIVATE_RETURNED_VALUE"}
+        semantic.generate.side_effect = [baseline, json.dumps(invalid)]
+        result = apply_education_revision(
+            self.state, self.direct_target, binding=self.binding, generator=self.generator, context=self.context,
+            mode="ai", instruction="Rewrite.", llm=self.llm, semantic_llm=semantic, trace=trace,
+        )
+        self.assertEqual(result["reason"], "revision_objective_inclusion_not_verified")
+        event = trace.event(409)
+        self.assertEqual(event["failure_stage"], "candidate_objectives")
+        self.assertEqual(event["review_details"]["candidate_reviewer"]["diagnostic_codes"],
+                         ["invalid_objective_quote"])
+        self.assertNotIn("PRIVATE_RETURNED_VALUE", json.dumps(event))
 
     def test_apply_checks_current_permission_before_any_llm(self):
         semantic = Mock()
@@ -279,8 +331,14 @@ class EducationRevisionTests(unittest.TestCase):
 
             with self.subTest(case=case), patch.object(EducationGuideReview, "review", autospec=True,
                                                       side_effect=review_call):
-                result = self.apply(ai=True)
+                trace = RevisionDiagnostics()
+                result = self.apply(ai=True, trace=trace)
                 self.assertEqual(len(calls), 2)
+                expected_stage = {"meaning": "candidate_semantic", "required": "candidate_objectives",
+                                  "optional": "candidate_objectives"}.get(case)
+                if expected_stage:
+                    self.assertEqual(trace.event(409)["failure_stage"], expected_stage)
+                    self.assertEqual(trace.event(409)["reason"], reason)
                 self.assertEqual(result["status"], "rejected")
                 self.assertEqual(result["reason"], reason)
                 self.assertNotIn("revision_state", result)
@@ -686,3 +744,128 @@ class DirectTestRevisionTests(unittest.TestCase):
                       {row["code"] for row in reviewed["rule_validation"]["issues"]})
         self.writer.generate.assert_not_called()
         self.semantic.generate.assert_not_called()
+
+
+class SourceBasedDirectRevisionTests(unittest.TestCase):
+    sources = {
+        "EDU_01a": ("KN_001", "심부전은 심장 기능과 관련된 상태입니다."),
+        "EDU_03a": ("KN_015", "같은 조건에서 체중을 확인하세요."),
+        "EDU_05a": ("KN_039", "짜게 먹으면 몸에 수분이 쌓일 수 있습니다."),
+        "EDU_09b": ("KN_023", "콩팥 상태를 고려해 식사 지침을 확인하세요."),
+        "EDU_04b": ("KN_021", "가슴 통증이 지속되면 즉시 응급실로 가세요."),
+    }
+
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {SECRET_ENV: "source revision test key"}))
+        fixture = fixtures.EducationGuideGeneratorTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.catalog["modules"] = []
+        fixture.catalog["knowledge_items"] = []
+        for mid, (kid, text) in self.sources.items():
+            module = fixtures.module(mid)
+            module["parent_education_ids"] = [mid[:6]]
+            row = dict(fixtures.knowledge("KN_001", mid), id=kid,
+                       candidate_patient_education_text=text, deduplication={"canonical_render_key": kid})
+            if mid == "EDU_09b":
+                row["applicability"]["all_of"].append("confirmed_ckd")
+            fixture.catalog["modules"].append(module)
+            fixture.catalog["knowledge_items"].append(row)
+        fixture.catalog["education_objective_policy"] = {"confirmed_instructions": {
+            "assembly": "independent_of_evidence", "data_keys": [],
+        }}
+        fixture.write_catalog()
+        plan = {"status": "synthetic_approved", "runtime_use_enabled": True,
+                "direct_lookup_enabled": True, "rag_search_enabled": False,
+                "selected": [fixtures.selected(mid, [kid]) for mid, (kid, _) in self.sources.items()]}
+        self.context = fixtures.EducationContextBuilder(fixture.path).build(
+            plan, {"confirmed_heart_failure": True, "confirmed_ckd": True,
+                   "confirmed_ckd_education_need": True, "confirmed_worsening_response_plan": True}, {},
+        )
+        self.generator = fixtures.EducationGuideGenerator(fixture.path, llm=fixture.llm)
+        self.review = EducationGuideReview(self.generator).generate(self.context)
+        fixture.llm.generate.assert_not_called()
+        self.draft = self.review["draft"]
+        self.assertEqual(self.review["rule_validation"]["status"], "checks_passed", self.review["rule_validation"])
+        self.response = {
+            "validation": self.review, "confirmed_clinical_plan": {"followup_tests": [{"code": "bun", "scheduled_date": "2030-01-05"}]},
+            "education_categories": {section["module_id"][:6]: {"sections": [section]}
+                                     for section in self.draft["sections"]},
+        }
+        _, self.map = compose_education_guide_with_edit_map(self.response, review=self.review)
+        encounter = {"subject_id": "SYN", "hadm_id": "ADM"}
+        self.binding = {**encounter, "guide_id": "GUIDE", "base_version": 1,
+                        "normalized_inputs": {key: encounter for key in ("patient", "prediction", "discharge")},
+                        "artifact_hashes": {"catalog_sha256": "a" * 64, "chunks_sha256": "b" * 64}}
+        self.state = issue_revision_state(self.draft, self.map, **self.binding)
+        self.writer, self.semantic = Mock(), Mock()
+
+    def line(self, mid, edit_map=None):
+        return next(row for row in (self.map if edit_map is None else edit_map)["lines"]
+                    if any(origin.get("module_id") == mid for origin in row["origins"]))
+
+    def apply(self, mid, **edit):
+        target = EducationRevisionTests.coordinates(self.line(mid))
+        return apply_education_revision(self.state, target, binding=self.binding, generator=self.generator,
+                                        context=self.context, llm=self.writer, semantic_llm=self.semantic, **edit)
+
+    def test_new_map_opens_verified_legacy_education_and_keeps_protected_lines_locked(self):
+        legacy = deepcopy(self.review)
+        for row in legacy["semantic_validation"]["sections"]:
+            row.pop("source_based_direct_ids", None)
+        _, old = compose_education_guide_with_edit_map(self.response, review=legacy)
+        for mid in ("EDU_01a", "EDU_03a", "EDU_05a", "EDU_09b"):
+            with self.subTest(module=mid):
+                self.assertEqual(self.line(mid, old)["reason"], "direct_revision_not_verified")
+                self.assertTrue(self.line(mid)["editable"])
+        self.assertEqual(self.line("EDU_04b")["reason"], "protected_education_content")
+        self.assertTrue(any(row["reason"] == "confirmed_clinical_information" for row in self.map["lines"]))
+        denied = self.apply("EDU_04b", mode="ai", instruction="Simplify.")
+        self.assertEqual(denied["reason"], "revision_target_locked")
+        self.writer.generate.assert_not_called()
+        self.semantic.generate.assert_not_called()
+
+    def test_manual_legacy_rephrasing_does_not_claim_preservation(self):
+        result = self.apply("EDU_03a", mode="direct", replacement_body="같은 조건에서 체중을 확인해 주세요.")
+        self.assertEqual(result["status"], "accepted", result)
+        validation = result["guide_content"]["validation"]
+        self.assertEqual(validation["validation_scope"], "rules_only")
+        self.assertEqual(validation["pending_manual_components"][0]["objective_status"], "inclusion_not_verified")
+        self.assertEqual(result["revision_state"]["payload"]["draft"]["objective_validation"], [])
+        for mid, wording in (("EDU_01a", "심부전은 심장 기능과 관련된 상태예요."),
+                             ("EDU_09b", "콩팥 상태를 고려해 식사 지침을 확인해 주세요.")):
+            edited = self.apply(mid, mode="direct", replacement_body=wording)
+            self.assertEqual(edited["status"], "accepted", edited)
+        for replacement in ("체중을 확인해 주세요.", "같은 조건에서 체중을 확인하세요. 다른 치료가 필요합니다."):
+            rejected = self.apply("EDU_03a", mode="direct", replacement_body=replacement)
+            self.assertEqual(rejected["reason"], "revision_manual_source_content_changed")
+            self.assertNotIn("revision_state", rejected)
+        self.writer.generate.assert_not_called()
+        self.semantic.generate.assert_not_called()
+
+    def test_ai_rephrasing_requires_source_preservation_as_well_as_support(self):
+        mid, kid = "EDU_05a", "KN_039"
+        candidate = "짜게 먹으면 몸에 물이 쌓일 수 있습니다."
+        for body, verdict, preservation, expected in (
+            (candidate, "supported", "preserved", "accepted"),
+            ("짜게 먹는 습관을 살펴보세요.", "supported", "not_preserved", "revision_source_preservation_not_verified"),
+            (candidate, "supported", None, "revision_source_preservation_not_verified"),
+            (candidate + " 새로운 치료가 필요합니다.", "not_supported", "preserved",
+             "revision_semantic_validation_failed"),
+        ):
+            with self.subTest(verdict=verdict, preservation=preservation):
+                self.writer.generate.return_value = json.dumps({"body": body})
+                self.semantic.generate.reset_mock()
+                payload = {"verdict": verdict, "supported_evidence_ids": [kid] if verdict == "supported" else []}
+                if preservation is not None:
+                    payload["direct_source_preservation"] = {kid: preservation}
+                self.semantic.generate.return_value = json.dumps(payload)
+                result = self.apply(mid, mode="ai", instruction="Explain more simply.")
+                self.semantic.generate.assert_called_once()
+                self.assertIn("original_education", self.semantic.generate.call_args.args[0])
+                if expected == "accepted":
+                    self.assertEqual(result["status"], expected, result)
+                    self.assertEqual(result["revision_state"]["payload"]["draft"]["objective_validation"], [])
+                else:
+                    self.assertEqual(result["reason"], expected)
+                    self.assertNotIn("revision_state", result)

@@ -11,6 +11,7 @@ if __package__:
         DIRECT_REVISION_ORIGINS, PROHIBITED_INSTRUCTION, _Blocked, _test_binding_matches, _unique_json_object,
     )
     from .education_planner import SHAP_TEST_CODES, _risk_policy, _shap_concept
+    from .education_revision_diagnostics import measure
     from .education_evidence_planner import TEST_PURPOSES
     from .evaluate_rag_grounding import VERDICTS, make_prompt
     from .guide_orchestrator import repair_draft, target_warnings
@@ -21,6 +22,7 @@ else:
         DIRECT_REVISION_ORIGINS, PROHIBITED_INSTRUCTION, _Blocked, _test_binding_matches, _unique_json_object,
     )
     from education_planner import SHAP_TEST_CODES, _risk_policy, _shap_concept
+    from education_revision_diagnostics import measure
     from education_evidence_planner import TEST_PURPOSES
     from evaluate_rag_grounding import VERDICTS, make_prompt
     from guide_orchestrator import repair_draft, target_warnings
@@ -137,7 +139,8 @@ def _priority_education(draft, context, semantic_review, prediction, objectives=
 class EducationGuideReview:
     """Accept a generator plus optional, separately scoped semantic and repair clients."""
 
-    def __init__(self, generator, *, semantic_llm=None, repair_llm=None):
+    def __init__(self, generator, *, semantic_llm=None, repair_llm=None, revision_trace=None):
+        self.revision_trace = revision_trace
         self.generator = generator
         self.semantic_llm = semantic_llm
         self.repair_llm = repair_llm
@@ -395,6 +398,9 @@ class EducationGuideReview:
                       if part["method"] == "direct" and "body_origin" not in part}
             revised = {part["knowledge_id"] for part in section.get("components", []) if "body_origin" in part}
             ids = set(section["evidence_ids"]) - direct.keys()
+            scoped = {entry["record"]["knowledge_id"]: entry for entry in (blueprints or {}).get(mid, [])}
+            source_based = {kid for kid, entry in scoped.items() if entry.get("source_based_revision")}
+            source_revisions = revised & source_based
             assessment_ids = {"rag_assessments": ids - revised}
             if revised:
                 assessment_ids["revised_direct_assessments"] = revised
@@ -402,6 +408,8 @@ class EducationGuideReview:
             checks.append(check)
             if hybrid:
                 check.update(verified_direct=direct, rag_assessments={})
+                if source_based:
+                    check["source_based_direct_ids"] = sorted(source_based)
                 if not ids:
                     continue
             if self.semantic_llm is None:
@@ -409,12 +417,16 @@ class EducationGuideReview:
                 check.update({key: dict.fromkeys(keys, "not_run") for key, keys in assessment_ids.items()})
                 continue
 
-            scoped = {entry["record"]["knowledge_id"]: entry for entry in (blueprints or {}).get(mid, [])}
             evidence = [
                 {"id": item["knowledge_id"], "text": scoped.get(item["knowledge_id"], {}).get("source", item["text"]),
                  "support_scopes": item["generation_constraints"].get("source_support_scopes", [])}
                 for item in section["evidence"] if item["knowledge_id"] in ids
             ]
+            for item in evidence:
+                if item["id"] in source_revisions:
+                    entry = scoped[item["id"]]
+                    item["original_education"] = entry["record"]["text"]
+                    item["applicability"] = entry["source_applicability"]
             relevant = {row["objective_id"]: row for row in objectives
                         if row.get("rendered_in") == mid and row["knowledge_id"] in ids}
             bindings = {kid: {"medications": scoped[kid]["medications"], "tests": scoped[kid]["tests"]}
@@ -458,6 +470,14 @@ class EducationGuideReview:
                         + ", preserve the original educational meaning within each item's support scopes. "
                         "Reject omitted or changed clinical qualifiers, conditions, and cautions, "
                         "even when the remaining words are individually supported.\n"
+                    )
+                if source_revisions:
+                    prompt += (
+                        "\nFor the following Direct Lookup IDs, compare the revised body with original_education. "
+                        "Verify all core educational statements and qualifiers are retained, applicability and cautions "
+                        "are preserved, and no facts or advice are added beyond the scoped evidence. In the same JSON "
+                        'return "direct_source_preservation", mapping each listed ID to "preserved" or "not_preserved". '
+                        "If uncertain return not_preserved. Apply only to " + json.dumps(sorted(source_revisions)) + ".\n"
                     )
                 if any(row["knowledge_id"] in revised and row.get("confirmed_tests") for row in relevant.values()):
                     prompt += (
@@ -551,6 +571,12 @@ class EducationGuideReview:
                     diagnostics.append(detail)
                 continue
             check.update(verdict=verdict, supported_evidence_ids=[*direct, *supported_ids])
+            if source_revisions:
+                preservation = response.get("direct_source_preservation")
+                check["source_preserved_direct_ids"] = sorted(
+                    kid for kid in source_revisions & set(supported_ids)
+                    if isinstance(preservation, dict) and preservation.get(kid) == "preserved"
+                )
             if relevant and "objective_mentions" in response:
                 self._check_objective_mentions(check, response["objective_mentions"], relevant, texts, diagnostics)
         status = "assisted_support" if all(check["verdict"] == "supported" for check in checks) else "needs_review"
@@ -683,14 +709,16 @@ class EducationGuideReview:
         origins = {} if direct_revision_origins is None else direct_revision_origins
         result = self._review(draft, context, prediction, report, diagnostics, origins)
         if report:
-            result["objective_validation"] = self._objective_findings(
-                report, result["draft"] or (draft if isinstance(draft, dict) else None),
-                result["semantic_validation"], result["rule_validation"]["status"] == "checks_passed")
+            with measure(self.revision_trace, "objective_validation"):
+                result["objective_validation"] = self._objective_findings(
+                    report, result["draft"] or (draft if isinstance(draft, dict) else None),
+                    result["semantic_validation"], result["rule_validation"]["status"] == "checks_passed")
             if any(row["kind"] != "optional" and row["outcome"] not in {"not_applicable", "supported_inclusion"}
                    for row in result["objective_validation"]):
                 result["status"] = "clinician_confirmation_required"
         if origins and result["rule_validation"]["status"] == "checks_passed":
-            failures = self._direct_revision_failures(result, origins)
+            with measure(self.revision_trace, "objective_validation"):
+                failures = self._direct_revision_failures(result, origins)
             if failures:
                 result.update(draft=None, status="clinician_confirmation_required", revised_direct_failures=failures)
         if result["draft"] is not None and result["rule_validation"]["status"] == "checks_passed":
@@ -704,27 +732,34 @@ class EducationGuideReview:
         report = []
         result = self._review(draft, context, None, report, None, direct_revision_origins or {}, rules_only=True)
         if report:
-            result["objective_validation"] = self._objective_findings(
-                report, result["draft"], result["semantic_validation"],
-                result["rule_validation"]["status"] == "checks_passed")
+            with measure(self.revision_trace, "objective_validation"):
+                result["objective_validation"] = self._objective_findings(
+                    report, result["draft"], result["semantic_validation"],
+                    result["rule_validation"]["status"] == "checks_passed")
         return result
 
     @staticmethod
     def _direct_revision_failures(result, origins):
-        assessments = {row["module_id"]: row.get("revised_direct_assessments", {})
-                       for row in result["semantic_validation"]["sections"]}
+        assessments = {row["module_id"]: row for row in result["semantic_validation"]["sections"]}
         failures = []
         for module_id, kid in origins:
-            verdict = assessments.get(module_id, {}).get(kid, "not_run")
+            check = assessments.get(module_id, {})
+            verdict = check.get("revised_direct_assessments", {}).get(kid, "not_run")
             objectives = [row for row in result.get("objective_validation", [])
                           if row.get("rendered_in") == module_id and row.get("knowledge_id") == kid
                           and row["outcome"] != "not_applicable"]
             if verdict != "supported":
                 reason = "semantic_" + verdict
-            elif not objectives or any(row["outcome"] != "supported_inclusion" for row in objectives):
+            elif objectives:
+                if all(row["outcome"] == "supported_inclusion" for row in objectives):
+                    continue
                 reason = "objective_inclusion_not_verified"
+            elif kid in check.get("source_based_direct_ids", []):
+                if kid in check.get("source_preserved_direct_ids", []):
+                    continue
+                reason = "source_preservation_not_verified"
             else:
-                continue
+                reason = "objective_inclusion_not_verified"
             failures.append({"module_id": module_id, "knowledge_id": kid, "reason": reason})
         return failures
 
@@ -738,7 +773,8 @@ class EducationGuideReview:
         try:
             if isinstance(context, dict) and "confirmed_discharge_instructions" in context:
                 result["confirmed_clinical_plan"] = self.generator._clinical_plan(context)
-            prepared, clinical, _ = self.generator._prepare_generation(context, report)
+            with measure(self.revision_trace, "review_evidence_validation"):
+                prepared, clinical, _ = self.generator._prepare_generation(context, report)
             if "confirmed_clinical_plan" in result:
                 result["confirmed_clinical_plan"] = clinical
             if not isinstance(draft, dict) or draft.get("status") == "blocked":
@@ -760,7 +796,8 @@ class EducationGuideReview:
             blueprints, omitted = (self.generator._hybrid_sections(prepared, clinical, context, report)
                                    if hybrid else (None, None))
             args = (draft, prepared, clinical, global_constraints, facts)
-            issues, views = self._inspect(*args, blueprints, omitted) if hybrid else self._inspect(*args)
+            with measure(self.revision_trace, "rule_validation"):
+                issues, views = self._inspect(*args, blueprints, omitted) if hybrid else self._inspect(*args)
             result["rule_validation"]["issues"] = issues
             if issues:
                 if rules_only or hybrid or not all(issue["repairable"] for issue in issues):
@@ -772,7 +809,8 @@ class EducationGuideReview:
                 if self.repair_llm is not None and not self._verify_repair_proposal(draft, candidate, issues):
                     result["repair"]["reason"] = "repair_proposal_rejected"
                     return result
-                remaining, _ = self._inspect(candidate, prepared, clinical, global_constraints, facts)
+                with measure(self.revision_trace, "rule_validation"):
+                    remaining, _ = self._inspect(candidate, prepared, clinical, global_constraints, facts)
                 result["rule_validation"]["issues_after_repair"] = remaining
                 if remaining:
                     return result
@@ -787,7 +825,8 @@ class EducationGuideReview:
         if rules_only:
             result["draft"] = deepcopy(draft)
             return result
-        result["semantic_validation"] = self._semantic(draft, report, blueprints, diagnostics=diagnostics)
+        with measure(self.revision_trace, "semantic_validation"):
+            result["semantic_validation"] = self._semantic(draft, report, blueprints, diagnostics=diagnostics)
         result["semantic_validation"]["scope"] = "assistive evidence support review; clinician review required"
         missing = set()
         if hybrid:
