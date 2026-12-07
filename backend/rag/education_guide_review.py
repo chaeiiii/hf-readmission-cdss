@@ -472,12 +472,20 @@ class EducationGuideReview:
                         "even when the remaining words are individually supported.\n"
                     )
                 if source_revisions:
+                    source_ids = sorted(source_revisions)
+                    preservation_example = {"direct_source_preservation": dict.fromkeys(source_ids, "preserved")}
                     prompt += (
                         "\nFor the following Direct Lookup IDs, compare the revised body with original_education. "
                         "Verify all core educational statements and qualifiers are retained, applicability and cautions "
-                        "are preserved, and no facts or advice are added beyond the scoped evidence. In the same JSON "
-                        'return "direct_source_preservation", mapping each listed ID to "preserved" or "not_preserved". '
-                        "If uncertain return not_preserved. Apply only to " + json.dumps(sorted(source_revisions)) + ".\n"
+                        'are preserved, and no facts or advice are added beyond the scoped evidence. In the same JSON '
+                        'response, include "direct_source_preservation" as a JSON object, even for a single ID. '
+                        'Use exactly the listed knowledge IDs as keys and "preserved" or "not_preserved" as string '
+                        'values. Do not return a string, boolean, null, array, or empty object in place of the mapping. '
+                        'Choose each verdict independently of the evidence support verdict. If uncertain, use '
+                        '"not_preserved" for that ID. Apply only to ' + json.dumps(source_ids) + ".\n"
+                        "JSON field format example for these IDs (format only, not a verdict). "
+                        "Do not copy the example verdicts; assess each ID independently.\n"
+                        + json.dumps(preservation_example) + "\n"
                     )
                 if any(row["knowledge_id"] in revised and row.get("confirmed_tests") for row in relevant.values()):
                     prompt += (

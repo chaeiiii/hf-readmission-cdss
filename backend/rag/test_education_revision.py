@@ -847,10 +847,15 @@ class SourceBasedDirectRevisionTests(unittest.TestCase):
         mid, kid = "EDU_05a", "KN_039"
         candidate = "짜게 먹으면 몸에 물이 쌓일 수 있습니다."
         for body, verdict, preservation, expected in (
-            (candidate, "supported", "preserved", "accepted"),
-            ("짜게 먹는 습관을 살펴보세요.", "supported", "not_preserved", "revision_source_preservation_not_verified"),
+            (candidate, "supported", {kid: "preserved"}, "accepted"),
+            ("짜게 먹는 습관을 살펴보세요.", "supported", {kid: "not_preserved"}, "revision_source_preservation_not_verified"),
             (candidate, "supported", None, "revision_source_preservation_not_verified"),
-            (candidate + " 새로운 치료가 필요합니다.", "not_supported", "preserved",
+            (candidate, "supported", "preserved", "revision_source_preservation_not_verified"),
+            (candidate, "supported", True, "revision_source_preservation_not_verified"),
+            (candidate, "supported", ["preserved"], "revision_source_preservation_not_verified"),
+            (candidate, "supported", {}, "revision_source_preservation_not_verified"),
+            (candidate, "supported", {kid: True}, "revision_source_preservation_not_verified"),
+            (candidate + " 새로운 치료가 필요합니다.", "not_supported", {kid: "preserved"},
              "revision_semantic_validation_failed"),
         ):
             with self.subTest(verdict=verdict, preservation=preservation):
@@ -858,11 +863,15 @@ class SourceBasedDirectRevisionTests(unittest.TestCase):
                 self.semantic.generate.reset_mock()
                 payload = {"verdict": verdict, "supported_evidence_ids": [kid] if verdict == "supported" else []}
                 if preservation is not None:
-                    payload["direct_source_preservation"] = {kid: preservation}
+                    payload["direct_source_preservation"] = preservation
                 self.semantic.generate.return_value = json.dumps(payload)
                 result = self.apply(mid, mode="ai", instruction="Explain more simply.")
                 self.semantic.generate.assert_called_once()
-                self.assertIn("original_education", self.semantic.generate.call_args.args[0])
+                prompt = self.semantic.generate.call_args.args[0]
+                self.assertIn("original_education", prompt)
+                self.assertIn("as a JSON object, even for a single ID", prompt)
+                self.assertIn("Do not copy the example verdicts", prompt)
+                self.assertIn(json.dumps({"direct_source_preservation": {kid: "preserved"}}), prompt)
                 if expected == "accepted":
                     self.assertEqual(result["status"], expected, result)
                     self.assertEqual(result["revision_state"]["payload"]["draft"]["objective_validation"], [])
