@@ -66,6 +66,49 @@ TEST_ALIASES = {
 }
 
 
+_DIRECT_TEST_MENTION = re.compile(
+    r"(?P<uacr>\buacr\b|(?:소변|요)\s*알부민(?:\s*[/·:]\s*크레아티닌)?|알부민\s*[/·:]\s*크레아티닌\s*비율)"
+    r"|(?P<egfr>(?<![a-z])egfr\b|사구체\s*여과율)"
+    r"|(?P<cmp>(?<![a-z])cmp\b|종합\s*대사\s*검사)"
+    r"|(?P<urine_creatinine>(?:소변|요)\s*크레아티닌|(?<![a-z])urine\s+creatinine\b)"
+    r"|(?P<serum_creatinine>크레아티닌|(?<![a-z])creatinine\b)"
+    r"|(?P<bun>(?<![a-z])bun\b|혈액\s*요소\s*질소|혈중\s*요소\s*질소)"
+    r"|(?P<serum_sodium>나트륨|(?<![a-z])sodium\b)"
+    r"|(?P<serum_potassium>칼륨|(?<![a-z])potassium\b)"
+    r"|(?P<serum_albumin>알부민|(?<![a-z])albumin\b)"
+    r"|(?P<digoxin_level>디곡신\s*(?:혈중\s*)?농도|(?<![a-z])digoxin\s+level\b)"
+    r"|(?P<other>혈당|당화혈색소|갑상(?:샘|선)|심전도|심초음파|흉부\s*(?:X\s*선|엑스레이)"
+    r"|(?<![a-z])(?:hba1c|glucose|nt-probnp|bnp|ecg|ekg|mri)\b|\bct\s*검사)",
+    re.IGNORECASE,
+)
+_TEST_RESULT_REFERENCE = re.compile(r"(?:이|해당|이번)\s*(?:검사|수치|결과)|검사\s*(?:결과|목적)|이전\s*결과")
+_NEW_TEST_PLAN = re.compile(
+    r"(?:검사|채혈)[은는이가을를]?\s*(?:(?:새로|추가로|반드시)\s*)?"
+    r"(?:예약|예정|확정|받으세요|받아야|받기로|실시(?:하세요|합니다)|시행(?:하세요|합니다))"
+    r"|(?:다음\s*(?:주|달|방문|외래)|오늘|내일|모레|매주|매달)[^.!?。！？]{0,24}(?:검사|채혈)"
+    r"|(?:검사|채혈)[^.!?。！？]{0,24}(?:다음\s*(?:주|달|방문|외래)|오늘|내일|모레|매주|매달)"
+    r"|(?:추가\s*검사|검사\s*일정)(?:이|가|은|는)?\s*(?:필요|잡혔|정해졌)"
+)
+
+
+def _validate_direct_test_body(body, tests):
+    """Check test references in text supplied by the editor, before adding server labels."""
+    expected = {row["code"] for row in tests}
+    without_labels = body
+    for test in tests:
+        without_labels = re.sub(re.escape(test["name"]), "", without_labels, flags=re.IGNORECASE)
+    # A test result can be described without repeating its full display name. An
+    # unrelated body cannot borrow its test binding from the server's prefix.
+    mentions = {match.lastgroup for match in _DIRECT_TEST_MENTION.finditer(without_labels)}
+    if mentions - expected:
+        raise _Blocked("confirmed_test_binding_mismatch")
+    if (not re.search(r"\w", without_labels)
+            or not (mentions or without_labels != body or _TEST_RESULT_REFERENCE.search(body))):
+        raise _Blocked("confirmed_test_binding_mismatch")
+    if _NEW_TEST_PLAN.search(body):
+        raise _Blocked("unconfirmed_test_plan")
+
+
 def _test_binding_matches(text, tests):
     expected = {row["code"] for row in tests}
     return (all(row["name"].casefold() in text.casefold() for row in tests)
@@ -596,7 +639,7 @@ class EducationGuideGenerator:
         return completion.text
 
     @staticmethod
-    def _validated_sections(raw, prepared):
+    def _validated_sections(raw, prepared, *, test_binding_texts=None):
         parsed = json.loads(raw, object_pairs_hook=_unique_json_object)
         if not isinstance(parsed, dict) or parsed.keys() != {"sections"} or not isinstance(parsed["sections"], list):
             raise _Blocked("invalid_model_output")
@@ -616,8 +659,9 @@ class EducationGuideGenerator:
             if not set(required) <= set(ids):
                 raise _Blocked("missing_model_evidence", missing=[
                     (mid, kid) for kid in required if kid not in ids])
+            binding_text = (test_binding_texts or {}).get(mid, text)
             for kid, tests in expected[mid].get("test_bindings", {}).items():
-                if kid in ids and tests and not _test_binding_matches(text, tests):
+                if kid in ids and tests and not _test_binding_matches(binding_text, tests):
                     raise _Blocked("confirmed_test_binding_mismatch")
             numeric_check = text
             if any("sglt2" in allowed[kid]["text"].casefold() for kid in ids):
@@ -871,21 +915,32 @@ class EducationGuideGenerator:
         if not isinstance(body, str) or not body.strip():
             raise _Blocked("empty_revision_body")
         body = _normalize_revision_medication_class(body.strip(), entry)
-        self._validate_edited_body(section, entry, body)
-        return dict(self._render_component(entry, body), body_origin=DIRECT_REVISION_ORIGINS[mode])
+        component = self._render_component(entry, body)
+        if entry["tests"]:
+            _validate_direct_test_body(body, entry["tests"])
+            self._validate_edited_body(section, entry, body, test_binding_text=component["text"])
+        else:
+            self._validate_edited_body(section, entry, body)
+        return dict(component, body_origin=DIRECT_REVISION_ORIGINS[mode])
 
-    def _validate_edited_body(self, section, entry, text):
+    def _validate_edited_body(self, section, entry, text, *, test_binding_text=None):
         projected = self._supplement(section, entry)
         kid = entry["record"]["knowledge_id"]
-        # Medication identity is supplied by the code-owned prefix, never by generated prose.
-        if (_MEDICATION_TERMS.search(text) or any(
-                re.search(r"(?<![A-Za-z])" + re.escape(name) + r"(?![A-Za-z])", text, re.IGNORECASE)
+        # Medication identity is code-owned except within an exact confirmed test label.
+        medication_text = text
+        if test_binding_text is not None:
+            for test in entry["tests"]:
+                medication_text = re.sub(re.escape(test["name"]), "", medication_text, flags=re.IGNORECASE)
+        if (_MEDICATION_TERMS.search(medication_text) or any(
+                re.search(r"(?<![A-Za-z])" + re.escape(name) + r"(?![A-Za-z])", medication_text, re.IGNORECASE)
                 for name in entry["prescribed_names"])):
             raise _Blocked("unbound_medication_mention")
         if PROHIBITED_INSTRUCTION.search(text):
             raise _Blocked("prohibited_instruction")
         self._validated_sections(json.dumps({"sections": [{"module_id": projected["module_id"],
-                                                          "text": text, "evidence_ids": [kid]}]}), [projected])
+                                                          "text": text, "evidence_ids": [kid]}]}), [projected],
+                                 test_binding_texts=({projected["module_id"]: test_binding_text}
+                                                     if test_binding_text is not None else None))
 
     def _supplement_component(self, section, entry, text):
         self._validate_edited_body(section, entry, text)

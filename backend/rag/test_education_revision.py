@@ -553,3 +553,136 @@ class EducationRevisionTests(unittest.TestCase):
             ):
                 with self.subTest(names=names, body=body), self.assertRaisesRegex(ValueError, reason):
                     self.revise(target=self.direct_target, replacement_body=body)
+
+
+class DirectTestRevisionTests(unittest.TestCase):
+    original = ("혈액 속 크레아티닌은 근육에서 생기는 노폐물입니다. "
+                "이 수치는 콩팥이 노폐물을 걸러내는 기능을 살피는 데 도움이 됩니다.")
+    candidate = ("혈액 속 크레아티닌은 근육에서 생기는 노폐물입니다. "
+                 "이 수치를 통해 콩팥이 노폐물을 걸러내는 기능을 제대로 수행하고 있는지 확인하는 데 도움이 됩니다.")
+    label = "혈청 크레아티닌 검사"
+    mid = "EDU_08c"
+    kid = "KN_059"
+
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {SECRET_ENV: "synthetic test key"}))
+        fixture = fixtures.EducationGuideGeneratorTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        module = fixtures.module(self.mid, ["confirmed_followup_tests"])
+        module["parent_education_ids"] = ["EDU_08"]
+        module["v4_knowledge_linkage"] = {"evidence_objectives": [{
+            "objective_id": f"{self.mid}.{self.kid}", "kind": "fixed_required",
+            "candidates": [{"knowledge_id": self.kid, "lookup_mode": "direct_lookup",
+                            "confirmed_test_codes_any_of": ["serum_creatinine"]}],
+        }]}
+        fixture.catalog["modules"] = [module]
+        fixture.catalog["knowledge_items"] = [
+            dict(fixtures.knowledge("KN_001", self.mid), id=self.kid, candidate_patient_education_text=self.original)
+        ]
+        fixture.catalog["education_objective_policy"] = {"confirmed_instructions": {
+            "assembly": "independent_of_evidence", "data_keys": ["confirmed_followup_tests"],
+        }}
+        fixture.write_catalog()
+        plan = {"status": "synthetic_approved", "runtime_use_enabled": True,
+                "direct_lookup_enabled": True, "rag_search_enabled": False,
+                "selected": [fixtures.selected(self.mid, slots=["confirmed_followup_tests"])]}
+        self.context = fixtures.EducationContextBuilder(fixture.path).build(
+            plan, {"confirmed_heart_failure": True},
+            {"confirmed_followup_tests": [{"code": "serum_creatinine", "scheduled_date": "2030-05-11"}]},
+        )
+        self.generator = fixtures.EducationGuideGenerator(fixture.path, llm=fixture.llm)
+        review = EducationGuideReview(self.generator).generate(self.context)
+        fixture.llm.generate.assert_not_called()
+        self.assertEqual(review["rule_validation"]["status"], "checks_passed")
+        self.draft = review["draft"]
+        initial = self.draft["sections"][0]["components"][0]
+        self.assertEqual(initial["body"], self.original)
+        self.assertEqual(initial["text"], f"{self.label} \u2014 {self.original}")
+        _, edit_map = compose_education_guide_with_edit_map({
+            "validation": review, "confirmed_clinical_plan": self.draft["confirmed_clinical_plan"],
+            "education_categories": {"EDU_08": {"sections": self.draft["sections"]}},
+        }, review=review)
+        self.target = EducationRevisionTests.coordinates(next(row for row in edit_map["lines"] if row["editable"]))
+        encounter = {"subject_id": "SYN", "hadm_id": "ADM"}
+        self.binding = {**encounter, "guide_id": "GUIDE", "base_version": 1,
+                        "normalized_inputs": {key: encounter for key in ("patient", "prediction", "discharge")},
+                        "artifact_hashes": {"catalog_sha256": "a" * 64, "chunks_sha256": "b" * 64}}
+        self.state = issue_revision_state(self.draft, edit_map, **self.binding)
+        self.writer, self.semantic = Mock(), Mock()
+
+    def apply(self, **edit):
+        return apply_education_revision(self.state, self.target, binding=self.binding, generator=self.generator,
+                                        context=self.context, llm=self.writer, semantic_llm=self.semantic, **edit)
+
+    def test_existing_d001_candidate_uses_server_label_in_both_modes(self):
+        displayed = f"{self.label} \u2014 {self.candidate}"
+        self.writer.generate.return_value = json.dumps({"body": self.candidate})
+        self.semantic.generate.return_value = json.dumps({
+            "verdict": "supported", "supported_evidence_ids": [self.kid],
+            "objective_mentions": {f"{self.mid}.{self.kid}": displayed},
+        })
+        for edit in ({"mode": "direct", "replacement_body": self.candidate},
+                     {"mode": "ai", "instruction": "Explain the test purpose in more detail."}):
+            with self.subTest(mode=edit["mode"]):
+                result = self.apply(**edit)
+                self.assertEqual(result["status"], "accepted", result)
+                draft = result["revision_state"]["payload"]["draft"]
+                section, = draft["sections"]
+                part, = section["components"]
+                self.assertEqual(part["body"], self.candidate)
+                self.assertEqual(part["text"], displayed)
+                self.assertEqual(part["confirmed_tests"], [{"code": "serum_creatinine", "name": self.label}])
+                self.assertEqual(section["evidence"], self.draft["sections"][0]["evidence"])
+                self.assertEqual(draft["confirmed_clinical_plan"], self.draft["confirmed_clinical_plan"])
+                if edit["mode"] == "direct":
+                    self.assertEqual(result["guide_content"]["validation"]["validation_scope"], "rules_only")
+                    self.writer.generate.assert_not_called()
+                    self.semantic.generate.assert_not_called()
+        self.writer.generate.assert_called_once()
+        self.semantic.generate.assert_called_once()
+
+    def test_rag_component_still_requires_a_matching_test_name_in_raw_body(self):
+        ledger = []
+        prepared, clinical, _ = self.generator._prepare_generation(self.context, ledger)
+        blueprints, _ = self.generator._hybrid_sections(prepared, clinical, self.context, ledger)
+        entry, = blueprints[self.mid]
+        rag = dict(entry, record=dict(entry["record"], method="rag"))
+        with self.assertRaisesRegex(ValueError, "confirmed_test_binding_mismatch"):
+            self.generator._supplement_component(prepared[0], rag, self.candidate)
+
+    def test_full_label_is_not_duplicated_and_contextual_wording_is_allowed(self):
+        for body in (f"{self.label}는 콩팥 기능을 살피는 데 도움이 됩니다.",
+                     "이 검사는 콩팥 기능을 살피는 데 도움이 됩니다."):
+            with self.subTest(body=body):
+                result = self.apply(mode="direct", replacement_body=body)
+                self.assertEqual(result["status"], "accepted", result)
+                part, = result["revision_state"]["payload"]["draft"]["sections"][0]["components"]
+                self.assertEqual(part["text"].count(self.label), 1)
+
+    def test_new_tests_schedules_unrelated_text_and_tampered_binding_are_blocked(self):
+        for tail, reason in (
+            ("칼륨 검사 결과도 확인합니다.", "confirmed_test_binding_mismatch"),
+            ("갑상샘 검사 결과를 확인합니다.", "confirmed_test_binding_mismatch"),
+            ("소변 크레아티닌 검사 결과도 확인합니다.", "confirmed_test_binding_mismatch"),
+            ("추가로 알 수 없는 검사를 받으세요.", "unconfirmed_test_plan"),
+            ("다음 주에 검사가 예약되어 있습니다.", "unconfirmed_test_plan"),
+            ("검사는 2030년 6월 1일입니다.", "model_supplied_numeric_instruction"),
+        ):
+            with self.subTest(tail=tail):
+                result = self.apply(mode="direct", replacement_body=f"{self.candidate} {tail}")
+                self.assertEqual(result.get("reason"), reason)
+                self.assertNotIn("revision_state", result)
+        unrelated = self.apply(mode="direct", replacement_body="매일 식사를 잘 챙기세요.")
+        self.assertEqual(unrelated.get("reason"), "confirmed_test_binding_mismatch")
+        approved = self.apply(mode="direct", replacement_body=self.candidate)
+        self.assertEqual(approved["status"], "accepted", approved)
+        candidate = approved["revision_state"]["payload"]["draft"]
+        candidate["sections"][0]["components"][0]["confirmed_tests"][0]["code"] = "bun"
+        reviewed = EducationGuideReview(self.generator).review_rules(
+            candidate, self.context, direct_revision_origins={(self.mid, self.kid): "manual_revision"})
+        self.assertIsNone(reviewed["draft"])
+        self.assertIn("hybrid_content_or_binding_changed",
+                      {row["code"] for row in reviewed["rule_validation"]["issues"]})
+        self.writer.generate.assert_not_called()
+        self.semantic.generate.assert_not_called()

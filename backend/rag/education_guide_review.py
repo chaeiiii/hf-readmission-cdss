@@ -459,6 +459,11 @@ class EducationGuideReview:
                         "Reject omitted or changed clinical qualifiers, conditions, and cautions, "
                         "even when the remaining words are individually supported.\n"
                     )
+                if any(row["knowledge_id"] in revised and row.get("confirmed_tests") for row in relevant.values()):
+                    prompt += (
+                        "For revised Direct Lookup objectives with confirmed tests, quote the contiguous displayed "
+                        "passage containing the confirmed test name and its educational explanation.\n"
+                    )
                 if relevant:
                     example_mentions = {}
                     for oid, row in relevant.items():
