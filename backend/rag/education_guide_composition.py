@@ -42,6 +42,11 @@ def _key(name):
     return name.strip().casefold() if isinstance(name, str) else ""
 
 
+def _medication_line_text(text, heading):
+    prefix = f"{heading} — "
+    return text.removeprefix(prefix) if heading else text
+
+
 def _add_line(block, text, *, module_id=None, evidence_ids=()):
     if not text:
         return
@@ -90,6 +95,44 @@ def compose_education_guide_with_edit_map(response: dict, *, review=None, prior_
             shared_blocks.append({"category_id": category_id, "block_id": block_id,
                                   "source_category_id": block_categories[block_id]})
     return guide, {"lines": lines, "shared_blocks": shared_blocks}
+
+
+def add_edit_fields(response, draft, edit_map):
+    """Add C's editor fields without changing the signed draft or map."""
+    guide = response.get("composed_guide") or {}
+    editable = {(row["category_id"], row["block_id"], row["line_index"]): row["origins"][0]
+                for row in edit_map["lines"] if row["editable"] is True and len(row["origins"]) == 1
+                and row["origins"][0]["kind"] == "education" and row["origins"][0]["locked_reason"] is None}
+    sections = {section["module_id"]: section.get("components", []) for section in draft.get("sections", [])}
+    plan = draft.get("confirmed_clinical_plan") or {}
+    medication_labels = {_key(row["name"]): (row.get("display_name") or row["name"])
+                         for row in plan.get("discharge_medications") or [] if _key(row.get("name"))}
+
+    for category in guide.get("categories", []):
+        for block in category["blocks"]:
+            for index, line in enumerate(block["lines"]):
+                origin = editable.get((category["category_id"], block["block_id"], index))
+                if origin is None:
+                    continue
+                mid, kid, component_index = origin["module_id"], origin["knowledge_id"], origin["component_index"]
+                components = sections.get(mid, [])
+                if type(component_index) is not int or not 0 <= component_index < len(components):
+                    continue
+                part = components[component_index]
+                if (part.get("knowledge_id"), part.get("method")) != (kid, origin["method"]):
+                    continue
+                body = part.get("body")
+                if not isinstance(body, str) or not body.strip() or not isinstance(part.get("text"), str):
+                    continue
+                rendered = part["text"]
+                if block["kind"] == "medication":
+                    rendered = _medication_line_text(rendered, block["heading"])
+                if (mid not in line["module_ids"] or kid not in line["evidence_ids"]
+                        or rendered.split() != line["text"].split()):
+                    continue
+                labels = [medication_labels.get(_key(name), name) for name in part.get("confirmed_medications", [])]
+                labels.extend(test["name"] for test in part.get("confirmed_tests", []))
+                line["edit_fields"] = {"label": ", ".join(dict.fromkeys(labels)) or None, "editable_body": body}
 
 
 def _verified_direct_bodies(review):
@@ -237,9 +280,7 @@ def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=N
         if target is None:
             target = block("EDU_02", f"education.{len(categories['EDU_02']['blocks'])}", "education")
         for mid, ids, text, origin in entries:
-            prefix = f"{target['heading']} — "
-            if target["heading"] and text.startswith(prefix):
-                text = text[len(prefix):]
+            text = _medication_line_text(text, target["heading"])
             add_line(target, text, module_id=mid, evidence_ids=ids, origin=origin)
 
     for index, row in enumerate(plan.get("followup_appointments") or []):

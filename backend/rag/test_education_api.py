@@ -93,6 +93,93 @@ class EducationApiRevisionTests(unittest.TestCase):
         self.assertIsNone(self.revise.call_args.kwargs["semantic_llm"])
         self.assertIsNone(self.revise.call_args.kwargs["llm"])
 
+    def test_editor_fields_return_confirmed_labels_and_body_only_for_editable_lines(self):
+        plan = {
+            "discharge_medications": [{"name": "example-med", "display_name": "Confirmed medication",
+                                      "dose": "Synthetic dose"}],
+            "followup_tests": [{"code": "example-test", "test_name": "Confirmed test",
+                                "scheduled_date": "2030-01-05"}],
+        }
+        self.draft["confirmed_clinical_plan"] = plan
+        cases = (
+            ("EDU_02", "EDU_02c", "KN_TEST", "rag", "Confirmed medication", "Medication education.",
+             {"confirmed_medications": ["example-med"]}),
+            ("EDU_08", "EDU_08c", "KN_LAB", "direct", "Confirmed test", "Confirmed test has a stated purpose.",
+             {"confirmed_tests": [{"code": "example-test", "name": "Confirmed test"}]}),
+            ("EDU_01", "EDU_01a", "KN_GENERAL", "rag", None, "General education.", {}),
+        )
+        self.draft["sections"].clear()
+        self.review["semantic_validation"]["sections"].clear()
+        self.report["education_categories"].clear()
+        for category_id, mid, kid, method, label, text_body, bindings in cases:
+            display = f"{label} \u2014 {text_body}" if bindings.get("confirmed_medications") else text_body
+            part = {"knowledge_id": kid, "method": method, "text": display, "body": text_body, **bindings}
+            section = {"module_id": mid, "text": display, "components": [part],
+                       "evidence_ids": [kid], "evidence": []}
+            self.draft["sections"].append(section)
+            self.report["education_categories"][category_id] = {"sections": [section]}
+            check = {"module_id": mid, "supported_evidence_ids": [kid], "rag_assessments": {kid: "supported"}}
+            if method == "direct":
+                check.update(verified_direct={kid: display}, source_based_direct_ids=[kid])
+            self.review["semantic_validation"]["sections"].append(check)
+        # Duplicated display text has two origins and must stay locked.
+        section = self.draft["sections"][-1]
+        merged = dict(section["components"][0], knowledge_id="KN_MERGED")
+        section["components"].append(merged)
+        section["evidence_ids"].append("KN_MERGED")
+        check = self.review["semantic_validation"]["sections"][-1]
+        check["supported_evidence_ids"].append("KN_MERGED")
+        check["rag_assessments"]["KN_MERGED"] = "supported"
+
+        response = self.client.post("/patient-education", json=self.generation_request, headers=self.auth)
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        lines = self.display_lines(result)
+        self.assertEqual(lines["Medication education."]["edit_fields"],
+                         {"label": "Confirmed medication", "editable_body": "Medication education."})
+        self.assertEqual(lines["Confirmed test has a stated purpose."]["edit_fields"],
+                         {"label": "Confirmed test", "editable_body": "Confirmed test has a stated purpose."})
+        for rendered in ("General education.", "Scheduled date", "Synthetic dose"):
+            if rendered == "Scheduled date":
+                locked = next(line for text, line in lines.items() if "2030-01-05" in text)
+            elif rendered == "Synthetic dose":
+                locked = next(line for text, line in lines.items() if "Synthetic dose" in text)
+            else:
+                locked = lines[rendered]
+            self.assertNotIn("edit_fields", locked)
+        state = result["revision_state"]
+        binding = api._revision_binding(self.inputs, self.artifacts, 1, None)
+        verified = verify_revision_state(state, **binding)
+        self.assertEqual(verified["draft"], self.draft)
+        self.assertTrue(all("edit_fields" not in line for line in verified["edit_map"]["lines"]))
+        unsigned = self.client.post("/patient-education", json=self.generation_request).json()
+        self.assertTrue(all("edit_fields" not in line for line in self.display_lines(unsigned).values()))
+
+    def test_revision_response_exposes_current_body_without_changing_old_signed_state(self):
+        state = self.initial_state(guide_id="GUIDE")
+        next_draft = deepcopy(state["payload"]["draft"])
+        section = next_draft["sections"][0]
+        section["text"] = section["components"][0]["body"] = section["components"][0]["text"] = "Revised body."
+        report = dict(self.report, validation=dict(self.review, draft=next_draft))
+        content = api.build_education_response(report, **self.encounter)
+        binding_v2 = api._revision_binding(self.inputs, self.artifacts, 2, "GUIDE")
+        updated = issue_revision_state(next_draft, state["payload"]["edit_map"], **binding_v2)
+        self.revise.side_effect = None
+        self.revise.return_value = {"status": "accepted", "revision_state": updated, "guide_content": content}
+        response = self.client.post(self.route, json=self.request_body(state), headers=self.auth)
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        line = self.display_lines(result["guide_content"])["Revised body."]
+        self.assertEqual(line["edit_fields"], {"label": None, "editable_body": "Revised body."})
+        self.assertEqual(result["revision_state"], updated)
+        self.assertEqual(verify_revision_state(updated, **binding_v2)["edit_map"], state["payload"]["edit_map"])
+        self.llm.assert_not_called()
+
+    @staticmethod
+    def display_lines(content):
+        return {line["text"]: line for category in content["composed_guide"]["categories"]
+                for block in category["blocks"] for line in block["lines"]}
+
     def test_direct_lookup_target_is_issued_and_forwarded_for_both_edit_modes(self):
         self.component["method"] = "direct"
         self.review["semantic_validation"]["sections"][0]["verified_direct"] = {

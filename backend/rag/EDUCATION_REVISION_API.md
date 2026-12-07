@@ -39,6 +39,16 @@ For a direct edit, use `"edit": {"mode": "direct", "replacement_body": "Replacem
 
 C reads the version's editability from revision_state.payload.edit_map. A previously issued state retains its signed edit permissions. An older state with a locked Direct Lookup line still rejects that edit. A successful revision returns a newly signed map for the next version.
 
+Authenticated initial generation with a signed state and successful revisions include optional edit_fields on eligible composed_guide.categories[].blocks[].lines[] entries. A revision nests composed_guide under guide_content. The signed map must mark the line editable and identify exactly one education component. Locked lines omit edit_fields.
+
+Example edit_fields for a medication line
+
+```json
+{"label": "Confirmed medication display name", "editable_body": "This medicine helps remove extra fluid."}
+```
+
+Display label as read-only and use editable_body as the initial editor text. General education has a null label. A confirmed name that is part of the original education body can also appear in editable_body. Send only the edited body as replacement_body and keep the saved coordinates. The line text, signed state, and request format are unchanged. Older saved versions may omit edit_fields. Missing fields do not change signed editability, and C should avoid deriving the body by splitting display text.
+
 On acceptance B returns HTTP 200 with the complete usual response inside guide_content, matching validation, and an updated state tied to the route's guide ID.
 
 ```json

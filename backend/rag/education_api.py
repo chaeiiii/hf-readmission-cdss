@@ -25,7 +25,7 @@ from backend.rag.experiments.patient_education_retrieval.run_demo001_education_e
 from backend.rag.s5_prediction_adapter import adapt_s5_payload
 from backend.rag.education_input_adapter import adapt_education_input
 from backend.rag.education_response import build_education_response
-from backend.rag.education_guide_composition import compose_education_guide_with_edit_map
+from backend.rag.education_guide_composition import add_edit_fields, compose_education_guide_with_edit_map
 from backend.rag.education_revision import _target_origin, apply_education_revision
 from backend.rag.education_revision_state import (
     SECRET_ENV, issue_revision_state, revision_validation_snapshot, verify_revision_state,
@@ -237,6 +237,7 @@ def generate_patient_education(payload: dict, request: Request):
                 except ValueError:
                     logger.warning("Reviewed guide could not be issued with revision state")
                 else:
+                    add_edit_fields(response, review["draft"], edit_map)
                     return JSONResponse(content=response, headers=NO_STORE)
         return JSONResponse(content=response)
 
@@ -338,6 +339,8 @@ def revise_patient_education(guide_id: str, payload: dict, request: Request):
             return fail(409, result["reason"], stage)
         stage = "api_response"
         with trace.measure(stage):
+            signed = result["revision_state"]["payload"]
+            add_edit_fields(result["guide_content"], signed["draft"], signed["edit_map"])
             return JSONResponse(content={**result, "validation": result["guide_content"]["validation"]}, headers=NO_STORE)
     except Exception:
         return fail(500, "education_revision_failed", stage)
