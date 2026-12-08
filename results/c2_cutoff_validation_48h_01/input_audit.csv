@@ -1,0 +1,5 @@
+hours,ecg_available,echo_available,echo_pre_admission_or_ambiguous_cells_masked,rx_available
+24,528,521,827,926
+12,531,527,822,926
+6,538,541,808,926
+0,542,559,797,926

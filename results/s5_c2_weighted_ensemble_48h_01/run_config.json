@@ -1,0 +1,37 @@
+{
+  "weights": [
+    0.0,
+    0.1,
+    0.2,
+    0.3,
+    0.4,
+    0.5,
+    0.6,
+    0.7,
+    0.8,
+    0.9,
+    1.0
+  ],
+  "seeds": [
+    42,
+    43,
+    97
+  ],
+  "validation_n": 926,
+  "validation_patients": 631,
+  "validation_positives": 248,
+  "selected": 232,
+  "split_filter": "validation",
+  "rank_order": [
+    "raw_probability_desc",
+    "hadm_id_asc"
+  ],
+  "endpoint_metrics_verified": true,
+  "source_checksums": {
+    "results/final_s5_48h_fp32/validation_reference_predictions.csv": "a6628052f52dcc6b9af523d03c888d28d570d68fcaf2cd5fa92e99c17b2be39f",
+    "results/s5_history_48h_01/C2/validation_predictions.csv": "0071776646ea2011c7b472de6c4032e3e9fd886c5aba8f2dbf3ac99731ae95f8",
+    "results/multiseed_48h_01/predictions/S5_TabPFN_seed42.csv": "f5dc021f6ae0be4e5c9b56582ec543f683a4e196b9c04af83d0d12e39503bdbf",
+    "results/multiseed_48h_01/predictions/S5_TabPFN_seed43.csv": "09b6246abfafa6f18e0c4537c39fd1fc32586a8375b904f0b6f25ce7b1d1e124",
+    "results/multiseed_48h_01/predictions/S5_TabPFN_seed97.csv": "930d467ee5e68327f80e6712be5711c7d1f4e76fbff5c17af12137529f0380d9"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "model_version": "C2_48H_FP32_V1",
+  "threshold": 0.33,
+  "model_sha256": "be062355e7d9deadf85e3f20432cb93753d6ed12da7019484bf1dc1444aa745b",
+  "calibrator_sha256": "5b1a09f3b0bca31eb75b1867076ce8f656037a868718d213c13d1ca31710910f",
+  "prediction_sha256": "b566b9742bc710dc9dc15c6cc87a0ec48bff666cd253a056f64cc6d08038a516",
+  "bootstrap_seed": 42,
+  "bootstrap_iterations": 2000,
+  "threshold_retuned": false,
+  "new_inference": false
+}

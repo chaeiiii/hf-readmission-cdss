@@ -1,0 +1,143 @@
+[
+  {
+    "model": "F1",
+    "seed": 42,
+    "features": 50,
+    "feature": "prior_admission_count_365d",
+    "modality": "numerical",
+    "declared_categorical_indices": null,
+    "status": "PASS"
+  },
+  {
+    "model": "F1",
+    "seed": 43,
+    "features": 50,
+    "feature": "prior_admission_count_365d",
+    "modality": "numerical",
+    "declared_categorical_indices": null,
+    "status": "PASS"
+  },
+  {
+    "model": "F1",
+    "seed": 97,
+    "features": 50,
+    "feature": "prior_admission_count_365d",
+    "modality": "numerical",
+    "declared_categorical_indices": null,
+    "status": "PASS"
+  },
+  {
+    "model": "F2",
+    "seed": 42,
+    "features": 50,
+    "feature": "prior_admission_count_365d_capped3",
+    "modality": "numerical",
+    "declared_categorical_indices": null,
+    "status": "PASS"
+  },
+  {
+    "model": "F2",
+    "seed": 43,
+    "features": 50,
+    "feature": "prior_admission_count_365d_capped3",
+    "modality": "numerical",
+    "declared_categorical_indices": null,
+    "status": "PASS"
+  },
+  {
+    "model": "F2",
+    "seed": 97,
+    "features": 50,
+    "feature": "prior_admission_count_365d_capped3",
+    "modality": "numerical",
+    "declared_categorical_indices": null,
+    "status": "PASS"
+  },
+  {
+    "model": "F3",
+    "seed": 42,
+    "features": 50,
+    "feature": "prior_admission_count_365d_ge3",
+    "modality": "categorical",
+    "declared_categorical_indices": null,
+    "status": "PASS"
+  },
+  {
+    "model": "F3",
+    "seed": 43,
+    "features": 50,
+    "feature": "prior_admission_count_365d_ge3",
+    "modality": "categorical",
+    "declared_categorical_indices": null,
+    "status": "PASS"
+  },
+  {
+    "model": "F3",
+    "seed": 97,
+    "features": 50,
+    "feature": "prior_admission_count_365d_ge3",
+    "modality": "categorical",
+    "declared_categorical_indices": null,
+    "status": "PASS"
+  },
+  {
+    "model": "F4",
+    "seed": 42,
+    "features": 50,
+    "feature": "prior_admission_count_365d_ge6",
+    "modality": "categorical",
+    "declared_categorical_indices": null,
+    "status": "PASS"
+  },
+  {
+    "model": "F4",
+    "seed": 43,
+    "features": 50,
+    "feature": "prior_admission_count_365d_ge6",
+    "modality": "categorical",
+    "declared_categorical_indices": null,
+    "status": "PASS"
+  },
+  {
+    "model": "F4",
+    "seed": 97,
+    "features": 50,
+    "feature": "prior_admission_count_365d_ge6",
+    "modality": "categorical",
+    "declared_categorical_indices": null,
+    "status": "PASS"
+  },
+  {
+    "model": "F5",
+    "seed": 42,
+    "features": 50,
+    "feature": "prior_admission_count_365d_band",
+    "modality": "categorical",
+    "declared_categorical_indices": [
+      49
+    ],
+    "status": "PASS"
+  },
+  {
+    "model": "F5",
+    "seed": 43,
+    "features": 50,
+    "feature": "prior_admission_count_365d_band",
+    "modality": "categorical",
+    "declared_categorical_indices": [
+      49
+    ],
+    "status": "PASS"
+  },
+  {
+    "model": "F5",
+    "seed": 97,
+    "features": 50,
+    "feature": "prior_admission_count_365d_band",
+    "modality": "categorical",
+    "declared_categorical_indices": [
+      49
+    ],
+    "status": "PASS"
+  }
+]

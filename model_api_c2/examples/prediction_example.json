@@ -1,0 +1,10 @@
+{
+  "subject_id": -100001,
+  "hadm_id": -200001,
+  "prediction_time": "2026-12-08T10:30:00+09:00",
+  "model_version": "C2_48H_FP32_V1",
+  "raw_probability": 0.20506785809993744,
+  "risk_probability": 0.18192069973363356,
+  "threshold": 0.33,
+  "management_group": "표준관리군"
+}

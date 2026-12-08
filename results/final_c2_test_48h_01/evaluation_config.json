@@ -1,0 +1,157 @@
+{
+  "model": "C2",
+  "seed": 42,
+  "model_config": {
+    "device": "cuda:0",
+    "n_estimators": 4,
+    "random_state": 42,
+    "fit_mode": "low_memory",
+    "memory_saving_mode": "auto",
+    "inference_precision": "float32"
+  },
+  "input_order": [
+    "age",
+    "los_days",
+    "creatinine_first",
+    "creatinine_last",
+    "bun_first",
+    "bun_last",
+    "sodium_first",
+    "sodium_last",
+    "potassium_first",
+    "potassium_last",
+    "hemoglobin_first",
+    "hemoglobin_last",
+    "wbc_first",
+    "wbc_last",
+    "bicarbonate_first",
+    "bicarbonate_last",
+    "glucose_first",
+    "glucose_last",
+    "gender",
+    "rx_loop_diuretic_pre24h_enteral",
+    "rx_beta_blocker_pre24h_enteral",
+    "rx_acei_pre24h_enteral",
+    "rx_arb_pre24h_enteral",
+    "rx_mra_pre24h_enteral",
+    "creatinine_first_missing",
+    "creatinine_last_missing",
+    "bun_first_missing",
+    "bun_last_missing",
+    "sodium_first_missing",
+    "sodium_last_missing",
+    "potassium_first_missing",
+    "potassium_last_missing",
+    "hemoglobin_first_missing",
+    "hemoglobin_last_missing",
+    "wbc_first_missing",
+    "wbc_last_missing",
+    "bicarbonate_first_missing",
+    "bicarbonate_last_missing",
+    "glucose_first_missing",
+    "glucose_last_missing",
+    "heart_rate",
+    "qrs_duration",
+    "qtc_bazett",
+    "ecg_af_status",
+    "ecg_lbbb_status",
+    "ecg_lvh_status",
+    "echo_lvef",
+    "echo_lvedd",
+    "echo_la_dimen"
+  ],
+  "cutoff_hours": 48,
+  "model_path": "results/s5_history_48h_01/C2/model.tabpfn_fit",
+  "model_sha256": "be062355e7d9deadf85e3f20432cb93753d6ed12da7019484bf1dc1444aa745b",
+  "calibrator_path": "results/s5_c2_calibration_48h_01/C2_platt_calibrator.joblib",
+  "calibrator_sha256": "5b1a09f3b0bca31eb75b1867076ce8f656037a868718d213c13d1ca31710910f",
+  "calibrator_fit": "full_validation",
+  "epsilon": 1e-06,
+  "ece_edges": [
+    0.0,
+    0.1,
+    0.2,
+    0.30000000000000004,
+    0.4,
+    0.5,
+    0.6000000000000001,
+    0.7000000000000001,
+    0.8,
+    0.9,
+    1.0
+  ],
+  "threshold": 0.3,
+  "operator": ">=",
+  "split_counts": {
+    "train": 4540,
+    "validation": 926,
+    "test": 990
+  },
+  "test_patients": 637,
+  "test_positives": 252,
+  "checks": [
+    "patient and admission separation",
+    "split membership",
+    "source label match",
+    "48h timestamps",
+    "ordered input features",
+    "saved artifacts",
+    "Platt Validation probability reproduction",
+    "Lab missing indicators",
+    "ECG and Echo admission-to-cutoff restriction"
+  ],
+  "prior_test_use": [
+    {
+      "model": "S5 FP32",
+      "cutoff_hours": 48,
+      "path": "results/final_s5_test_48h_01",
+      "scope": "\ucd5c\uc885 \ud3c9\uac00 (990\uac74\u00b7637\uba85\u00b7252\uac74 \uc7ac\uc785\uc6d0)"
+    },
+    {
+      "model": "S5 FP32",
+      "cutoff_hours": 48,
+      "path": "results/s5_missingness_test_48h_01",
+      "scope": "\uacb0\uce21 \uc2a4\ud2b8\ub808\uc2a4"
+    },
+    {
+      "model": "S5 FP32",
+      "cutoff_hours": 48,
+      "path": "results/s5_missingness_extended_test_48h_01",
+      "scope": "\ud655\uc7a5 \uacb0\uce21 \uc2a4\ud2b8\ub808\uc2a4"
+    },
+    {
+      "model": "S5 FP32",
+      "cutoff_hours": 48,
+      "path": "results/s5_missingness_bootstrap_test_48h_01",
+      "scope": "\uacb0\uce21 \uc2a4\ud2b8\ub808\uc2a4 bootstrap"
+    },
+    {
+      "model": "G0 FP32",
+      "cutoff_hours": 6,
+      "path": "results/final_test_20261202_111405",
+      "scope": "6h Test \ud3c9\uac00"
+    }
+  ],
+  "matching_prior_c2_evaluation_found": false,
+  "bootstrap": {
+    "unit": "patient",
+    "iterations": 2000,
+    "seed": 42,
+    "method": "percentile",
+    "fixed_threshold": true
+  },
+  "model_refit": false,
+  "calibrator_refit": false,
+  "threshold_retuned": false,
+  "initial_attempts": [
+    "GPU 1 model load failed before prediction (NVML / insufficient free memory)",
+    "GPU 0 attempted prediction failed with CUDA OOM; no scores saved"
+  ],
+  "prediction": {
+    "model_sha256": "be062355e7d9deadf85e3f20432cb93753d6ed12da7019484bf1dc1444aa745b",
+    "calibrator_sha256": "5b1a09f3b0bca31eb75b1867076ce8f656037a868718d213c13d1ca31710910f",
+    "prediction_sha256": "b566b9742bc710dc9dc15c6cc87a0ec48bff666cd253a056f64cc6d08038a516",
+    "predict_calls": 1,
+    "predict_seconds": 2.0977097637951374
+  }
+}

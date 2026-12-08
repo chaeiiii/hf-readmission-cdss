@@ -1,0 +1,92 @@
+[
+  {
+    "k": 3,
+    "seed": 42,
+    "status": "PASS",
+    "existing_source": "F3"
+  },
+  {
+    "k": 3,
+    "seed": 43,
+    "status": "PASS",
+    "existing_source": "F3"
+  },
+  {
+    "k": 3,
+    "seed": 97,
+    "status": "PASS",
+    "existing_source": "F3"
+  },
+  {
+    "k": 4,
+    "seed": 42,
+    "status": "PASS",
+    "existing_source": null
+  },
+  {
+    "k": 4,
+    "seed": 43,
+    "status": "PASS",
+    "existing_source": null
+  },
+  {
+    "k": 4,
+    "seed": 97,
+    "status": "PASS",
+    "existing_source": null
+  },
+  {
+    "k": 5,
+    "seed": 42,
+    "status": "PASS",
+    "existing_source": null
+  },
+  {
+    "k": 5,
+    "seed": 43,
+    "status": "PASS",
+    "existing_source": null
+  },
+  {
+    "k": 5,
+    "seed": 97,
+    "status": "PASS",
+    "existing_source": null
+  },
+  {
+    "k": 6,
+    "seed": 42,
+    "status": "PASS",
+    "existing_source": "F4"
+  },
+  {
+    "k": 6,
+    "seed": 43,
+    "status": "PASS",
+    "existing_source": "F4"
+  },
+  {
+    "k": 6,
+    "seed": 97,
+    "status": "PASS",
+    "existing_source": "F4"
+  },
+  {
+    "k": 7,
+    "seed": 42,
+    "status": "PASS",
+    "existing_source": null
+  },
+  {
+    "k": 7,
+    "seed": 43,
+    "status": "PASS",
+    "existing_source": null
+  },
+  {
+    "k": 7,
+    "seed": 97,
+    "status": "PASS",
+    "existing_source": null
+  }
+]

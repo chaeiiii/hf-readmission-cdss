@@ -1,0 +1,880 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Heart Failure Readmission CDSS API",
+    "description": "30-day unplanned readmission risk prediction and patient-level SHAP explanation",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Health",
+        "operationId": "health_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/model-info": {
+      "get": {
+        "summary": "Model Info",
+        "operationId": "model_info_model_info_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/predict": {
+      "post": {
+        "summary": "Predict",
+        "operationId": "predict_predict_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PredictionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PredictionResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explain": {
+      "post": {
+        "summary": "Explain",
+        "operationId": "explain_explain_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PredictionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PredictionWithExplanation"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/predict-with-explanation": {
+      "post": {
+        "summary": "Predict With Explanation",
+        "operationId": "predict_with_explanation_predict_with_explanation_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PredictionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PredictionWithExplanation"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Explanation": {
+        "properties": {
+          "method": {
+            "type": "string",
+            "const": "Permutation SHAP",
+            "title": "Method"
+          },
+          "probability_type": {
+            "type": "string",
+            "const": "platt_calibrated",
+            "title": "Probability Type"
+          },
+          "base_probability": {
+            "type": "number",
+            "title": "Base Probability"
+          },
+          "unit": {
+            "type": "string",
+            "const": "percentage_point",
+            "title": "Unit"
+          },
+          "risk_increasing_factors": {
+            "items": {
+              "$ref": "#/components/schemas/RiskFactor"
+            },
+            "type": "array",
+            "maxItems": 5,
+            "title": "Risk Increasing Factors"
+          },
+          "risk_decreasing_factors": {
+            "items": {
+              "$ref": "#/components/schemas/RiskFactor"
+            },
+            "type": "array",
+            "maxItems": 5,
+            "title": "Risk Decreasing Factors"
+          },
+          "other_contribution_pp": {
+            "type": "number",
+            "title": "Other Contribution Pp"
+          },
+          "reconstructed_probability": {
+            "type": "number",
+            "title": "Reconstructed Probability"
+          },
+          "additivity_error": {
+            "type": "number",
+            "title": "Additivity Error"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "method",
+          "probability_type",
+          "base_probability",
+          "unit",
+          "risk_increasing_factors",
+          "risk_decreasing_factors",
+          "other_contribution_pp",
+          "reconstructed_probability",
+          "additivity_error"
+        ],
+        "title": "Explanation"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "PredictionRequest": {
+        "properties": {
+          "subject_id": {
+            "type": "integer",
+            "title": "Subject Id"
+          },
+          "hadm_id": {
+            "type": "integer",
+            "title": "Hadm Id"
+          },
+          "admittime": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Admittime"
+          },
+          "prediction_time": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Prediction Time"
+          },
+          "age": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Age"
+          },
+          "gender": {
+            "type": "string",
+            "enum": [
+              "F",
+              "M"
+            ],
+            "title": "Gender"
+          },
+          "creatinine_first": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Creatinine First"
+          },
+          "creatinine_last": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Creatinine Last"
+          },
+          "bun_first": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bun First"
+          },
+          "bun_last": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bun Last"
+          },
+          "sodium_first": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sodium First"
+          },
+          "sodium_last": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sodium Last"
+          },
+          "potassium_first": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Potassium First"
+          },
+          "potassium_last": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Potassium Last"
+          },
+          "hemoglobin_first": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hemoglobin First"
+          },
+          "hemoglobin_last": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hemoglobin Last"
+          },
+          "wbc_first": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wbc First"
+          },
+          "wbc_last": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wbc Last"
+          },
+          "bicarbonate_first": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bicarbonate First"
+          },
+          "bicarbonate_last": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bicarbonate Last"
+          },
+          "glucose_first": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Glucose First"
+          },
+          "glucose_last": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Glucose Last"
+          },
+          "rx_loop_diuretic_pre24h_enteral": {
+            "anyOf": [
+              {
+                "enum": [
+                  "0",
+                  "1",
+                  "Unknown",
+                  0,
+                  1
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rx Loop Diuretic Pre24H Enteral"
+          },
+          "rx_beta_blocker_pre24h_enteral": {
+            "anyOf": [
+              {
+                "enum": [
+                  "0",
+                  "1",
+                  "Unknown",
+                  0,
+                  1
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rx Beta Blocker Pre24H Enteral"
+          },
+          "rx_acei_pre24h_enteral": {
+            "anyOf": [
+              {
+                "enum": [
+                  "0",
+                  "1",
+                  "Unknown",
+                  0,
+                  1
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rx Acei Pre24H Enteral"
+          },
+          "rx_arb_pre24h_enteral": {
+            "anyOf": [
+              {
+                "enum": [
+                  "0",
+                  "1",
+                  "Unknown",
+                  0,
+                  1
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rx Arb Pre24H Enteral"
+          },
+          "rx_mra_pre24h_enteral": {
+            "anyOf": [
+              {
+                "enum": [
+                  "0",
+                  "1",
+                  "Unknown",
+                  0,
+                  1
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rx Mra Pre24H Enteral"
+          },
+          "heart_rate": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Heart Rate"
+          },
+          "qrs_duration": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Qrs Duration"
+          },
+          "qtc_bazett": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Qtc Bazett"
+          },
+          "ecg_af_status": {
+            "type": "string",
+            "enum": [
+              "explicit",
+              "no_ecg",
+              "uncertain",
+              "unmentioned"
+            ],
+            "title": "Ecg Af Status"
+          },
+          "ecg_lbbb_status": {
+            "type": "string",
+            "enum": [
+              "explicit",
+              "no_ecg",
+              "unmentioned"
+            ],
+            "title": "Ecg Lbbb Status"
+          },
+          "ecg_lvh_status": {
+            "type": "string",
+            "enum": [
+              "explicit",
+              "no_ecg",
+              "uncertain",
+              "unmentioned"
+            ],
+            "title": "Ecg Lvh Status"
+          },
+          "echo_lvef": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Echo Lvef"
+          },
+          "echo_lvedd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Echo Lvedd"
+          },
+          "echo_la_dimen": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Echo La Dimen"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "subject_id",
+          "hadm_id",
+          "admittime",
+          "prediction_time",
+          "age",
+          "gender",
+          "creatinine_first",
+          "creatinine_last",
+          "bun_first",
+          "bun_last",
+          "sodium_first",
+          "sodium_last",
+          "potassium_first",
+          "potassium_last",
+          "hemoglobin_first",
+          "hemoglobin_last",
+          "wbc_first",
+          "wbc_last",
+          "bicarbonate_first",
+          "bicarbonate_last",
+          "glucose_first",
+          "glucose_last",
+          "rx_loop_diuretic_pre24h_enteral",
+          "rx_beta_blocker_pre24h_enteral",
+          "rx_acei_pre24h_enteral",
+          "rx_arb_pre24h_enteral",
+          "rx_mra_pre24h_enteral",
+          "heart_rate",
+          "qrs_duration",
+          "qtc_bazett",
+          "ecg_af_status",
+          "ecg_lbbb_status",
+          "ecg_lvh_status",
+          "echo_lvef",
+          "echo_lvedd",
+          "echo_la_dimen"
+        ],
+        "title": "PredictionRequest"
+      },
+      "PredictionResponse": {
+        "properties": {
+          "subject_id": {
+            "type": "integer",
+            "title": "Subject Id"
+          },
+          "hadm_id": {
+            "type": "integer",
+            "title": "Hadm Id"
+          },
+          "prediction_time": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Prediction Time"
+          },
+          "model_version": {
+            "type": "string",
+            "title": "Model Version"
+          },
+          "raw_probability": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Raw Probability"
+          },
+          "risk_probability": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Risk Probability"
+          },
+          "threshold": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Threshold"
+          },
+          "management_group": {
+            "type": "string",
+            "enum": [
+              "집중관리군",
+              "표준관리군"
+            ],
+            "title": "Management Group"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "subject_id",
+          "hadm_id",
+          "prediction_time",
+          "model_version",
+          "raw_probability",
+          "risk_probability",
+          "threshold",
+          "management_group"
+        ],
+        "title": "PredictionResponse"
+      },
+      "PredictionWithExplanation": {
+        "properties": {
+          "subject_id": {
+            "type": "integer",
+            "title": "Subject Id"
+          },
+          "hadm_id": {
+            "type": "integer",
+            "title": "Hadm Id"
+          },
+          "prediction_time": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Prediction Time"
+          },
+          "model_version": {
+            "type": "string",
+            "title": "Model Version"
+          },
+          "raw_probability": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Raw Probability"
+          },
+          "risk_probability": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Risk Probability"
+          },
+          "threshold": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Threshold"
+          },
+          "management_group": {
+            "type": "string",
+            "enum": [
+              "집중관리군",
+              "표준관리군"
+            ],
+            "title": "Management Group"
+          },
+          "explanation": {
+            "$ref": "#/components/schemas/Explanation"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "subject_id",
+          "hadm_id",
+          "prediction_time",
+          "model_version",
+          "raw_probability",
+          "risk_probability",
+          "threshold",
+          "management_group",
+          "explanation"
+        ],
+        "title": "PredictionWithExplanation"
+      },
+      "RiskFactor": {
+        "properties": {
+          "feature": {
+            "type": "string",
+            "title": "Feature"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "shap_pp": {
+            "type": "number",
+            "title": "Shap Pp"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "increase",
+              "decrease"
+            ],
+            "title": "Direction"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "feature",
+          "value",
+          "shap_pp",
+          "direction"
+        ],
+        "title": "RiskFactor"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      }
+    }
+  }
+}

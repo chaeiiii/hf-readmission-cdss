@@ -1,0 +1,110 @@
+{
+  "columns": [
+    "age",
+    "los_days",
+    "has_af_prior",
+    "has_ihd_prior",
+    "has_htn_prior",
+    "has_vhd_prior",
+    "has_ckd_prior",
+    "has_dm_prior",
+    "has_copd_prior",
+    "creatinine_first",
+    "creatinine_last",
+    "bun_first",
+    "bun_last",
+    "sodium_first",
+    "sodium_last",
+    "potassium_first",
+    "potassium_last",
+    "hemoglobin_first",
+    "hemoglobin_last",
+    "wbc_first",
+    "wbc_last",
+    "bicarbonate_first",
+    "bicarbonate_last",
+    "glucose_first",
+    "glucose_last",
+    "gender",
+    "rx_loop_diuretic_pre24h_enteral",
+    "rx_beta_blocker_pre24h_enteral",
+    "rx_acei_pre24h_enteral",
+    "rx_arb_pre24h_enteral",
+    "rx_mra_pre24h_enteral",
+    "creatinine_first_missing",
+    "creatinine_last_missing",
+    "bun_first_missing",
+    "bun_last_missing",
+    "sodium_first_missing",
+    "sodium_last_missing",
+    "potassium_first_missing",
+    "potassium_last_missing",
+    "hemoglobin_first_missing",
+    "hemoglobin_last_missing",
+    "wbc_first_missing",
+    "wbc_last_missing",
+    "bicarbonate_first_missing",
+    "bicarbonate_last_missing",
+    "glucose_first_missing",
+    "glucose_last_missing",
+    "heart_rate",
+    "qrs_duration",
+    "qtc_bazett",
+    "ecg_af_status",
+    "ecg_lbbb_status",
+    "ecg_lvh_status",
+    "echo_lvef",
+    "echo_lvedd",
+    "echo_la_dimen"
+  ],
+  "comorbidity_columns": [
+    "has_af_prior",
+    "has_ihd_prior",
+    "has_htn_prior",
+    "has_vhd_prior",
+    "has_ckd_prior",
+    "has_dm_prior",
+    "has_copd_prior"
+  ],
+  "train_n": 4540,
+  "validation_n": 926,
+  "model_config": {
+    "device": "cuda:0",
+    "n_estimators": 4,
+    "random_state": 42,
+    "fit_mode": "low_memory",
+    "memory_saving_mode": "auto",
+    "inference_precision": "float32"
+  },
+  "physical_gpu": 1,
+  "ICD_statuses": [
+    "\uacfc\uac70 \uc785\uc6d0 \uc5c6\uc74c",
+    "\uacfc\uac70 \uc785\uc6d0 \uc788\uc74c\u00b7ICD \uc5c6\uc74c",
+    "\uacfc\uac70 ICD \uc788\uc74c",
+    "\ud655\uc778 \ubd88\uac00"
+  ],
+  "ICD_source": "data/processed/prior_admissions_comorbidities_v2.csv",
+  "D2_enabled": true,
+  "provenance": {
+    "inputs": {
+      "hf_clinical_master_48h.parquet": {
+        "bytes": 1992280,
+        "mtime_ns": 1796182403537234314
+      },
+      "hf_multimodal_structured_48h.parquet": {
+        "bytes": 618046,
+        "mtime_ns": 1796187494411858776
+      }
+    },
+    "reference_sha256": "a6628052f52dcc6b9af523d03c888d28d570d68fcaf2cd5fa92e99c17b2be39f",
+    "design_sha256": "9ec18b5349ea0187aedf108c72a8bd63c42ec326937f71b80934211c36ad3220",
+    "experiment_sha256": "ef40a6593daf0d7589b40a77a73739edc5f1ed552e8747d5af2231b9e031fda2",
+    "splits": [
+      "train",
+      "validation"
+    ],
+    "physical_gpu": 1,
+    "comorbidity_code_sha256": "783dbcccbb004ac072965b267d5139f5cf12ebfefcbf997ede87ee9579ff46aa",
+    "prior_icd_table_sha256": "74dc4c6759d6ec2d41c22596d9519206bd98512b53c6407a6239c2cf1611640f"
+  }
+}

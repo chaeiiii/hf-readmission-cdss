@@ -1,0 +1,9 @@
+{
+  "model": "C2",
+  "seed": 42,
+  "validation_n": 926,
+  "features": 49,
+  "threshold": 0.3318370701379372,
+  "baseline_max_error": 0.0,
+  "model_sha256": "be062355e7d9deadf85e3f20432cb93753d6ed12da7019484bf1dc1444aa745b"
+}

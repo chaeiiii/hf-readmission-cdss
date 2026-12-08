@@ -1,0 +1,36 @@
+{
+  "validation_n": 926,
+  "patients": 631,
+  "positives": 248,
+  "fold_count": 5,
+  "shuffle": true,
+  "seed": 42,
+  "estimator": {
+    "C": "inf",
+    "solver": "lbfgs",
+    "max_iter": 2000
+  },
+  "epsilon": 1e-06,
+  "ECE_edges": [
+    0.0,
+    0.1,
+    0.2,
+    0.30000000000000004,
+    0.4,
+    0.5,
+    0.6000000000000001,
+    0.7000000000000001,
+    0.8,
+    0.9,
+    1.0
+  ],
+  "fixed_thresholds": [
+    0.25,
+    0.3,
+    0.35,
+    0.4
+  ],
+  "S5_sha256": "a6628052f52dcc6b9af523d03c888d28d570d68fcaf2cd5fa92e99c17b2be39f",
+  "C2_sha256": "0071776646ea2011c7b472de6c4032e3e9fd886c5aba8f2dbf3ac99731ae95f8",
+  "frozen_S5_threshold": 0.3294966258804802
+}
