@@ -20,7 +20,7 @@ from sklearn.metrics import (
     log_loss
 )
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "data/processed"
 FINAL = ROOT / "results/final_s5_48h_fp32"
 

@@ -1,7 +1,7 @@
-# Final S5 Model
+# 이전 S5 모델의 학습·평가·설명 기록
 
 심부전 입원 환자의 퇴원 후 30일 이내 비계획 재입원
-위험을 예측하는 HeartLink 최종 모델이다.
+위험을 예측했던 이전 HeartLink 모델이다. 현재 운영 모델은 [C2](../../final_model/README.md)다.
 
 ## 모델 설정
 
@@ -50,7 +50,7 @@
 
 ## Reproduction
 
-프로젝트 루트를 기준으로 실행한다.
+프로젝트 루트를 기준으로 실행한다. 예를 들어 모델 재로딩 검증은 `python experiments/s5_final/verify_final_s5_reload_48h.py`를 사용한다.
 
 원본 학습 결과 경로:
 results/structured_48h_fp32_01/

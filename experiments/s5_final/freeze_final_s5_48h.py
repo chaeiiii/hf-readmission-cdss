@@ -10,7 +10,7 @@ import pandas as pd
 
 from sklearn.linear_model import LogisticRegression
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 RES = ROOT / "results"
 
 SOURCE = RES / "structured_48h_fp32_01"

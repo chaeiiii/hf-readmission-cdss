@@ -17,14 +17,14 @@ from sklearn.metrics import (
 )
 from sklearn.linear_model import LogisticRegression
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 FINAL = ROOT / "results/final_s5_48h_fp32"
 OUT = ROOT / "results/final_s5_test_48h_01"
 
 assert not OUT.exists()
 
 # Reuse verified preprocessing
-source = ROOT / "final_model/verify_final_s5_reload_48h.py"
+source = ROOT / "experiments/s5_final/verify_final_s5_reload_48h.py"
 code = source.read_text()
 
 start_marker = "# Align saved reference predictions"

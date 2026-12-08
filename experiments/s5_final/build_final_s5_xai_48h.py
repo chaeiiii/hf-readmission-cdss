@@ -11,7 +11,7 @@ import shap
 
 from tabpfn.model_loading import load_fitted_tabpfn_model
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 FINAL = ROOT / "results/final_s5_48h_fp32"
 TEST = ROOT / "results/final_s5_test_48h_01"
 OUT = ROOT / "results/final_s5_xai_48h_01"
@@ -19,7 +19,7 @@ OUT = ROOT / "results/final_s5_xai_48h_01"
 assert not OUT.exists()
 
 # Reuse verified test input pipeline
-source = ROOT / "final_model/evaluate_final_s5_test_48h.py"
+source = ROOT / "experiments/s5_final/evaluate_final_s5_test_48h.py"
 code = source.read_text()
 
 marker = "# Verify final artifacts"
