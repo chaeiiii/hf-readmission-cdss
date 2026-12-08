@@ -79,7 +79,7 @@ def _check_content(draft, edit_map):
 def revision_validation_snapshot(review):
     """Keep server verification results with the version they describe."""
     return {key: review[key] for key in (
-        "semantic_validation", "objective_validation", "priority_education", "pending_manual_components",
+        "semantic_validation", "objective_validation", "priority_education", "pending_manual_components", "reuse_metadata",
     ) if key in review}
 
 

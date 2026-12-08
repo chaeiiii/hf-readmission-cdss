@@ -12,6 +12,7 @@ results/
 *.faiss
 *.csv
 *.json
+!backend/rag/fixtures/d001_revision_minimal.json
 *.tar.gz
 
 # Internal guideline documents

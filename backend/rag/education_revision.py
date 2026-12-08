@@ -16,6 +16,7 @@ if __package__:
     from .education_response import build_education_response
     from .education_revision_diagnostics import RevisionModelMetrics, measure
     from .education_revision_state import issue_revision_state, revision_validation_snapshot, verify_revision_state
+    from .education_revision_reuse import fingerprint, reusable, restore_review, attach_metadata
     from .experiments.patient_education_retrieval.run_demo001_education_experiment import organize_categories
 else:
     from education_guide_generator import (
@@ -27,6 +28,7 @@ else:
     from education_response import build_education_response
     from education_revision_diagnostics import RevisionModelMetrics, measure
     from education_revision_state import issue_revision_state, revision_validation_snapshot, verify_revision_state
+    from education_revision_reuse import fingerprint, reusable, restore_review, attach_metadata
     from experiments.patient_education_retrieval.run_demo001_education_experiment import organize_categories
 
 
@@ -136,6 +138,9 @@ def _revision_writing_guidance(instruction):
         "기존 의미, 필수 교육 목적, 적용 조건, 주의사항과 확정 임상정보를 모두 보존하세요.",
         "유의어만 바꾸기보다 읽는 순서와 문장 구조를 실제로 개선하세요. "
         "원문이 이미 요청에 맞고 개선할 부분이 없으면 원문을 그대로 반환하세요.",
+        "단어를 하나씩 치환하지 말고 문장 전체를 자연스럽게 다시 구성하세요. "
+        "어려운 용어를 풀어 쓸 때 앞뒤에서 이미 설명한 같은 의미를 반복하지 마세요. "
+        "적용 조건과 주의사항, 의료진에게 알릴 행동은 누락하거나 약화하지 마세요.",
         *goals,
     ])
 
@@ -433,6 +438,18 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
 
     try:
         baseline_draft = payload["draft"]
+        snapshot = payload.get("validation_snapshot", {})
+        reuse_key, use_reuse, reuse_reason = None, False, "manual"
+        if not manual:
+            try:
+                reuse_key = fingerprint(generator, context, semantic_llm)
+                use_reuse, reuse_reason = reusable(snapshot, baseline_draft, context, origin, reuse_key)
+            except (KeyError, ValueError, TypeError, OSError):
+                # Incompatible cache metadata can never authorize reuse or block the full path.
+                reuse_key, use_reuse, reuse_reason = None, False, "cache_unavailable"
+        if trace is not None:
+            trace.metadata["semantic_reuse"] = use_reuse
+            trace.metadata["reuse_reason"] = reuse_reason
         if trace is not None:
             if semantic_llm is not None:
                 semantic_llm = RevisionModelMetrics(semantic_llm, trace, "reviewer_llm")
@@ -453,7 +470,12 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
                 trace.record_review(stage, result, diagnostics)
             return result
 
-        baseline = review_at("baseline_reviewer", baseline_draft, baseline_origins)
+        if use_reuse:
+            with measure(trace, "baseline_reviewer"):
+                rules = reviewer.review_rules(deepcopy(baseline_draft), context, direct_revision_origins=baseline_origins)
+                baseline = restore_review(rules, snapshot)
+        else:
+            baseline = review_at("baseline_reviewer", baseline_draft, baseline_origins)
         if not _rule_passed(baseline):
             return rejected("revision_baseline_rules_or_evidence_failed", "baseline_rules")
         if manual and not _same_json(baseline.get("draft"), baseline_draft):
@@ -484,6 +506,19 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
         candidate_origins = dict(baseline_origins)
         if origin["method"] == "direct":
             candidate_origins[target_key] = DIRECT_REVISION_ORIGINS[mode]
+        if not manual:
+            section = next(s for s in baseline_draft["sections"] if s["module_id"] == origin["module_id"])
+            changed = next(s for s in candidate["sections"] if s["module_id"] == origin["module_id"])
+            reviewer.revision_request = {
+                "module_id": origin["module_id"], "knowledge_id": origin["knowledge_id"],
+                "instruction": instruction, "original_body": section["components"][origin["component_index"]]["body"],
+                "candidate_body": changed["components"][origin["component_index"]]["body"],
+                "adjacent_passages": [p["body"] for p in changed["components"]
+                                      if p["knowledge_id"] != origin["knowledge_id"]],
+            }
+            if use_reuse:
+                reviewer.semantic_reuse = {r["module_id"]: r for r in snapshot["semantic_validation"]["sections"]
+                                           if r["module_id"] != origin["module_id"]}
         review = review_at(stage, candidate, candidate_origins)
         stage = "adoption_checks"
         if manual:
@@ -506,7 +541,15 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
                 elif "rule_validation" in reason:
                     stage = "candidate_rules"
                 return rejected(reason, stage)
+            check = next((r for r in review["semantic_validation"].get("sections", [])
+                          if r["module_id"] == origin["module_id"]), {})
+            quality = check.get("revision_quality", {})
+            if quality.get("meaning_preserved") is False:
+                return rejected("revision_semantic_validation_failed", "candidate_semantic")
+            if not quality or not all(value is True for value in quality.values()):
+                return rejected("revision_candidate_failed", "candidate_quality")
             review["validation_scope"] = "rules_semantic_objectives"
+            attach_metadata(review, reuse_key, snapshot.get("reuse_metadata") if use_reuse else None)
 
         stage = "response_build"
         with measure(trace, stage):

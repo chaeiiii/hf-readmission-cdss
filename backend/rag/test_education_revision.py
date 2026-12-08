@@ -14,6 +14,10 @@ from education_revision_state import SECRET_ENV, issue_revision_state, revision_
 import test_education_guide_generator as fixtures
 
 
+QUALITY_PASS = {"request_fulfilled": True, "readable": True,
+                "no_semantic_duplicates": True, "meaning_preserved": True}
+
+
 class EducationRevisionTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {SECRET_ENV: "synthetic revision test key"}))
@@ -198,6 +202,7 @@ class EducationRevisionTests(unittest.TestCase):
             semantic = Mock()
             semantic.generate.side_effect = [
                 json.dumps({"verdict": "supported", "supported_evidence_ids": ["SUPPLEMENT"],
+                            "revision_quality": QUALITY_PASS,
                             "objective_mentions": {"EDU_02c.SUPPLEMENT": text}})
                 for text in (self.draft["sections"][0]["components"][1]["text"], candidate_body)
             ]
@@ -360,7 +365,8 @@ class EducationRevisionTests(unittest.TestCase):
             if quote:
                 mentions[f"EDU_02c.{kid}"] = body
             replies.append({"evidence_assessments": {kid: "supported" if supported else "not_supported",
-                                                     "SUPPLEMENT": "supported"}, "objective_mentions": mentions})
+                                                     "SUPPLEMENT": "supported"}, "objective_mentions": mentions,
+                            "revision_quality": QUALITY_PASS})
         semantic = Mock()
         semantic.generate.side_effect = [json.dumps(reply) for reply in replies]
         return semantic
@@ -678,6 +684,7 @@ class DirectTestRevisionTests(unittest.TestCase):
         self.writer.generate.return_value = json.dumps({"body": self.candidate})
         self.semantic.generate.return_value = json.dumps({
             "verdict": "supported", "supported_evidence_ids": [self.kid],
+            "revision_quality": QUALITY_PASS,
             "objective_mentions": {f"{self.mid}.{self.kid}": displayed},
         })
         for edit in ({"mode": "direct", "replacement_body": self.candidate},
@@ -862,6 +869,7 @@ class SourceBasedDirectRevisionTests(unittest.TestCase):
                 self.writer.generate.return_value = json.dumps({"body": body})
                 self.semantic.generate.reset_mock()
                 payload = {"verdict": verdict, "supported_evidence_ids": [kid] if verdict == "supported" else []}
+                payload["revision_quality"] = QUALITY_PASS
                 if preservation is not None:
                     payload["direct_source_preservation"] = preservation
                 self.semantic.generate.return_value = json.dumps(payload)
