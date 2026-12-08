@@ -1,7 +1,7 @@
 """Conservative, server-derived eligibility for signed revision review reuse.
 
 Call only after signature verification and fresh whole-draft rule/evidence checks.
-Mutable model tags intentionally cannot populate or consume this cache.
+Model calls keep their tag; only server-resolved digests identify cached reviews.
 Set HEARTLINK_REVISION_REUSE_ENABLED=1 to opt in; it is off by default.
 """
 
@@ -10,11 +10,64 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import re
 from time import time
+
+if __package__:
+    from .llm_client import normalize_model_digest
+else:
+    from llm_client import normalize_model_digest
 
 
 MAX_AGE_SECONDS = 3600
+
+
+class ModelIdentityGuard:
+    """Request-local identity checks, including every model call's failure path.
+
+    Lookup failures are sticky: full validation may continue, but cannot mint
+    reusable metadata. A changed identity can never produce an adopted result.
+    """
+
+    def __init__(self, client):
+        self.client = client
+        self.model = getattr(client, "model", None)
+        self.base_url = getattr(client, "base_url", None)
+        self.context_budget = getattr(client, "context_budget", None)
+        self.reference_digest = None
+        self.unavailable = self.changed = self.require_verified = False
+        self.check()
+
+    @property
+    def verified_digest(self):
+        return None if self.unavailable or self.changed else self.reference_digest
+
+    def check(self):
+        try:
+            digest = normalize_model_digest(self.client.get_model_digest())
+        except Exception:
+            digest = None
+        if digest is None:
+            self.unavailable = True
+        elif self.reference_digest is None:
+            self.reference_digest = digest
+        elif digest != self.reference_digest:
+            self.changed = True
+        if self.model != getattr(self.client, "model", None) or self.base_url != getattr(self.client, "base_url", None):
+            self.changed = True
+
+    def _assert_identity(self):
+        if self.changed or self.require_verified and self.verified_digest is None:
+            raise RuntimeError("revision_model_identity_unverified")
+
+    def generate(self, prompt):
+        self.check()
+        self._assert_identity()
+        try:
+            result = self.client.generate(prompt)
+        finally:
+            self.check()
+        self._assert_identity()
+        return result
 
 
 def _digest(value):
@@ -23,9 +76,10 @@ def _digest(value):
 
 
 def fingerprint(generator, context, model):
-    identity = getattr(model, "model", None)
-    if not isinstance(identity, str) or not re.fullmatch(r"(?:[^\s]+@)?sha256:[0-9a-f]{64}", identity):
+    if not isinstance(model, ModelIdentityGuard) or model.verified_digest is None:
         return None
+    identity = {"tag": model.model, "digest": model.verified_digest,
+                "server": model.base_url if isinstance(model.base_url, str) else None}
     policy_files = ("education_revision.py", "education_revision_reuse.py", "education_guide_review.py",
                     "education_guide_generator.py", "education_revision_state.py", "patient_guide_validator.py",
                     "education_context_builder.py", "education_planner.py", "education_evidence_planner.py",

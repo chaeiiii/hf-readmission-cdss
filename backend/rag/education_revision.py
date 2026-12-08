@@ -16,7 +16,7 @@ if __package__:
     from .education_response import build_education_response
     from .education_revision_diagnostics import RevisionModelMetrics, measure
     from .education_revision_state import issue_revision_state, revision_validation_snapshot, verify_revision_state
-    from .education_revision_reuse import fingerprint, reusable, restore_review, attach_metadata
+    from .education_revision_reuse import ModelIdentityGuard, fingerprint, reusable, restore_review, attach_metadata
     from .experiments.patient_education_retrieval.run_demo001_education_experiment import organize_categories
 else:
     from education_guide_generator import (
@@ -28,7 +28,7 @@ else:
     from education_response import build_education_response
     from education_revision_diagnostics import RevisionModelMetrics, measure
     from education_revision_state import issue_revision_state, revision_validation_snapshot, verify_revision_state
-    from education_revision_reuse import fingerprint, reusable, restore_review, attach_metadata
+    from education_revision_reuse import ModelIdentityGuard, fingerprint, reusable, restore_review, attach_metadata
     from experiments.patient_education_retrieval.run_demo001_education_experiment import organize_categories
 
 
@@ -440,13 +440,25 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
         baseline_draft = payload["draft"]
         snapshot = payload.get("validation_snapshot", {})
         reuse_key, use_reuse, reuse_reason = None, False, "manual"
+        identity_guards = {}
         if not manual:
+            def guard(client):
+                if client is None:
+                    return None
+                if id(client) not in identity_guards:
+                    identity_guards[id(client)] = ModelIdentityGuard(client)
+                return identity_guards[id(client)]
+
+            semantic_llm, llm = guard(semantic_llm), guard(llm)
             try:
-                reuse_key = fingerprint(generator, context, semantic_llm)
+                reuse_key = (fingerprint(generator, context, semantic_llm)
+                             if all(checked.verified_digest is not None for checked in identity_guards.values()) else None)
                 use_reuse, reuse_reason = reusable(snapshot, baseline_draft, context, origin, reuse_key)
             except (KeyError, ValueError, TypeError, OSError):
                 # Incompatible cache metadata can never authorize reuse or block the full path.
                 reuse_key, use_reuse, reuse_reason = None, False, "cache_unavailable"
+            for checked in identity_guards.values():
+                checked.require_verified = use_reuse
         if trace is not None:
             trace.metadata["semantic_reuse"] = use_reuse
             trace.metadata["reuse_reason"] = reuse_reason
@@ -548,6 +560,13 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
                 return rejected("revision_semantic_validation_failed", "candidate_semantic")
             if not quality or not all(value is True for value in quality.values()):
                 return rejected("revision_candidate_failed", "candidate_quality")
+            for checked in identity_guards.values():
+                checked.check()
+            if (any(checked.changed for checked in identity_guards.values())
+                    or use_reuse and any(checked.verified_digest is None for checked in identity_guards.values())):
+                return rejected("revision_review_or_response_failed", "model_identity")
+            if any(checked.verified_digest is None for checked in identity_guards.values()):
+                reuse_key = None
             review["validation_scope"] = "rules_semantic_objectives"
             attach_metadata(review, reuse_key, snapshot.get("reuse_metadata") if use_reuse else None)
 

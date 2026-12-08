@@ -1,6 +1,7 @@
 
 
 from dataclasses import dataclass
+import re
 
 import requests
 
@@ -41,6 +42,13 @@ class ContextBudget:
 DEFAULT_CONTEXT_BUDGET = ContextBudget()
 
 
+def normalize_model_digest(value):
+    if not isinstance(value, str):
+        return None
+    raw = value.removeprefix("sha256:")
+    return "sha256:" + raw if re.fullmatch(r"[0-9a-f]{64}", raw) else None
+
+
 @dataclass(frozen=True)
 class OllamaGeneration:
     text: str
@@ -75,6 +83,27 @@ class OllamaClient:
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.context_budget = context_budget
+
+    def get_model_digest(self):
+        """Resolve this tag from Ollama metadata without loading or generating a model."""
+        tag = self.model
+        if not isinstance(tag, str) or not tag:
+            return None
+        if ":" not in tag.rsplit("/", 1)[-1]:
+            tag += ":latest"
+        try:
+            response = requests.get(f"{self.base_url}/api/tags", timeout=5)
+            if not response.ok:
+                return None
+            payload = response.json()
+            rows = payload.get("models") if isinstance(payload, dict) else None
+            if not isinstance(rows, list):
+                return None
+            matches = [row for row in rows if isinstance(row, dict)
+                       and row.get("name", row.get("model")) == tag]
+            return normalize_model_digest(matches[0].get("digest")) if len(matches) == 1 else None
+        except (requests.RequestException, ValueError, TypeError):
+            return None
 
     def generate(self, prompt):
         return self.generate_with_metrics(prompt).text

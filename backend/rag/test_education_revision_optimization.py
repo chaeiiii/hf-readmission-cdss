@@ -11,7 +11,7 @@ from education_guide_composition import compose_education_guide_with_edit_map
 from education_guide_review import EducationGuideReview
 from education_revision import apply_education_revision
 from education_revision_diagnostics import RevisionDiagnostics
-from education_revision_reuse import attach_metadata, fingerprint
+from education_revision_reuse import ModelIdentityGuard, attach_metadata, fingerprint
 from education_revision_state import issue_revision_state, revision_validation_snapshot
 import test_education_revision as helpers
 
@@ -25,7 +25,8 @@ class RevisionOptimizationTests(unittest.TestCase):
         self.f.setUp()
         self.generator, self.context, self.binding = self.f.generator, self.f.context, self.f.binding
         self.writer, self.semantic = Mock(), Mock()
-        self.writer.model = self.semantic.model = "sha256:" + "c" * 64
+        self.writer.model = self.semantic.model = "synthetic:revision"
+        self.writer.get_model_digest.return_value = self.semantic.get_model_digest.return_value = "sha256:" + "c" * 64
         self.data = json.loads(Path(__file__).with_name("fixtures").joinpath(
             "d001_revision_minimal.json").read_text(encoding="utf-8"))
         self.configure(self.data["original"])
@@ -73,7 +74,7 @@ class RevisionOptimizationTests(unittest.TestCase):
         self.assertIsNotNone(self.draft, review)
         self.original_review = review
         if cached:
-            attach_metadata(review, fingerprint(self.generator, self.context, self.semantic))
+            attach_metadata(review, fingerprint(self.generator, self.context, ModelIdentityGuard(self.semantic)))
         self.issue(review)
 
     def respond(self, prompt, quality=None):
@@ -260,18 +261,71 @@ class RevisionOptimizationTests(unittest.TestCase):
         self.writer.generate.assert_not_called()
 
     def test_expiry_model_and_context_change_disable_reuse(self):
-        for variant in ("expired", "model", "mutable_tag", "context"):
+        for variant in ("expired", "model", "lookup_failure", "context"):
             with self.subTest(variant=variant):
                 expired_at = self.state["payload"]["validation_snapshot"]["reuse_metadata"]["verified_at"] + 3601
                 with patch("education_revision_reuse.time", return_value=expired_at) if variant == "expired" else patch.dict("os.environ", {}):
-                    if variant == "model": self.semantic.model = "sha256:" + "d" * 64
-                    if variant == "mutable_tag": self.semantic.model = "mutable:latest"
+                    if variant == "model": self.semantic.get_model_digest.return_value = "sha256:" + "d" * 64
+                    if variant == "lookup_failure": self.semantic.get_model_digest.return_value = None
                     if variant == "context": self.context = dict(self.context, emphasis_order=["EDU_02c"])
                     result = self.apply()
                 self.assertEqual(result["status"], "accepted", result)
                 self.assertFalse(self.trace.metadata["semantic_reuse"])
                 self.assertEqual(self.semantic.generate.call_count, 2)
-                self.semantic.model = "sha256:" + "c" * 64
+                self.semantic.get_model_digest.return_value = "sha256:" + "c" * 64
+
+    def test_digest_lookup_failure_uses_full_review_without_reuse_metadata(self):
+        self.semantic.get_model_digest.return_value = None
+        result = self.apply()
+        self.assertEqual(result["status"], "accepted", result)
+        self.assertFalse(self.trace.metadata["semantic_reuse"])
+        self.assertEqual(self.semantic.generate.call_count, 2)
+        self.assertNotIn("reuse_metadata", result["revision_state"]["payload"]["validation_snapshot"])
+
+    def test_writer_lookup_failure_also_disables_reuse_and_metadata(self):
+        self.writer.get_model_digest.return_value = None
+        result = self.apply()
+        self.assertEqual(result["status"], "accepted", result)
+        self.assertFalse(self.trace.metadata["semantic_reuse"])
+        self.assertNotIn("reuse_metadata", result["revision_state"]["payload"]["validation_snapshot"])
+
+    def test_transient_lookup_failure_does_not_mint_metadata_after_recovery(self):
+        digest = "sha256:" + "c" * 64
+        self.semantic.get_model_digest.side_effect = [digest, digest, None, digest, digest, digest]
+        with patch.dict("os.environ", {"HEARTLINK_REVISION_REUSE_ENABLED": "0"}):
+            result = self.apply()
+        self.assertEqual(result["status"], "accepted", result)
+        self.assertNotIn("reuse_metadata", result["revision_state"]["payload"]["validation_snapshot"])
+
+    def test_digest_change_and_late_lookup_failure_never_adopt_reused_result(self):
+        original = deepcopy(self.state)
+        digest, changed = "sha256:" + "c" * 64, "sha256:" + "d" * 64
+        for sequence in ([digest, digest, changed], [digest, digest, digest, changed],
+                         [digest, digest, None], [digest, digest, digest, None]):
+            with self.subTest(sequence=sequence):
+                self.semantic.get_model_digest.side_effect = sequence
+                result = self.apply()
+                self.assertEqual(result["status"], "rejected", result)
+                self.assertNotIn("revision_state", result)
+                self.assertEqual(self.state, original)
+
+    def test_changed_model_is_rejected_on_full_review_path_too(self):
+        digest, changed = "sha256:" + "c" * 64, "sha256:" + "d" * 64
+        # The final check discovers a change after both full semantic reviews.
+        self.semantic.get_model_digest.side_effect = [digest, digest, digest, digest, digest, changed]
+        with patch.dict("os.environ", {"HEARTLINK_REVISION_REUSE_ENABLED": "0"}):
+            result = self.apply()
+        self.assertEqual(result["status"], "rejected", result)
+        self.assertEqual(self.trace.failure_stage, "model_identity")
+        self.assertNotIn("revision_state", result)
+
+    def test_generator_digest_change_never_adopts_candidate(self):
+        digest = "sha256:" + "c" * 64
+        self.writer.get_model_digest.side_effect = [digest, digest, "sha256:" + "d" * 64]
+        result = self.apply()
+        self.assertEqual(result["status"], "rejected", result)
+        self.assertNotIn("revision_state", result)
+        self.semantic.generate.assert_not_called()
 
 
 if __name__ == "__main__":
