@@ -80,16 +80,6 @@ def _check_manual_medication_actions(original, replacement, module_id):
         raise ValueError("manual_medication_instruction_needs_review")
 
 
-def _manual_source_revision_key(text):
-    # Recognize a small set of presentation-only changes. Preserve the actual
-    # teaching text and its qualifiers when a clinician elects rules-only editing.
-    text = normalize("NFKC", text)
-    text = re.sub(r"(?:도움이 됩니다|도움을 줍니다)", "도움이 됩니다", text)
-    text = re.sub(r"(?:해\s*주세요|하세요)", "하세요", text)
-    text = re.sub(r"(?:이에요|예요|입니다)(?=[.!?\s]|$)", "입니다", text)
-    return _text_key(text.rstrip(".!。！"))
-
-
 def _target_origin(edit_map, target):
     fields = ("category_id", "block_id", "line_index")
     if (not isinstance(target, dict) or target.keys() != set(fields)
@@ -270,9 +260,8 @@ def _build_candidate(draft, origin, generator, context, *, mode, replacement_bod
         raise ValueError("revision_protected_education_content")
     if mode == "direct":
         _check_manual_medication_actions(original["body"], component["body"], module_id)
-        if (entry.get("source_based_revision")
-                and _manual_source_revision_key(original["body"]) != _manual_source_revision_key(component["body"])):
-            raise ValueError("revision_manual_source_content_changed")
+        # Clinician prose need not match the KN text. Structural/clinical rules
+        # still apply; _apply_manual_validation invalidates prior AI support.
 
     candidate = deepcopy(draft)
     revised = next(row for row in candidate["sections"] if row["module_id"] == module_id)

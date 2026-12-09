@@ -534,6 +534,28 @@ class EducationRevisionTests(unittest.TestCase):
             semantic=self.direct_semantic(prior=normalized))
         self.assertEqual(unchanged["reason"], "revision_unchanged")
 
+    def test_manual_medication_education_changes_preserve_prescriptions_and_history(self):
+        self.configure_diuretic()
+        original = deepcopy(self.state)
+        body = "이 약에 대해 궁금한 점을 적어 진료 때 질문하세요."
+        semantic = Mock()
+        first = self.apply_direct_target({"mode": "direct", "replacement_body": body}, semantic=semantic)
+        self.assertEqual(first["status"], "accepted", first)
+        signed = verify_revision_state(first["revision_state"], **dict(self.binding, base_version=2))
+        part = signed["draft"]["sections"][0]["components"][0]
+        self.assertEqual(part["body"], body)
+        self.assertEqual(part["body_origin"], "manual_revision")
+        self.assertEqual(part["confirmed_medications"], ["furosemide"])
+        self.assertEqual(signed["draft"]["confirmed_clinical_plan"], self.draft["confirmed_clinical_plan"])
+        self.assertEqual(signed["draft"]["sections"][0]["evidence"], self.draft["sections"][0]["evidence"])
+        second = self.apply_direct_target({"mode": "direct", "replacement_body": body + " 질문을 기록해 두세요."},
+                                          state=first["revision_state"], version=2, semantic=semantic)
+        self.assertEqual(second["status"], "accepted", second)
+        self.assertEqual(second["version"], 3)
+        self.assertEqual(self.state, original)
+        semantic.generate.assert_not_called()
+        self.llm.generate.assert_not_called()
+
     def test_kn012_manual_blocks_new_medication_directions_without_issuing_state(self):
         self.configure_diuretic()
         base = issue_revision_state(self.draft, self.state["payload"]["edit_map"], **dict(self.binding, base_version=4))
@@ -843,10 +865,21 @@ class SourceBasedDirectRevisionTests(unittest.TestCase):
                              ("EDU_09b", "콩팥 상태를 고려해 식사 지침을 확인해 주세요.")):
             edited = self.apply(mid, mode="direct", replacement_body=wording)
             self.assertEqual(edited["status"], "accepted", edited)
-        for replacement in ("체중을 확인해 주세요.", "같은 조건에서 체중을 확인하세요. 다른 치료가 필요합니다."):
-            rejected = self.apply("EDU_03a", mode="direct", replacement_body=replacement)
-            self.assertEqual(rejected["reason"], "revision_manual_source_content_changed")
-            self.assertNotIn("revision_state", rejected)
+        for replacement in ("체중을 확인해 주세요.",
+                            "같은 조건에서 체중을 확인하세요. 상담할 질문을 적어 두세요.",
+                            "진료 때 생활 속 어려움을 의료진에게 알려 주세요."):
+            with self.subTest(replacement=replacement):
+                edited = self.apply("EDU_03a", mode="direct", replacement_body=replacement)
+                self.assertEqual(edited["status"], "accepted", edited)
+                draft = edited["revision_state"]["payload"]["draft"]
+                section = next(row for row in draft["sections"] if row["module_id"] == "EDU_03a")
+                self.assertEqual(section["components"][0]["body"], replacement)
+                self.assertEqual(draft["confirmed_clinical_plan"], self.draft["confirmed_clinical_plan"])
+                validation = edited["guide_content"]["validation"]
+                self.assertEqual(validation["validation_scope"], "rules_only")
+                self.assertEqual(validation["semantic_validation"]["status"], "not_run")
+                self.assertEqual(validation["pending_manual_components"][0]["objective_status"], "inclusion_not_verified")
+                self.assertFalse(edited["patient_release_enabled"])
         self.writer.generate.assert_not_called()
         self.semantic.generate.assert_not_called()
 
