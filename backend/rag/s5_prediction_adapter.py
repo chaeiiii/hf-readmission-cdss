@@ -1,12 +1,19 @@
 
-"""Adapt the S5 prediction API response to B's education input contract."""
+"""Adapt C2/S5 prediction responses without changing B's public request shape."""
 
+from copy import deepcopy
 from math import isfinite
 
 if __package__:
     from .education_planner import S5_RISK_THRESHOLD
+    from .prediction_contract import (
+        C2_MODEL_VERSION, C2_RISK_THRESHOLD, build_shap_context, validate_additivity,
+    )
 else:
     from education_planner import S5_RISK_THRESHOLD
+    from prediction_contract import (
+        C2_MODEL_VERSION, C2_RISK_THRESHOLD, build_shap_context, validate_additivity,
+    )
 
 
 FEATURE_ALIASES = {
@@ -46,8 +53,9 @@ def _validate_risk(prediction):
         prediction.get("threshold"), "threshold"
     )
 
-    if threshold != S5_RISK_THRESHOLD:
-        raise ValueError("S5 threshold mismatch")
+    expected_threshold = C2_RISK_THRESHOLD if prediction.get("model_version") == C2_MODEL_VERSION else S5_RISK_THRESHOLD
+    if threshold != expected_threshold:
+        raise ValueError("Model threshold mismatch")
 
     expected = (
         "집중관리군"
@@ -85,6 +93,9 @@ def _convert_feature(row, expected_direction=None):
     name = row.get("feature")
     if not isinstance(name, str) or not name.strip():
         raise ValueError("Missing SHAP feature name")
+    original_name = row.get("original_feature", name)
+    if not isinstance(original_name, str) or not original_name.strip():
+        raise ValueError("Invalid original SHAP feature name")
     direction = row.get("direction")
     if direction not in ("increase", "decrease") or (expected_direction is not None and direction != expected_direction):
         raise ValueError("SHAP direction mismatch")
@@ -93,7 +104,7 @@ def _convert_feature(row, expected_direction=None):
         raise ValueError("Invalid SHAP contribution for direction")
     return {
         "feature": FEATURE_ALIASES.get(name, name),
-        "original_feature": row.get("original_feature", name),
+        "original_feature": original_name,
         "value": _feature_field(row, "value", "feature_value"),
         "shap_value_pp": contribution,
         "direction": direction,
@@ -144,11 +155,11 @@ def _convert_explanation(explanation):
         "top_features": features,
         "shap_status": "computed",
         "shap_base_probability": base,
-        "shap_reconstruction_error": None,
+        "shap_reconstruction_error": explanation.get("additivity_error"),
     }
 
 
-def adapt_s5_payload(payload):
+def adapt_prediction_payload(payload):
     """Normalize a synthetic C payload without changing its input object."""
 
     if not isinstance(payload, dict):
@@ -163,6 +174,10 @@ def adapt_s5_payload(payload):
     if not isinstance(prediction, dict):
         raise ValueError("Expected model_result object")
 
+    raw_shap = {"explanation": deepcopy(prediction.get("explanation")),
+                "top_features": deepcopy(prediction.get("top_features"))}
+    explanation_used = None
+
     for key in ("subject_id", "hadm_id"):
         outer_id = _normalize_id(result.get(key))
         model_id = _normalize_id(prediction.get(key))
@@ -175,13 +190,14 @@ def adapt_s5_payload(payload):
 
     version = prediction.get("model_version")
     if "risk_probability" in prediction:
-        if version != "S5_48H_FP32":
-            raise ValueError("Unsupported S5 model version")
+        if version not in ("S5_48H_FP32", C2_MODEL_VERSION):
+            raise ValueError("Unsupported prediction model version")
         if "readmission_probability" in prediction:
             raise ValueError("Ambiguous probability fields")
         prediction["readmission_probability"] = prediction.pop("risk_probability")
-        prediction.update(_convert_explanation(prediction.get("explanation")))
-    elif version in ("S5_48H_FP32", "MOCK_UI_TEST_NOT_CLINICAL"):
+        explanation_used = prediction.get("explanation")
+        prediction.update(_convert_explanation(explanation_used))
+    elif version in ("S5_48H_FP32", "MOCK_UI_TEST_NOT_CLINICAL", C2_MODEL_VERSION):
         features = prediction.get("top_features", [])
         if not isinstance(features, list):
             raise ValueError("Invalid SHAP feature list")
@@ -192,4 +208,23 @@ def adapt_s5_payload(payload):
     if prediction.get("management_group") == "일반관리군":
         prediction["management_group"] = "표준관리군"
     _validate_risk(prediction)
+    features = prediction["top_features"]
+    if version == C2_MODEL_VERSION and any(
+            row["value"] is not None and (type(row["value"]) not in (int, float, str)
+                or (type(row["value"]) in (int, float) and not isfinite(row["value"]))) for row in features):
+        raise ValueError("Invalid C2 SHAP feature value")
+    for direction in ("increase", "decrease"):
+        if sum(row["direction"] == direction for row in features) > 5:
+            raise ValueError(f"Invalid SHAP list: {direction}")
+    additivity = validate_additivity(explanation_used, features, prediction["readmission_probability"],
+                                     required=version == C2_MODEL_VERSION)
+    source_features = ([*explanation_used["risk_increasing_factors"], *explanation_used["risk_decreasing_factors"]]
+                       if explanation_used is not None else raw_shap["top_features"] or [])
+    prediction["raw_shap"] = raw_shap
+    prediction["shap_context"] = build_shap_context(features, version, additivity, source_features=source_features)
     return result
+
+
+def adapt_s5_payload(payload):
+    """Compatibility entry point used by both existing B API endpoints."""
+    return adapt_prediction_payload(payload)

@@ -21,7 +21,7 @@ B의 교육 자료 생성 API는 C의 백엔드에서 통합한 환자 임상정
 
 | 필드 | 자료형 | 설명 |
 |---|---|---|
-| age | integer | 환자 나이 |
+| age | number | 환자 나이. C2는 0 이상 수치를 사용 |
 | gender | string | 성별 |
 | admitted_at | string | 입원 시각 |
 | expected_discharge_date | string | 퇴원 예정일 |
@@ -64,7 +64,7 @@ inpatient_medication_snapshot은 as_of, route_scope, lookback_hours, flags를 �
 
 ## 3. 예측 결과(model_result)
 
-A의 S5 API 응답을 model_result에 포함하여 전달합니다.
+A의 C2 또는 기존 S5 API 응답을 model_result에 포함하여 전달합니다. B의 바깥 요청 구조는 유지합니다.
 
 | A의 응답 필드 | B 내부 사용 방식 |
 |---|---|
@@ -72,18 +72,25 @@ A의 S5 API 응답을 model_result에 포함하여 전달합니다.
 | hadm_id | 입원 ID 일치 검증 |
 | model_version | 모델 버전 확인 |
 | risk_probability | readmission_probability로 변환 |
-| threshold | 최종 S5 임계값 검증 |
+| threshold | 모델 버전별 고정 임계값 검증 |
 | management_group | 관리군 일치 검증 |
 | explanation | SHAP 정보 변환 |
 
 ### 3.1 관리군 분류
 
-최종 S5 임계값: 0.3294966258804802
+| 모델 버전 | 고정 임계값 |
+|---|---|
+| C2_48H_FP32_V1 | 0.33 |
+| S5_48H_FP32 | 0.3294966258804802 |
+
+기존 MOCK_UI_TEST_NOT_CLINICAL 형식은 S5 임계값을 사용하는 합성 테스트용으로 유지합니다.
 
 - 표준관리군: 예측 확률이 임계값 미만
 - 집중관리군: 예측 확률이 임계값 이상
 
 반올림 전 확률을 사용하며, 임계값 또는 관리군이 일치하지 않는 요청은 거부합니다.
+
+관리군 판정에는 Platt 보정된 risk_probability를 사용합니다. raw_probability는 보정 전 참고값이며 판정 기준이 아닙니다. B 내부의 readmission_probability는 이 보정 확률을 보존한 값입니다.
 
 ### 3.2 SHAP 정보
 
@@ -93,12 +100,29 @@ A의 explanation 내부 위험 증가·감소 요인을 B의 top_features 형식
 - 기여도 단위는 %p를 유지합니다.
 - 원본 SHAP 변수명은 original_feature에 보존합니다.
 - SHAP 설명이 없는 경우 not_computed로 처리합니다.
+- Permutation SHAP / platt_calibrated / percentage_point와 방향별 최대 5개 제한을 유지합니다.
 
-현재 지원하는 교육 관련 SHAP 변수는 크레아티닌, BUN, 나트륨, 칼륨 및 입원 이력입니다.
+1단계에서는 기존 Planner용 top_features를 변경하지 않고 다음 내부 연결 지점을 추가합니다. 이 필드는 B 요청의 추가 필수 항목이나 새로운 응답 필드가 아닙니다.
 
-집중관리군에서 양의 SHAP 기여도를 가진 요인 중 확정된 환자 정보 및 검증된 교육 내용과 연결되는 항목만 중점 교육에 활용합니다.
+| 내부 필드 | 의미 |
+|---|---|
+| raw_shap | 변환 전 explanation 및 flat top_features의 복사본 |
+| shap_context.features | 수신한 모든 요인의 원래 변수명, original_feature, 값, 방향, %p 기여도 및 의미 |
+| shap_context.education_management_features | 최소 필터를 통과한 구조화 요인. 증가·감소 모두 유지 |
+| shap_context.excluded_features | 제외 변수명과 사유 |
+| shap_context.additivity_validation | 필터 전 원본 전체 요인과 잔여 기여도에 대한 수치 검증 |
+
+education_management_features에서는 값이 null, Unknown, no_ecg인 요인과 변수명이 *_missing인 요인만 제외합니다. 약물 0/1, 성별, 나이, los_days, 허용된 ECG 상태, 교육 목표 미매핑 변수도 보존합니다. 별도의 기여도 임계값이나 추가 개수 제한을 적용하지 않습니다. 원본 설명과 호환용 top_features는 이 필터로 줄이지 않습니다.
+
+C2의 49개 변수 의미는 docs/c2_reference/PREPROCESSING_SPEC.md를 따릅니다. first/last 및 기간별 원래 이름을 유지하며, 기존 S5 Planner 별칭은 planner_feature로 함께 보존합니다. 미정의 변수는 이름과 값을 보존하고 정의 미확인으로 표시합니다. 미확인 단위와 원천 계산 규칙은 추가하지 않습니다. 약물 플래그는 확정 퇴원 처방·실제 복용이 아니며, ECG 상태는 확정 진단으로 승격하지 않습니다.
+
+C2 explanation이 있으면 other_contribution_pp, reconstructed_probability, additivity_error가 필요합니다. base_probability + (필터 전 증가·감소 기여도 합 + other_contribution_pp) / 100을 재계산하고 보고된 재구성값·오차와 비교합니다. B의 확률 단위 수치 검증 허용오차는 1e-6이며, SHAP 기여도 필터가 아닙니다. A의 공식 허용오차를 가정한 값도 아닙니다. 가산성 불일치는 입력 오류로 거부합니다. 기존 S5 설명에서 검증 메타데이터가 없으면 not_provided로 기록합니다. 원본 explanation은 그대로 보존하고 additivity_error를 기존 shap_reconstruction_error에도 연결합니다.
+
+현재 Planner의 교육 매핑과 검증 후 우선교육 선택 정책은 유지합니다. 구조화 요인의 공통 환자 분석·의료진 확인 사항·교육 목표·KN·프롬프트·Agent 활용은 이번 단계에 포함하지 않습니다. 감소 요인 전용 교육 모듈도 추가하지 않습니다.
 
 기존 MOCK_UI_TEST_NOT_CLINICAL 형식도 합성 환자 테스트용으로 지원합니다.
+
+C2에서 제외된 동반질환과 입원 이력은 clinical_context로 계속 전달할 수 있습니다. C2 SHAP으로 간주하거나 A의 예측 요청에 추가하지 않습니다.
 
 ## 4. 확정 퇴원 관리 정보(discharge_plan)
 

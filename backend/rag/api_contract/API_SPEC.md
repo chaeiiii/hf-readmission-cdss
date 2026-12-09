@@ -7,7 +7,7 @@
 - 임베딩 모델: BAAI/bge-m3
 - 근거 조회: Direct Lookup 및 RAG
 - 생성 대상: 환자별 퇴원 교육 자료
-- 입력 정보: 환자 임상정보, S5 예측 결과 및 SHAP, 확정 퇴원 관리 정보
+- 입력 정보: 환자 임상정보, C2 또는 기존 S5 예측 결과 및 SHAP, 확정 퇴원 관리 정보
 - API 구현 및 내부 HTTP 기능 검증 완료
 - 합성 환자 기반 내부 테스트 전용
 
@@ -47,10 +47,12 @@ JSON 예시는 합성 환자 기반이며 실제 환자의 임상정보가 아�
 | hadm_id | string 또는 integer | 입원 ID |
 | is_synthetic | boolean | 합성 환자 여부. true 필수 |
 | clinical_context | object | 환자 임상정보 |
-| model_result | object | S5 예측 결과 및 SHAP |
+| model_result | object | C2 또는 기존 S5 예측 결과 및 SHAP |
 | discharge_plan | object | 확정 퇴원 관리 정보 |
 
-A의 S5 API 응답은 model_result에 포함하여 전달합니다. B의 API 내부에서 기존 교육 자료 생성 규격으로 변환합니다.
+A의 API 응답은 model_result에 포함하여 전달합니다. C2_48H_FP32_V1은 보정된 risk_probability와 임계값 0.33을 사용하고, 기존 S5 지원은 유지합니다. B의 요청 구조와 생성·AI 수정 엔드포인트는 변경하지 않습니다.
+
+원본 SHAP과 최소 필터링된 구조화 SHAP은 내부 입력 문맥에 분리하여 보존합니다. 세부 규격은 INPUT_SPEC.md의 3절을 따릅니다. 기존 교육 생성·검증·우선교육 정책과 응답 구조는 유지하며, 새로운 교육 목표·프롬프트·Agent 기능이나 반복 예측·자동 갱신은 추가하지 않습니다.
 
 ## 5. 응답 데이터
 

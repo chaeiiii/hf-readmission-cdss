@@ -11,6 +11,11 @@ text, inpatient drugs and raw lab values do not establish eligibility.
 import json
 from pathlib import Path
 
+if __package__:
+    from .prediction_contract import C2_MODEL_VERSION, C2_RISK_THRESHOLD
+else:
+    from prediction_contract import C2_MODEL_VERSION, C2_RISK_THRESHOLD
+
 
 DEFAULT_MODULES = Path(__file__).resolve().parent / "data" / "education_modules_v4.json"
 
@@ -276,7 +281,9 @@ _INTENSIVE_GROUP = "\uc9d1\uc911\uad00\ub9ac\uad70"
 
 def _risk_policy(prediction=None):
     """Resolve a group from the internal probability and check supplied metadata."""
-    policy = {"status": "pending_confirmation", "threshold": S5_RISK_THRESHOLD,
+    threshold = (C2_RISK_THRESHOLD if isinstance(prediction, dict)
+                 and prediction.get("model_version") == C2_MODEL_VERSION else S5_RISK_THRESHOLD)
+    policy = {"status": "pending_confirmation", "threshold": threshold,
               "general": {"active": False}, "intensive": {"active": False},
               "assigned_group": None, "additional_followup_required": None}
     if prediction is None:
@@ -288,9 +295,9 @@ def _risk_policy(prediction=None):
     probability = prediction["readmission_probability"]
     if type(probability) not in (int, float) or not 0 <= probability <= 1:
         return dict(policy, reason="invalid_probability")
-    if "threshold" in prediction and prediction["threshold"] != S5_RISK_THRESHOLD:
+    if "threshold" in prediction and prediction["threshold"] != threshold:
         return dict(policy, reason="threshold_mismatch")
-    intensive = probability >= S5_RISK_THRESHOLD
+    intensive = probability >= threshold
     group = _INTENSIVE_GROUP if intensive else _STANDARD_GROUP
     if "management_group" in prediction and prediction["management_group"] != group:
         return dict(policy, reason="management_group_mismatch")
