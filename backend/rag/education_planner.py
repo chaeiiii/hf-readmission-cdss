@@ -316,7 +316,7 @@ class EducationPlanner:
         self.knowledge = {item["id"]: item for item in document["knowledge_items"]}
         self.slots = {slot for module in self.modules for slot in module["confirmed_data_slots"]}
 
-    def plan(self, confirmed_facts=None, confirmed_data=None, *, shap_top_features=(), prediction=None):
+    def plan(self, confirmed_facts=None, confirmed_data=None, *, shap_top_features=(), prediction=None, patient=None):
         data = confirmed_data if confirmed_data is not None else {}
         present = _available_slots(data, self.slots)
         facts = _conditions(confirmed_facts if confirmed_facts is not None else {}, data, present)

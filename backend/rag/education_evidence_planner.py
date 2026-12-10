@@ -198,12 +198,12 @@ class EducationEvidencePlanner:
         self.modules_path = modules_path
         self.planner = EducationPlanner(modules_path)
 
-    def plan(self, confirmed_facts, confirmed_data, *, shap_top_features=(), prediction=None):
+    def plan(self, confirmed_facts, confirmed_data, *, shap_top_features=(), prediction=None, patient=None):
         if not isinstance(confirmed_facts, dict) or not isinstance(confirmed_data, dict):
             raise ValueError("Expected confirmed_facts and confirmed_data objects")
         tests = [] if confirmed_facts.get("confirmed_followup_tests") is False else _confirmed_tests(confirmed_data)
         education_plan = self.planner.plan(confirmed_facts, confirmed_data, shap_top_features=shap_top_features,
-                                          prediction=prediction)
+                                          prediction=prediction, patient=patient)
         modules, requirements, queries = [], {}, {}
         selected_ids = {row["module_id"] for row in education_plan["selected"]}
         catalog_modules = {row["id"]: row for row in self.planner.modules}
@@ -249,7 +249,7 @@ class EducationEvidencePlanner:
         if discharge.get("synthetic_test_only") is not True or discharge.get("patient_release_enabled") is not False:
             raise ValueError("An internal synthetic discharge fixture is required")
         facts, data = discharge["confirmed_facts"], discharge["confirmed_data"]
-        result = self.plan(facts, data, shap_top_features=_shap_topics(prediction), prediction=prediction)
+        result = self.plan(facts, data, shap_top_features=_shap_topics(prediction), prediction=prediction, patient=patient)
         result["synthetic_test_only"] = True
         return result, facts, data
 
