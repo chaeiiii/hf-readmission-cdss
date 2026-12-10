@@ -23,6 +23,9 @@ def _concept(feature):
     base = name.rsplit("_", 1)[0] if name.endswith(("_first", "_last")) else name
     if base in PERFORMED_TEST_KNOWLEDGE:
         return base
+    for concept, (code, _) in PERFORMED_TEST_KNOWLEDGE.items():
+        if base == code:
+            return concept
     return _shap_concept(name)
 
 
@@ -130,6 +133,14 @@ class EducationGoalPlanner:
                 # Observation supports a candidate explanation only. It does not
                 # satisfy confirmed test plans or alter catalog applicability.
                 kids = row["candidate_knowledge_ids"] if facts.get("confirmed_heart_failure") is True else []
+                eligible = (selected_module or {}).get("direct_candidate_ids", [])
+                if kids and all(kid in eligible for kid in kids):
+                    row.update(status="candidate", knowledge_ids=kids)
+                    row["evidence_links"] = [{"knowledge_id": kid,
+                        "evidence_refs": self.knowledge[kid].get("evidence_refs", []),
+                        "status": "withheld", "reason": "evidence_validation_required",
+                        "runtime_use_enabled": False, "patient_release_enabled": False} for kid in kids]
+                    continue
                 row.update(status="withheld", hold_category="evidence_gap" if kids else "clinician_confirmation_required",
                            reason="evidence_validation_required" if kids else "confirmed_heart_failure_required")
             elif selected_module is None:

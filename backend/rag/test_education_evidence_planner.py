@@ -23,8 +23,8 @@ class EducationEvidencePlannerTests(unittest.TestCase):
 
     def test_demo_modules_evidence_and_queries(self):
         routes = {row["module_id"]: row for row in self.result["modules"]}
-        self.assertEqual(len(routes), 17)
-        self.assertEqual(len(self.result["education_plan"]["excluded"]), 10)
+        self.assertEqual(len(routes), 18)
+        self.assertEqual(len(self.result["education_plan"]["excluded"]), 9)
         self.assertEqual(routes["EDU_02c"]["required_evidence_ids"], ["KN_008", "KN_009", "KN_010", "KN_012"])
         self.assertEqual(routes["EDU_02b"]["route"], "confirmed_data_only")
         self.assertEqual(routes["EDU_08a"]["route"], "confirmed_data_only")
@@ -38,7 +38,7 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         self.assertEqual(routes["EDU_04a"]["required_evidence_ids"], ["KN_083"])
         self.assertEqual(routes["EDU_09a"]["required_evidence_ids"], ["KN_024"])
         self.assertEqual(routes["EDU_09a"]["shared_module_ids"], ["EDU_SHARED_LAB_01"])
-        self.assertEqual(list(self.result["queries"]), ["EDU_02c"])
+        self.assertEqual(list(self.result["queries"]), ["EDU_02c", "EDU_09b"])
         # Patient lab goals select the individual explanations; required test
         # purposes remain, while the unfocused optional panel query is omitted.
         self.assertNotIn("EDU_08c", self.result["queries"])
@@ -300,6 +300,14 @@ class EducationEvidencePlannerTests(unittest.TestCase):
             if chunk["knowledge_id"] in {"KN_069", "KN_070"}:
                 labels = chunk["module_applicability"]["EDU_02c"]["required_confirmations"]
                 labels[0] = "\ud655\uc815 \ud1f4\uc6d0 \ucc98\ubc29\uc758 \uc57d\uba85"
+        # Applicability display labels changed for observed-test education and
+        # general CKD counseling. Existing indexed text and all other metadata stay intact.
+        # v3 legacy rows retain their labels; rebuilt v4 rows use the current
+        # catalog labels. Compare content and non-display metadata on both paths.
+        for chunk in existing["chunks"] + exported["chunks"]:
+            for mid in ("EDU_08c", "EDU_09b"):
+                if mid in chunk.get("module_applicability", {}):
+                    chunk["module_applicability"][mid].pop("required_confirmations", None)
         self.assertEqual(exported["chunks"], existing["chunks"])
         self.assertEqual(exported["counts"]["direct_lookup_excluded"], 40)
         self.assertIn({"knowledge_id": "KN_083", "reason": "direct_lookup"}, exported["excluded_items"])

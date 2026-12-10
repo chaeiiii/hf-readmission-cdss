@@ -15,10 +15,10 @@ import math
 from pathlib import Path
 
 if __package__:
-    from .education_planner import DEFAULT_MODULES, _available_slots, _conditions, _objective_plan, _goal_objectives
+    from .education_planner import DEFAULT_MODULES, _available_slots, _conditions, _objective_plan, _goal_objectives, _performed_test_facts, _module_knowledge_requirements, _unmet_groups
     from .patient_education_retriever import _applicable, _citations, _runtime_approved
 else:
-    from education_planner import DEFAULT_MODULES, _available_slots, _conditions, _objective_plan, _goal_objectives
+    from education_planner import DEFAULT_MODULES, _available_slots, _conditions, _objective_plan, _goal_objectives, _performed_test_facts, _module_knowledge_requirements, _unmet_groups
     from patient_education_retriever import _applicable, _citations, _runtime_approved
 
 
@@ -133,6 +133,8 @@ class EducationContextBuilder:
             return None, "unknown_or_wrong_evidence_type"
         if not self._knowledge_allowed(item, mode):
             return None, "knowledge_not_approved"
+        if _unmet_groups(facts, _module_knowledge_requirements(module, kid)):
+            return None, "conditions_unmet"
         mid = module["id"]
         row = dict(item, module_ids=item["related_module_ids"],
                    module_applicability={mid: module["applicability"]})
@@ -214,6 +216,9 @@ class EducationContextBuilder:
         separate_instructions = self.instruction_policy.get("assembly") == "independent_of_evidence"
         instruction_keys = set(self._instruction_keys(clean_data)) if separate_instructions else set()
         present = _available_slots(clean_data, self.slots | instruction_keys)
+        performed = _performed_test_facts(plan.get("performed_test_inputs", {}), self.knowledge)
+        clean_facts.update({key: value for key, value in performed.items()
+                            if key not in blocked_slots and clean_facts.get(key) is not False})
         facts = _conditions(clean_facts, clean_data, present)
         can_use, direct_enabled, rag_enabled = self._access(plan)
         seen_modules, evidence, inconsistent = set(), {}, set()

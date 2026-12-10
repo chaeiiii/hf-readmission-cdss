@@ -8,6 +8,7 @@ Drug classes and test codes are normalized by the caller. Unstructured chart
 text, inpatient drugs and raw lab values do not establish eligibility.
 """
 
+from copy import deepcopy
 import json
 from math import isfinite
 from pathlib import Path
@@ -33,9 +34,9 @@ MODULE_CONFIRMATIONS = {
     "EDU_07a": (("confirmed_activity_instructions_and_current_status",),),
     "EDU_07b": (("confirmed_activity_symptom_response_plan",),),
     "EDU_07c": (("confirmed_cardiac_rehabilitation_plan",),),
-    "EDU_08c": (("confirmed_explainable_test_plan",),),
+    "EDU_08c": (("confirmed_explainable_test_plan", "confirmed_performed_test_education_context"),),
     "EDU_09a": (("confirmed_renal_followup_plan",),),
-    "EDU_09b": (("confirmed_ckd_education_need",),),
+    "EDU_09b": (("confirmed_ckd",),),
     "EDU_10a": (("confirmed_discharge_medications", "clinician_confirmed_electrolyte_management_need"),),
     "EDU_11a": (("confirmed_prior_admission_history",),),
     "EDU_11b": (("confirmed_execution_barrier_or_support_need",),),
@@ -315,6 +316,13 @@ def _matching_medications(medications, groups, facts, *, required_formulations=N
     return list(names.values())
 
 
+def _module_knowledge_requirements(module, kid):
+    scope = module.get("specialized_knowledge_confirmation", {})
+    if scope and kid not in scope["general_counseling_knowledge_ids"]:
+        return [(scope["condition"],)]
+    return []
+
+
 def _objective_plan(module, knowledge, facts, data):
     definitions = module["v4_knowledge_linkage"]["evidence_objectives"]
     raw_tests = _records(data.get("confirmed_followup_tests"), "code") or ()
@@ -337,7 +345,8 @@ def _objective_plan(module, knowledge, facts, data):
             kid = link["knowledge_id"]
             item = knowledge[kid]
             groups = [*_requirements(item["applicability"]),
-                      *_requirements(link.get("additional_applicability", {}))]
+                      *_requirements(link.get("additional_applicability", {})),
+                      *_module_knowledge_requirements(module, kid)]
             for group in groups:
                 for key in group:
                     if _medication_condition(key):
@@ -346,6 +355,8 @@ def _objective_plan(module, knowledge, facts, data):
             if kid == "KN_013":
                 codes = ["digoxin_level"]
             matching_codes = [code for code in codes if code in tests]
+            performed = item.get("performed_test_education", {})
+            observed_purpose = facts.get(performed.get("condition")) is True
             if kid == "KN_065":
                 has_combination = bool(tests & {"bun", "serum_creatinine"}
                                        and tests & {"serum_sodium", "serum_potassium"})
@@ -356,11 +367,45 @@ def _objective_plan(module, knowledge, facts, data):
             medication_matches = module["id"] != "EDU_02c" or bool(_matching_medications(
                 medications, groups, confirmed, required_formulations=link.get("required_formulations")))
             applies = (module_applies and medication_matches
-                       and not _unmet_groups(confirmed, groups) and (not codes or bool(matching_codes)))
+                       and not _unmet_groups(confirmed, groups) and (not codes or bool(matching_codes) or observed_purpose))
             candidates.append(dict(link, lookup_mode=link.get("lookup_mode", item["intended_use_after_approval"]),
                                    applicable=applies, confirmed_test_codes=matching_codes))
         objectives.append(dict(definition, candidates=candidates))
     return objectives
+
+def _performed_test_facts(inputs, knowledge):
+    """Derive education scope, never a prescription, diagnosis or future test plan."""
+    patient, prediction = inputs.get("patient", {}), inputs.get("prediction", {})
+    if not _risk_policy(prediction)["intensive"]["active"] or prediction.get("shap_status") != "computed":
+        return {}
+    lab_data = patient.get("labs", {})
+    labs = lab_data.get("items", []) if isinstance(lab_data, dict) else []
+    features = prediction.get("top_features", [])
+    if not isinstance(labs, list) or not isinstance(features, list):
+        return {}
+    result = {}
+    for item in knowledge.values():
+        rule = item.get("performed_test_education")
+        if not rule:
+            continue
+        for row in features:
+            if not isinstance(row, dict):
+                continue
+            feature, contribution = _normalized(row.get("feature")), row.get("shap_value_pp")
+            if (feature not in rule["model_features"] or row.get("direction") != "increase"
+                    or type(contribution) not in (int, float) or not isfinite(contribution) or contribution <= 0):
+                continue
+            if "feature_value" in row and _normalized(str(row["feature_value"])) in {"none", "nan", "null", "", "missing", "inf", "-inf", "infinity", "-infinity", "true", "false"}:
+                continue
+            time = feature.rsplit("_", 1)[-1]
+            if any(isinstance(lab, dict) and _normalized(lab.get("lab_code")) in rule["lab_codes"]
+                   and type(lab.get(f"{time}_value")) in (int, float)
+                   and isfinite(lab[f"{time}_value"]) for lab in labs):
+                result[rule["condition"]] = True
+    if result:
+        result["confirmed_performed_test_education_context"] = True
+    return result
+
 
 def _goal_objectives(objectives, focus):
     """Select optional education from existing goals; retain every required objective."""
@@ -433,10 +478,18 @@ class EducationPlanner:
         present = _available_slots(data, self.slots)
         facts = _conditions(confirmed_facts if confirmed_facts is not None else {}, data, present)
         policy = _risk_policy(prediction)
+        # Keep only lab/SHAP inputs needed to recheck the educational scope downstream.
+        performed_inputs = deepcopy({"patient": {"labs": (patient or {}).get("labs", {})},
+            "prediction": {key: prediction[key] for key in (
+                "model_version", "readmission_probability", "threshold", "management_group",
+                "shap_status", "top_features") if key in prediction} if isinstance(prediction, dict) else {}})
+        performed_facts = _performed_test_facts(performed_inputs, self.knowledge)
+        facts.update({key: value for key, value in performed_facts.items() if facts.get(key) is not False})
         goal_plan = self.goal_planner.plan(facts, data, patient=patient,
                                           shap_top_features=shap_top_features, risk_policy=policy)
         goal_modules = {goal["module_id"] for goal in goal_plan["goals"]
-                        if goal["path"] == "confirmed_context"}
+                        if goal["path"] == "confirmed_context" or (
+                            goal["path"] == "performed_test_explanation" and performed_facts)}
         selected, excluded, shared = [], [], set()
         by_id, matches = {}, {}
         for module in self.modules:
@@ -477,6 +530,8 @@ class EducationPlanner:
             by_id[mid] = entry
             shared.update(module["shared_module_ids"])
             linkage = module["v4_knowledge_linkage"]
+            entry["goal_evidence_ids"] = [kid for kid in linkage.get("goal_candidate_knowledge_ids", [])
+                if not _unmet_groups(facts, _requirements(self.knowledge[kid]["applicability"]))]
             if "evidence_objectives" in linkage:
                 entry["evidence_objectives"] = _objective_plan(module, self.knowledge, facts, data)
             for kind, field in (("direct", "direct_lookup_candidate_knowledge_ids"),
@@ -488,7 +543,8 @@ class EducationPlanner:
                             or item.get("intended_retrieval_audience") == "clinician_review_only"):
                         entry["excluded_candidates"].append({"id": kid, "reason": "review_only"})
                         continue
-                    missing = _unmet_groups(facts, _requirements(item["applicability"]))
+                    missing = _unmet_groups(facts, (*_requirements(item["applicability"]),
+                        *_module_knowledge_requirements(module, kid)))
                     if missing:
                         entry["excluded_candidates"].append(
                             {"id": kid, "reason": "conditions_unmet", "condition_groups": missing})
@@ -518,6 +574,14 @@ class EducationPlanner:
         for row in personalization["shap_candidates"] + personalization["clinical_candidates"]:
             ids = focus.setdefault(row["module_id"], [])
             ids.extend(kid for kid in row["knowledge_ids"] if kid not in ids)
+        for row in selected:
+            ids = focus.setdefault(row["module_id"], [])
+            eligible = row["direct_candidate_ids"] + row["rag_candidate_ids"]
+            ids.extend(kid for kid in row.get("goal_evidence_ids", []) if kid in eligible and kid not in ids)
+        for goal in goal_plan["goals"]:
+            if goal["path"] == "performed_test_explanation" and goal["status"] == "candidate":
+                ids = focus.setdefault(goal["module_id"], [])
+                ids.extend(kid for kid in goal["knowledge_ids"] if kid not in ids)
         goal_plan["focus_knowledge_ids"] = focus
         emphasis = {}
         for row in personalization["shap_candidates"] + personalization["clinical_candidates"]:
@@ -527,6 +591,7 @@ class EducationPlanner:
             "selected": selected, "excluded": excluded, "emphasis_order": order,
             "shared_module_ids": [mid for mid in by_id if mid in shared],
             "risk_policy": policy, "personalization": personalization, "goal_plan": goal_plan,
+            "performed_test_inputs": performed_inputs if performed_facts else {},
             "status": "offline_candidates_only",
             "direct_lookup_enabled": False, "rag_search_enabled": False,
             "runtime_use_enabled": False, "patient_release_enabled": False,

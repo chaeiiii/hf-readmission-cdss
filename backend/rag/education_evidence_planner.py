@@ -217,6 +217,13 @@ class EducationEvidencePlanner:
                 route, ids, questions, uncovered = _objective_coverage(row, tests, self.planner.knowledge)
             else:
                 route, ids, questions, uncovered = _coverage(row, confirmed_facts, tests, self.planner.knowledge)
+            goal_ids = [kid for kid in row.get("goal_evidence_ids", [])
+                        if kid in row["direct_candidate_ids"] + row["rag_candidate_ids"]]
+            ids = list(dict.fromkeys(ids + goal_ids))
+            rag_goals = [kid for kid in goal_ids if kid in row["rag_candidate_ids"]]
+            if rag_goals and not objective_based and row["rag_allowed_by_module_policy"]:
+                questions.append(" ".join(self.planner.knowledge[kid]["title"] for kid in rag_goals))
+                route = "rag_needed_if_approved"
             if ids:
                 requirements[mid] = ids
             if questions:
