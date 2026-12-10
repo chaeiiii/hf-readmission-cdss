@@ -6,10 +6,10 @@ from pathlib import Path
 
 if __package__:
     from .education_context_builder import EducationContextBuilder
-    from .education_planner import DEFAULT_MODULES, EducationPlanner, _shap_concept
+    from .education_planner import DEFAULT_MODULES, EducationPlanner
 else:
     from education_context_builder import EducationContextBuilder
-    from education_planner import DEFAULT_MODULES, EducationPlanner, _shap_concept
+    from education_planner import DEFAULT_MODULES, EducationPlanner
 
 
 CODE_ONLY = {"EDU_02b", "EDU_08a"}
@@ -79,9 +79,9 @@ def _shap_topics(prediction):
     for row in features:
         if not isinstance(row, dict) or not isinstance(row.get("feature"), str):
             raise ValueError("Expected a SHAP feature name")
-        concept = _shap_concept(row["feature"])
-        if concept is not None and concept not in topics:
-            topics.append(concept)
+        feature = row["feature"].strip().casefold()
+        if feature not in topics:
+            topics.append(feature)
     return topics
 
 
@@ -227,6 +227,8 @@ class EducationEvidencePlanner:
                 modules[-1]["evidence_objectives"] = row["evidence_objectives"]
         return {
             "education_plan": education_plan, "modules": modules,
+            "goal_evidence": {goal["goal_id"]: goal["evidence_links"]
+                              for goal in education_plan["goal_plan"]["goals"]},
             "required_evidence": requirements, "queries": queries,
             "patient_release_enabled": False,
         }

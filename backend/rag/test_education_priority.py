@@ -73,6 +73,16 @@ class EducationPriorityTests(unittest.TestCase):
                                       prediction=self.intensive)
         self.assertIs(standard["education_plan"].pop("risk_policy")["additional_followup_required"], False)
         self.assertIs(intensive["education_plan"].pop("risk_policy")["additional_followup_required"], True)
+        standard_personalization = standard["education_plan"].pop("personalization")
+        intensive_personalization = intensive["education_plan"].pop("personalization")
+        self.assertEqual(standard_personalization["shap_candidates"], [])
+        self.assertTrue(intensive_personalization["shap_candidates"])
+        self.assertEqual(intensive["education_plan"].pop("emphasis_order")[0], "EDU_08c")
+        standard["education_plan"].pop("emphasis_order")
+        standard["education_plan"].pop("goal_plan")
+        intensive["education_plan"].pop("goal_plan")
+        standard.pop("goal_evidence")
+        intensive.pop("goal_evidence")
         self.assertEqual(standard, intensive)
         self.assertEqual(len(standard["education_plan"]["selected"]), 21)
         context = self.planner.build_context(self.planning, self.facts, self.data)
@@ -109,7 +119,7 @@ class EducationPriorityTests(unittest.TestCase):
             self.assertNotIn(text, prompt)
         self.assertFalse(intensive["patient_release_enabled"])
 
-    def test_g0_feature_mapping_filters_unknown_and_missing_indicators(self):
+    def test_feature_mapping_withholds_unknown_and_missing_indicators_with_reasons(self):
         features = [f"{lab}_{position}" for lab in ("creatinine", "bun", "sodium", "potassium")
                     for position in ("first", "last")]
         ignored = ["egfr", "egfr_last", "creatinine_first_missing", "bun_last_missing",
@@ -118,8 +128,12 @@ class EducationPriorityTests(unittest.TestCase):
         prediction = dict(self.intensive, top_features=[
             {"feature": name} for name in ignored + features + ["prior_admission_count"]
         ])
-        self.assertEqual(_shap_topics(prediction), ["creatinine", "bun", "sodium", "potassium",
-                                                   "prior_admission_count"])
+        self.assertEqual(_shap_topics(prediction), ignored + features + ["prior_admission_count"])
+        result = self.planner.plan(self.facts, self.data, shap_top_features=_shap_topics(prediction),
+                                   prediction=prediction)
+        withheld = result["education_plan"]["personalization"]["withheld"]
+        self.assertTrue(set(ignored) <= {row["feature"] for row in withheld
+                                        if row["reason"] == "no_existing_education_mapping"})
 
     def test_priority_admission_count_reuses_only_selected_verified_text_once(self):
         mid = "EDU_11a"

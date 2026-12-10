@@ -9,6 +9,7 @@ text, inpatient drugs and raw lab values do not establish eligibility.
 """
 
 import json
+from math import isfinite
 from pathlib import Path
 
 if __package__:
@@ -70,9 +71,26 @@ SHAP_TEST_CODES = {
     "sodium": "serum_sodium",
     "potassium": "serum_potassium",
 }
+# Map model inputs to existing curriculum only; these never establish facts.
 SHAP_EMPHASIS = {
     **dict.fromkeys(SHAP_TEST_CODES, ("EDU_08c",)),
+    "albumin": ("EDU_08c",),
     "prior_admission_count": ("EDU_11a",),
+    "has_ckd_prior": ("EDU_09a", "EDU_09b", "EDU_SHARED_LAB_01"),
+    "has_dm_prior": ("EDU_02c",),
+    "echo_lvef": ("EDU_01c",),
+    **dict.fromkeys(("rx_acei", "rx_arb", "rx_arni", "rx_beta_blocker", "rx_mra",
+                     "rx_sglt2i", "rx_loop_diuretic"), ("EDU_02c",)),
+}
+FEATURE_KNOWLEDGE = {
+    "creatinine": {"KN_059"}, "bun": {"KN_060"}, "sodium": {"KN_062"},
+    "potassium": {"KN_063"}, "albumin": {"KN_064"}, "has_dm_prior": {"KN_050"},
+    "rx_acei": {"KN_007", "KN_046", "KN_047", "KN_048"},
+    "rx_arb": {"KN_007", "KN_047", "KN_048"},
+    "rx_arni": {"KN_008", "KN_047", "KN_048"},
+    "rx_beta_blocker": {"KN_009", "KN_048", "KN_051"},
+    "rx_mra": {"KN_010"}, "rx_sglt2i": {"KN_011", "KN_050", "KN_052", "KN_069", "KN_070"},
+    "rx_loop_diuretic": {"KN_012", "KN_014", "KN_049"},
 }
 
 
@@ -84,10 +102,80 @@ def _shap_concept(feature):
     name = _normalized(feature)
     if name in SHAP_EMPHASIS:
         return name
-    base, _, suffix = name.rpartition("_")
-    if suffix in {"first", "last"} and base in SHAP_TEST_CODES:
-        return base
+    if name in {f"prior_admission_count_{days}d" for days in (30, 90, 365)}:
+        return "prior_admission_count"
+    for suffix in ("_first", "_last", "_pre24h_enteral", "_pre48h_enteral"):
+        if name.endswith(suffix) and name[:-len(suffix)] in SHAP_EMPHASIS:
+            return name[:-len(suffix)]
     return None
+
+
+def _clinical_features(patient):
+    """Read observed fields without deriving diagnoses, prescriptions or test plans."""
+    features = []
+    def add(name, value, *, flag=False):
+        if type(value) in (int, float) and isfinite(value) and (not flag or value > 0):
+            features.append(name)
+    for name, value in patient.items():
+        if _shap_concept(name):
+            add(name, value, flag=name.startswith(("has_", "rx_", "prior_admission_count")))
+    for field in ("comorbidities", "echo", "ecg", "cxr"):
+        rows = patient.get(field)
+        if isinstance(rows, dict):
+            for name, value in rows.items():
+                add(name, value, flag=field == "comorbidities")
+    medications = patient.get("medications")
+    if isinstance(medications, dict) and isinstance(medications.get("flags"), dict):
+        for name, value in medications["flags"].items():
+            add(name, value, flag=True)
+    labs = patient.get("labs")
+    if isinstance(labs, dict) and isinstance(labs.get("items"), list):
+        for row in labs["items"]:
+            if isinstance(row, dict) and _normalized(row.get("lab_code")):
+                for time in ("first", "last"):
+                    add(f"{_normalized(row['lab_code'])}_{time}", row.get(f"{time}_value"))
+    prior = patient.get("prior_admissions")
+    if isinstance(prior, dict):
+        add("prior_admission_count", prior.get("count"), flag=True)
+    return list(dict.fromkeys(features))
+
+
+def _personalization(patient, shap_features, policy, selected, excluded):
+    by_id = {row["module_id"]: row for row in selected}
+    exclusions = {row["module_id"]: row for row in excluded}
+    result = {"clinical_candidates": [], "shap_candidates": [], "withheld": []}
+    sources = [("clinical", _clinical_features(patient or {}))]
+    # Missing or conflicting risk metadata must not enable SHAP personalization.
+    if policy["intensive"]["active"]:
+        sources.append(("shap", list(dict.fromkeys(shap_features or ()))))
+    for source, features in sources:
+        for feature in features:
+            concept = _shap_concept(feature)
+            modules = SHAP_EMPHASIS.get(concept, ())
+            if not modules:
+                result["withheld"].append({"source": source, "feature": feature,
+                                           "reason": "no_existing_education_mapping"})
+            for mid in modules:
+                entry = {"source": source, "feature": feature, "module_id": mid}
+                if mid not in by_id:
+                    missing = exclusions[mid]
+                    result["withheld"].append(dict(entry, reason=missing["reason"],
+                        unmet_condition_groups=missing["unmet_condition_groups"],
+                        missing_confirmations=missing["missing_confirmations"], missing_slots=missing["missing_slots"]))
+                    continue
+                row = by_id[mid]
+                ids = row["direct_candidate_ids"] + row["rag_candidate_ids"]
+                if "evidence_objectives" in row:
+                    applicable = {link["knowledge_id"] for objective in row["evidence_objectives"]
+                                  for link in objective["candidates"] if link["applicable"]
+                                  and not link.get("review_hold_reason") and link.get("render_mode") != "withheld"}
+                    ids = [kid for kid in ids if kid in applicable]
+                ids = [kid for kid in ids if concept not in FEATURE_KNOWLEDGE or kid in FEATURE_KNOWLEDGE[concept]]
+                if ids:
+                    result[f"{source}_candidates"].append(dict(entry, knowledge_ids=ids))
+                else:
+                    result["withheld"].append(dict(entry, reason="no_applicable_existing_knowledge"))
+    return result
 
 
 def _available(value):
@@ -315,11 +403,24 @@ class EducationPlanner:
         self.modules = document["modules"]
         self.knowledge = {item["id"]: item for item in document["knowledge_items"]}
         self.slots = {slot for module in self.modules for slot in module["confirmed_data_slots"]}
+        # Import after this module is initialized; the goal planner reuses its safety helpers.
+        if __package__:
+            from .education_goal_planner import EducationGoalPlanner
+        else:
+            from education_goal_planner import EducationGoalPlanner
+        self.goal_planner = EducationGoalPlanner(modules=self.modules, knowledge=self.knowledge)
 
     def plan(self, confirmed_facts=None, confirmed_data=None, *, shap_top_features=(), prediction=None, patient=None):
+        if patient is not None and not isinstance(patient, dict):
+            raise ValueError("Expected a patient object")
         data = confirmed_data if confirmed_data is not None else {}
         present = _available_slots(data, self.slots)
         facts = _conditions(confirmed_facts if confirmed_facts is not None else {}, data, present)
+        policy = _risk_policy(prediction)
+        goal_plan = self.goal_planner.plan(facts, data, patient=patient,
+                                          shap_top_features=shap_top_features, risk_policy=policy)
+        goal_modules = {goal["module_id"] for goal in goal_plan["goals"]
+                        if goal["path"] == "confirmed_context"}
         selected, excluded, shared = [], [], set()
         by_id, matches = {}, {}
         for module in self.modules:
@@ -344,6 +445,11 @@ class EducationPlanner:
                     all(facts.get(key) is False for key in group) for group in missing_conditions
                 ) else "confirmation_required", unmet_condition_groups=missing_conditions,
                     missing_confirmations=missing_confirmations))
+                continue
+
+            if mid not in goal_modules:
+                excluded.append(dict(entry, reason="no_selected_education_goal",
+                                     unmet_condition_groups=[], missing_confirmations=[]))
                 continue
 
             retrieval = module["retrieval"]
@@ -389,21 +495,16 @@ class EducationPlanner:
                     by_id[alternate[0]]["excluded_candidates"].append(
                         {"id": alternate[1], "reason": "shared_candidate", "assigned_module_id": mid})
 
+        self.goal_planner.resolve(goal_plan, facts, selected, excluded)
+        personalization = _personalization(patient, shap_top_features, policy, selected, excluded)
         emphasis = {}
-        tested = {_normalized(row["code"]) for row in (_records(data.get("confirmed_followup_tests"), "code") or [])
-                  if facts.get("confirmed_followup_tests") is True}
-        for feature in shap_top_features or ():
-            concept = _shap_concept(feature)
-            if concept in SHAP_TEST_CODES and SHAP_TEST_CODES[concept] not in tested:
-                continue
-            for mid in SHAP_EMPHASIS.get(concept, ()):
-                if mid in by_id:
-                    emphasis.setdefault(mid, len(emphasis))
+        for row in personalization["shap_candidates"] + personalization["clinical_candidates"]:
+            emphasis.setdefault(row["module_id"], len(emphasis))
         order = sorted(by_id, key=lambda mid: emphasis.get(mid, len(emphasis)))
         return {
             "selected": selected, "excluded": excluded, "emphasis_order": order,
             "shared_module_ids": [mid for mid in by_id if mid in shared],
-            "risk_policy": _risk_policy(prediction),
+            "risk_policy": policy, "personalization": personalization, "goal_plan": goal_plan,
             "status": "offline_candidates_only",
             "direct_lookup_enabled": False, "rag_search_enabled": False,
             "runtime_use_enabled": False, "patient_release_enabled": False,

@@ -1,5 +1,6 @@
 """Use the v4 module metadata with synthetic patient inputs."""
 
+from copy import deepcopy
 import json
 import unittest
 
@@ -84,13 +85,16 @@ class EducationPlannerTests(unittest.TestCase):
         self.assertNotIn("KN_042", all_ids)
         self.assertIn({"id": "KN_042", "reason": "review_only"}, included["EDU_06b"]["excluded_candidates"])
 
-    def test_shap_only_changes_emphasis_order(self):
+    def test_intensive_shap_changes_candidates_and_emphasis_without_bypassing_gates(self):
         facts = {"confirmed_heart_failure": True, "confirmed_prior_admission_history": True}
-        no_shap = self.planner.plan(facts)
-        with_shap = self.planner.plan(facts, shap_top_features=["creatinine_first", "prior_admission_count", "potassium_last"])
+        prediction = {"readmission_probability": S5_RISK_THRESHOLD}
+        no_shap = self.planner.plan(facts, prediction=prediction)
+        with_shap = self.planner.plan(facts, prediction=prediction,
+                                     shap_top_features=["creatinine_first", "prior_admission_count", "potassium_last"])
         self.assertEqual(with_shap["emphasis_order"][0], "EDU_11a")
-        for key in no_shap.keys() - {"emphasis_order"}:
+        for key in no_shap.keys() - {"emphasis_order", "personalization", "goal_plan"}:
             self.assertEqual(no_shap[key], with_shap[key])
+        self.assertEqual(with_shap["personalization"]["shap_candidates"][0]["knowledge_ids"], ["KN_030"])
         self.assertNotIn("EDU_09a", with_shap["emphasis_order"])
         self.assertNotIn("EDU_10a", with_shap["emphasis_order"])
 
@@ -170,6 +174,119 @@ class EducationPlannerTests(unittest.TestCase):
     def test_confirmation_requires_actual_booleans(self):
         with self.assertRaises(ValueError):
             self.planner.plan({"confirmed_heart_failure": "yes"})
+
+    def test_general_uses_clinical_candidates_and_intensive_adds_shap_candidates(self):
+        facts = {"confirmed_heart_failure": True, "confirmed_prior_admission_history": True}
+        data = {"confirmed_followup_tests": [{"code": "bun"}]}
+        patient = {"labs": {"items": [{"lab_code": "bun", "last_value": 30}]}}
+        args = dict(patient=patient, shap_top_features=["prior_admission_count_90d"])
+        general = self.planner.plan(facts, data, prediction={"readmission_probability": 0.2}, **args)
+        intensive = self.planner.plan(facts, data, prediction={"readmission_probability": S5_RISK_THRESHOLD}, **args)
+        clinical = general["personalization"]["clinical_candidates"]
+        self.assertEqual([(r["module_id"], r["knowledge_ids"]) for r in clinical], [("EDU_08c", ["KN_060"])])
+        self.assertEqual(intensive["personalization"]["clinical_candidates"], clinical)
+        self.assertEqual(general["personalization"]["shap_candidates"], [])
+        self.assertEqual(intensive["personalization"]["shap_candidates"][0]["module_id"], "EDU_11a")
+        self.assertEqual(general["emphasis_order"][0], "EDU_08c")
+        self.assertEqual(intensive["emphasis_order"][0], "EDU_11a")
+        self.assertEqual(general["selected"], intensive["selected"])
+
+    def test_unassigned_risk_never_uses_shap_for_personalization(self):
+        facts = {"confirmed_heart_failure": True, "confirmed_prior_admission_history": True}
+        for prediction in (None, {}, {"readmission_probability": 0.8, "threshold": 0.1},
+                           {"readmission_probability": 0.8, "management_group": "unknown"}):
+            with self.subTest(prediction=prediction):
+                plan = self.planner.plan(facts, prediction=prediction, shap_top_features=["prior_admission_count"])
+                self.assertEqual(plan["personalization"]["shap_candidates"], [])
+                self.assertEqual(plan["risk_policy"]["status"], "pending_confirmation")
+
+    def test_patient_observations_and_shap_cannot_create_confirmations(self):
+        patient = {"comorbidities": {"has_ckd_prior": 1, "has_dm_prior": 1},
+                   "medications": {"flags": {"rx_sglt2i_pre48h_enteral": 1}},
+                   "echo": {"echo_lvef": 25}, "prior_admissions": {"count": 3},
+                   "labs": {"items": [{"lab_code": "creatinine", "last_value": 4}]}}
+        original = deepcopy(patient)
+        for probability in (0.2, 0.8):
+            for confirmation in (None, False):
+                with self.subTest(probability=probability, confirmation=confirmation):
+                    facts = {"confirmed_heart_failure": True, "confirmed_ckd": confirmation,
+                             "confirmed_prior_admission_history": confirmation}
+                    plan = self.planner.plan(facts, patient=patient, prediction={"readmission_probability": probability},
+                        shap_top_features=["has_ckd_prior", "has_dm_prior", "echo_lvef", "prior_admission_count_30d",
+                                           "rx_sglt2i_pre48h_enteral", "creatinine_last"])
+                    self.assertEqual(plan["personalization"]["clinical_candidates"], [])
+                    self.assertEqual(plan["personalization"]["shap_candidates"], [])
+                    self.assertTrue({"EDU_01c", "EDU_02c", "EDU_08c", "EDU_09a", "EDU_09b", "EDU_11a"}
+                                    <= by_module(plan["excluded"]).keys())
+                    self.assertTrue(all(row["reason"] for row in plan["personalization"]["withheld"]))
+                    self.assertFalse(plan["patient_release_enabled"] or plan["runtime_use_enabled"])
+        self.assertEqual(patient, original)
+
+    def test_s5_lab_medication_and_history_aliases_use_existing_knowledge(self):
+        facts = {"confirmed_heart_failure": True, "confirmed_prior_admission_history": True}
+        data = {"confirmed_followup_tests": [{"code": code} for code in
+                ("serum_creatinine", "bun", "serum_sodium", "serum_potassium", "serum_albumin")],
+                "confirmed_discharge_medications": [{"name": name, "drug_class": group} for name, group in
+                (("enalapril", "acei"), ("losartan", "arb"), ("sacubitril/valsartan", "arni"),
+                 ("carvedilol", "beta_blocker"), ("spironolactone", "mra"),
+                 ("dapagliflozin", "sglt2i"), ("furosemide", "diuretic"))]}
+        aliases = [(f"{lab}_{time}", kid) for lab, kid in
+                   (("creatinine", "KN_059"), ("bun", "KN_060"), ("sodium", "KN_062"),
+                    ("potassium", "KN_063"), ("albumin", "KN_064")) for time in ("first", "last")]
+        aliases += [(f"prior_admission_count_{days}d", "KN_030") for days in (30, 90, 365)]
+        aliases += [(f"rx_{group}_pre{hours}h_enteral", kid) for group, kid in
+                    (("acei", "KN_007"), ("arb", "KN_007"), ("arni", "KN_008"),
+                     ("beta_blocker", "KN_009"), ("mra", "KN_010"),
+                     ("sglt2i", "KN_011"), ("loop_diuretic", "KN_012")) for hours in (24, 48)]
+        for feature, expected in aliases:
+            with self.subTest(feature=feature):
+                plan = self.planner.plan(facts, data, shap_top_features=[feature],
+                                         prediction={"readmission_probability": 0.8})
+                ids = {kid for row in plan["personalization"]["shap_candidates"] for kid in row["knowledge_ids"]}
+                self.assertIn(expected, ids)
+
+    def test_missingness_and_unmapped_features_are_withheld_without_new_knowledge(self):
+        features = ["bun_first_missing", "bun_last_is_missing", "wbc_last", "bicarbonate_first",
+                    "hemoglobin_last", "glucose_first", "has_af_prior", "unknown_feature"]
+        plan = self.planner.plan({"confirmed_heart_failure": True},
+            {"confirmed_followup_tests": [{"code": "bun"}]}, shap_top_features=features,
+            prediction={"readmission_probability": 0.8})
+        self.assertEqual(plan["personalization"]["shap_candidates"], [])
+        withheld = plan["personalization"]["withheld"]
+        self.assertEqual([row["feature"] for row in withheld], features)
+        self.assertEqual({row["reason"] for row in withheld}, {"no_existing_education_mapping"})
+
+    def test_feature_mapping_requires_the_matching_confirmed_test_and_diagnosis(self):
+        plan = self.planner.plan({"confirmed_heart_failure": True, "confirmed_diabetes": None},
+            {"confirmed_followup_tests": [{"code": "bun"}],
+             "confirmed_discharge_medications": [{"name": "dapagliflozin", "drug_class": "SGLT2i"}]},
+            shap_top_features=["creatinine_last", "has_dm_prior"], prediction={"readmission_probability": 0.8})
+        self.assertEqual(plan["personalization"]["shap_candidates"], [])
+        self.assertEqual({row["reason"] for row in plan["personalization"]["withheld"]},
+                         {"no_applicable_existing_knowledge"})
+
+    def test_patient_lvef_does_not_override_confirmed_hf_type(self):
+        facts = {"confirmed_heart_failure": True}
+        data = {"confirmed_hf_type": "HFpEF"}
+        patient = {"echo": {"echo_lvef": 20}}
+        before = deepcopy((facts, data, patient))
+        plan = self.planner.plan(facts, data, patient=patient, prediction={"readmission_probability": 0.2})
+        row, = plan["personalization"]["clinical_candidates"]
+        self.assertIn("KN_057", row["knowledge_ids"])
+        self.assertFalse({"KN_055", "KN_056", "KN_058"} & set(row["knowledge_ids"]))
+        self.assertEqual((facts, data, patient), before)
+        with self.assertRaisesRegex(ValueError, "patient object"):
+            self.planner.plan(patient=[])
+
+    def test_missing_nonfinite_or_zero_flags_are_not_clinical_triggers(self):
+        for value in (None, float("nan"), float("inf"), "30", True):
+            with self.subTest(value=value):
+                plan = self.planner.plan({"confirmed_heart_failure": True},
+                    {"confirmed_followup_tests": [{"code": "bun"}]},
+                    patient={"labs": {"items": [{"lab_code": "bun", "last_value": value}]},
+                             "comorbidities": {"has_ckd_prior": 0}, "prior_admissions": {"count": 0}})
+                self.assertEqual(plan["personalization"]["clinical_candidates"], [])
+                self.assertEqual(plan["personalization"]["withheld"], [])
 
 
 if __name__ == "__main__":

@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 from build_patient_education_chunks import write_chunks
 from education_evidence_planner import CASE_DIR, EducationEvidencePlanner, _shap_topics, load_fixture_inputs
+from education_planner import S5_RISK_THRESHOLD
+from prediction_contract import C2_MODEL_VERSION, C2_RISK_THRESHOLD
 
 
 class EducationEvidencePlannerTests(unittest.TestCase):
@@ -58,14 +60,85 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         self.assertEqual(admission["objective_coverage"][0]["status"], "withheld")
         self.assertFalse(context["patient_release_enabled"])
 
-    def test_shap_changes_order_only(self):
-        baseline = self.planner.plan(self.facts, self.data)
-        self.assertEqual(self.result["education_plan"]["emphasis_order"][0], "EDU_08c")
-        for key in ("selected", "excluded"):
-            self.assertEqual(self.result["education_plan"][key], baseline["education_plan"][key])
-        for key in ("queries", "required_evidence", "modules"):
-            self.assertEqual(self.result[key], baseline[key])
+    def test_pending_risk_keeps_clinical_candidates_without_shap(self):
+        patient, prediction, discharge = load_fixture_inputs()
+        prediction["top_features"] = []
+        baseline, _, _ = self.planner.plan_inputs(patient, prediction, discharge)
+        self.assertEqual(self.result, baseline)
+        personalization = self.result["education_plan"]["personalization"]
+        self.assertTrue(personalization["clinical_candidates"])
+        self.assertEqual(personalization["shap_candidates"], [])
+        self.assertEqual(self.result["education_plan"]["risk_policy"]["reason"], "threshold_mismatch")
         self.assertEqual(_shap_topics({"shap_status": "unavailable", "top_features": [{"feature": "bun_first"}]}), [])
+
+    def test_patient_reaches_planner_and_groups_control_shap_candidates(self):
+        patient, prediction, discharge = load_fixture_inputs()
+        prediction["threshold"] = S5_RISK_THRESHOLD
+        prediction.pop("management_group")
+        prediction["top_features"] = [{"feature": "sodium_first"}, {"feature": "wbc_last"}]
+        for probability in (0.2, 0.8):
+            with self.subTest(probability=probability):
+                prediction["readmission_probability"] = probability
+                before = deepcopy((patient, prediction, discharge))
+                with patch.object(self.planner.planner, "plan", wraps=self.planner.planner.plan) as planning:
+                    result, facts, data = self.planner.plan_inputs(patient, prediction, discharge)
+                self.assertIs(planning.call_args.kwargs["patient"], patient)
+                personalization = result["education_plan"]["personalization"]
+                self.assertTrue(personalization["clinical_candidates"])
+                self.assertEqual(bool(personalization["shap_candidates"]), probability == 0.8)
+                if probability == 0.8:
+                    self.assertIn({"source": "shap", "feature": "wbc_last", "reason": "no_existing_education_mapping"},
+                                  personalization["withheld"])
+                    self.assertEqual(result["education_plan"]["emphasis_order"][0], "EDU_08c")
+                context = self.planner.build_context(result, facts, data)
+                self.assertFalse(context["patient_release_enabled"] or result["patient_release_enabled"])
+                self.assertEqual(context["evidence"], {})
+                self.assertEqual((patient, prediction, discharge), before)
+
+    def test_unavailable_shap_uses_clinical_candidates_even_for_intensive_group(self):
+        patient, prediction, discharge = load_fixture_inputs()
+        prediction.update(threshold=S5_RISK_THRESHOLD, readmission_probability=0.8, shap_status="unavailable")
+        prediction.pop("management_group")
+        result, _, _ = self.planner.plan_inputs(patient, prediction, discharge)
+        self.assertTrue(result["education_plan"]["personalization"]["clinical_candidates"])
+        self.assertEqual(result["education_plan"]["personalization"]["shap_candidates"], [])
+
+    def test_c2_boundary_preserves_patient_shap_input_and_evidence_holds(self):
+        patient, prediction, discharge = load_fixture_inputs()
+        prediction.update(model_version=C2_MODEL_VERSION, threshold=C2_RISK_THRESHOLD,
+                          shap_status="computed", top_features=[
+                              {"feature": "sodium_first", "shap_value": 0.01},
+                              {"feature": "bun_last_missing", "shap_value": -0.02}])
+        prediction.pop("management_group", None)
+        for probability, intensive in (((S5_RISK_THRESHOLD + C2_RISK_THRESHOLD) / 2, False),
+                                       (C2_RISK_THRESHOLD, True)):
+            with self.subTest(probability=probability):
+                prediction["readmission_probability"] = probability
+                before = deepcopy((patient, prediction, discharge))
+                with patch.object(self.planner.planner, "plan", wraps=self.planner.planner.plan) as planning:
+                    result, facts, data = self.planner.plan_inputs(patient, prediction, discharge)
+                self.assertIs(planning.call_args.kwargs["patient"], patient)
+                self.assertEqual(planning.call_args.kwargs["shap_top_features"],
+                                 ["sodium_first", "bun_last_missing"])
+                plan = result["education_plan"]
+                self.assertEqual(plan["risk_policy"]["threshold"], C2_RISK_THRESHOLD)
+                self.assertIs(plan["risk_policy"]["intensive"]["active"], intensive)
+                self.assertEqual(bool(plan["personalization"]["shap_candidates"]), intensive)
+                self.assertEqual(result["goal_evidence"],
+                                 {row["goal_id"]: row["evidence_links"] for row in plan["goal_plan"]["goals"]})
+                for links in result["goal_evidence"].values():
+                    for link in links:
+                        self.assertEqual(link["status"], "withheld")
+                        self.assertFalse(link["runtime_use_enabled"] or link["patient_release_enabled"])
+                context = self.planner.build_context(result, facts, data)
+                self.assertEqual(context["evidence"], {})
+                self.assertFalse(context["patient_release_enabled"] or result["patient_release_enabled"])
+                self.assertEqual((patient, prediction, discharge), before)
+
+        prediction["threshold"] = S5_RISK_THRESHOLD
+        result, _, _ = self.planner.plan_inputs(patient, prediction, discharge)
+        self.assertEqual(result["education_plan"]["risk_policy"]["reason"], "threshold_mismatch")
+        self.assertEqual(result["education_plan"]["personalization"]["shap_candidates"], [])
 
     def test_extended_medication_objectives_separate_required_direct_and_optional_rag(self):
         result, facts, data = self.planner.plan_fixture(extended=True)
