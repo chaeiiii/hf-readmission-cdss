@@ -83,7 +83,11 @@ class EducationPriorityTests(unittest.TestCase):
         intensive["education_plan"].pop("goal_plan")
         standard.pop("goal_evidence")
         intensive.pop("goal_evidence")
-        self.assertEqual(standard, intensive)
+        # Goals now choose optional evidence, while mandatory coverage and
+        # confirmed module eligibility are preserved across management groups.
+        self.assertEqual(standard["education_plan"], intensive["education_plan"])
+        self.assertEqual(standard["required_evidence"], intensive["required_evidence"])
+        self.assertNotEqual(standard["queries"], intensive["queries"])
         self.assertEqual(len(standard["education_plan"]["selected"]), 21)
         context = self.planner.build_context(self.planning, self.facts, self.data)
         llm = Mock(spec=["generate"])

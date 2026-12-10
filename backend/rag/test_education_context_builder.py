@@ -26,7 +26,7 @@ MODULE_RULES = {"all_of": ["confirmed_heart_failure"], "any_of": [], "required_c
 
 
 def module(mid, direct, rag, *, rules=None, slots=()):
-    return dict(APPROVED, id=mid, applicability=rules or {"all_of": ["confirmed_heart_failure"],
+    return dict(APPROVED, id=mid, title=mid, applicability=rules or {"all_of": ["confirmed_heart_failure"],
         "any_of": [], "required_confirmations": []}, confirmed_data_slots=list(slots),
         required_in_baseline_plan=True, shared_module_ids=[],
         generation_constraints={"module_specific": ["module restriction"]},

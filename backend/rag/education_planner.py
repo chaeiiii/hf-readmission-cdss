@@ -362,6 +362,22 @@ def _objective_plan(module, knowledge, facts, data):
         objectives.append(dict(definition, candidates=candidates))
     return objectives
 
+def _goal_objectives(objectives, focus):
+    """Select optional education from existing goals; retain every required objective."""
+    if not focus:
+        return objectives
+    rank = {kid: index for index, kid in enumerate(focus)}
+    result = []
+    for objective in objectives:
+        candidates = objective["candidates"]
+        if objective["kind"] == "optional":
+            candidates = [link for link in candidates if link["knowledge_id"] in rank]
+            if not candidates:
+                continue
+        result.append(dict(objective, candidates=sorted(candidates,
+            key=lambda link: rank.get(link["knowledge_id"], len(rank)))))
+    return result
+
 S5_RISK_THRESHOLD = 0.3294966258804802
 _STANDARD_GROUP = "\ud45c\uc900\uad00\ub9ac\uad70"
 _INTENSIVE_GROUP = "\uc9d1\uc911\uad00\ub9ac\uad70"
@@ -497,6 +513,12 @@ class EducationPlanner:
 
         self.goal_planner.resolve(goal_plan, facts, selected, excluded)
         personalization = _personalization(patient, shap_top_features, policy, selected, excluded)
+        # Reuse gated personalization; raw observations and SHAP cannot grant eligibility.
+        focus = {}
+        for row in personalization["shap_candidates"] + personalization["clinical_candidates"]:
+            ids = focus.setdefault(row["module_id"], [])
+            ids.extend(kid for kid in row["knowledge_ids"] if kid not in ids)
+        goal_plan["focus_knowledge_ids"] = focus
         emphasis = {}
         for row in personalization["shap_candidates"] + personalization["clinical_candidates"]:
             emphasis.setdefault(row["module_id"], len(emphasis))

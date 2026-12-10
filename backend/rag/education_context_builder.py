@@ -15,10 +15,10 @@ import math
 from pathlib import Path
 
 if __package__:
-    from .education_planner import DEFAULT_MODULES, _available_slots, _conditions, _objective_plan
+    from .education_planner import DEFAULT_MODULES, _available_slots, _conditions, _objective_plan, _goal_objectives
     from .patient_education_retriever import _applicable, _citations, _runtime_approved
 else:
-    from education_planner import DEFAULT_MODULES, _available_slots, _conditions, _objective_plan
+    from education_planner import DEFAULT_MODULES, _available_slots, _conditions, _objective_plan, _goal_objectives
     from patient_education_retriever import _applicable, _citations, _runtime_approved
 
 
@@ -336,6 +336,12 @@ class EducationContextBuilder:
             "evidence": evidence, "global_generation_constraints": deepcopy(self.global_constraints),
             "patient_release_enabled": False,
         }
+        # Only acquired evidence can become generation emphasis. No raw feature values
+        # or unvalidated goal evidence are passed to the generator.
+        focus = plan.get("goal_plan", {}).get("focus_knowledge_ids", {})
+        for section in sections:
+            section["focus_evidence_ids"] = [kid for kid in focus.get(section["module_id"], [])
+                if any(evidence[key]["knowledge_id"] == kid for key in section["evidence_keys"])]
         if separate_instructions:
             context["confirmed_discharge_instructions"] = self._confirmed_instructions(
                 clean_data, facts, present, blocked_slots
@@ -412,7 +418,8 @@ class EducationContextBuilder:
                                  if isinstance(row, dict) and "objective_id" in row and "query" in row}
             section["objective_coverage"] = []
             section["evidence_conflicts"] = []
-            for objective in _objective_plan(module, self.knowledge, facts, data):
+            focus = plan.get("goal_plan", {}).get("focus_knowledge_ids", {}).get(mid, [])
+            for objective in _goal_objectives(_objective_plan(module, self.knowledge, facts, data), focus):
                 oid = objective["objective_id"]
                 candidates = [link for link in objective["candidates"] if link["applicable"]]
                 state = {"objective_id": oid, "kind": objective["kind"], "status": "not_applicable",

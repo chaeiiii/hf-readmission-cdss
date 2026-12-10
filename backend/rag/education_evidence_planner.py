@@ -6,10 +6,10 @@ from pathlib import Path
 
 if __package__:
     from .education_context_builder import EducationContextBuilder
-    from .education_planner import DEFAULT_MODULES, EducationPlanner
+    from .education_planner import DEFAULT_MODULES, EducationPlanner, _goal_objectives
 else:
     from education_context_builder import EducationContextBuilder
-    from education_planner import DEFAULT_MODULES, EducationPlanner
+    from education_planner import DEFAULT_MODULES, EducationPlanner, _goal_objectives
 
 
 CODE_ONLY = {"EDU_02b", "EDU_08a"}
@@ -209,6 +209,9 @@ class EducationEvidencePlanner:
         catalog_modules = {row["id"]: row for row in self.planner.modules}
         for row in education_plan["selected"]:
             mid = row["module_id"]
+            focus = education_plan["goal_plan"].get("focus_knowledge_ids", {}).get(mid, [])
+            if "evidence_objectives" in row:
+                row = dict(row, evidence_objectives=_goal_objectives(row["evidence_objectives"], focus))
             objective_based = "evidence_objectives" in row
             if objective_based:
                 route, ids, questions, uncovered = _objective_coverage(row, tests, self.planner.knowledge)

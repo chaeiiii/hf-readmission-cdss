@@ -630,6 +630,13 @@ class EducationGuideGenerator:
         self._objective_draft_sections(context, section_index, by_id, verified, objective_report)
         order = dict.fromkeys([*_id_list(context.get("emphasis_order", [])), *section_index])
         prepared = [by_id[mid] for mid in order if by_id.get(mid) is not None]
+        for section in prepared:
+            verified_ids = {item["knowledge_id"] for item in section["evidence"]}
+            focus = [kid for kid in _id_list(section_index[section["module_id"]].get("focus_evidence_ids", []))
+                     if kid in verified_ids]
+            section["focus_evidence_ids"] = focus
+            rank = {kid: index for index, kid in enumerate(focus)}
+            section["evidence"].sort(key=lambda item: rank.get(item["knowledge_id"], len(rank)))
         clinical = self._clinical_plan(context, available, conflicts)
         if clinical is None:
             raise _Blocked("invalid_context")
@@ -736,10 +743,14 @@ class EducationGuideGenerator:
                 rows.append(row)
             sections.append({
                 "module_id": section["module_id"], "evidence": rows,
+                "focus_evidence_ids": [kid for kid in section.get("focus_evidence_ids", [])
+                                       if kid in {row["knowledge_id"] for row in rows}],
                 "required_evidence_ids": section["required_evidence_ids"],
                 "generation_constraints": [] if hybrid else unique(section["generation_constraints"].values()),
             })
         instructions = INSTRUCTIONS
+        if any(section["focus_evidence_ids"] for section in sections):
+            instructions += "\nEmphasize the evidence in focus_evidence_ids while preserving all required education and constraints. These IDs do not establish diagnoses or treatment instructions.\n"
         common_rules = []
         if hybrid:
             rows = [item for section in sections for item in section["evidence"]]

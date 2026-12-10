@@ -38,13 +38,11 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         self.assertEqual(routes["EDU_04a"]["required_evidence_ids"], ["KN_083"])
         self.assertEqual(routes["EDU_09a"]["required_evidence_ids"], ["KN_024"])
         self.assertEqual(routes["EDU_09a"]["shared_module_ids"], ["EDU_SHARED_LAB_01"])
-        self.assertEqual(list(self.result["queries"]), ["EDU_02c", "EDU_08c"])
-        query, = self.result["queries"]["EDU_08c"]
-        self.assertEqual(query["objective_id"], "EDU_08c.KN_065")
-        for term in ("크레아티닌", "BUN", "나트륨", "칼륨"):
-            self.assertIn(term, query["query"])
-        for token in ("DEMO-001", "ADM-001", "2026-12-04", "SHAP"):
-            self.assertNotIn(token, query["query"])
+        self.assertEqual(list(self.result["queries"]), ["EDU_02c"])
+        # Patient lab goals select the individual explanations; required test
+        # purposes remain, while the unfocused optional panel query is omitted.
+        self.assertNotIn("EDU_08c", self.result["queries"])
+
 
     def test_prior_admission_direct_objective_keeps_trigger_evidence_optional(self):
         facts = {"confirmed_heart_failure": True, "confirmed_prior_admission_history": True}
@@ -147,7 +145,7 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         self.assertEqual(result["required_evidence"][mid], required)
         queries = result["queries"][mid]
         self.assertEqual([row["objective_id"] for row in queries], [
-            f"{mid}.{kid}" for kid in ("KN_006", "KN_047", "KN_048", "KN_049", "KN_051")
+            f"{mid}.{kid}" for kid in ("KN_047", "KN_048", "KN_049", "KN_051")
         ])
         self.assertTrue(all(not token in row["query"] for row in queries
                             for token in ("KN_", "DEMO-001", "디곡신", "엠파글리플로진")))
@@ -162,13 +160,15 @@ class EducationEvidencePlannerTests(unittest.TestCase):
 
     def test_medication_objectives_do_not_require_any_formulation(self):
         baseline, facts, data = self.planner.plan_fixture(extended=True)
+        patient, prediction, _ = load_fixture_inputs(extended=True)
         mid = "EDU_02c"
         for remove_count in (1, len(data["confirmed_discharge_medications"])):
             with self.subTest(remove_count=remove_count):
                 without_forms = deepcopy(data)
                 for med in without_forms["confirmed_discharge_medications"][:remove_count]:
                     med.pop("formulation")
-                result = self.planner.plan(facts, without_forms)
+                result = self.planner.plan(facts, without_forms, patient=patient,
+                                           prediction=prediction, shap_top_features=_shap_topics(prediction))
                 self.assertEqual(result["required_evidence"][mid], baseline["required_evidence"][mid])
                 self.assertEqual(result["queries"][mid], baseline["queries"][mid])
                 context = self.planner.build_context(result, facts, without_forms)
