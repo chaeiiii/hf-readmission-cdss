@@ -34,11 +34,11 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         self.assertEqual(routes["EDU_08c"]["required_evidence_ids"],
                          ["KN_059", "KN_060", "KN_062", "KN_063"])
         self.assertEqual(routes["EDU_08c"]["route"], "objective_based")
-        self.assertEqual(routes["EDU_04a"]["route"], "direct_sufficient_if_approved")
-        self.assertEqual(routes["EDU_04a"]["required_evidence_ids"], ["KN_083"])
+        self.assertEqual(routes["EDU_04a"]["route"], "objective_based")
+        self.assertEqual(routes["EDU_04a"]["required_evidence_ids"], ["KN_083", "KN_018"])
         self.assertEqual(routes["EDU_09a"]["required_evidence_ids"], ["KN_024"])
         self.assertEqual(routes["EDU_09a"]["shared_module_ids"], ["EDU_SHARED_LAB_01"])
-        self.assertEqual(list(self.result["queries"]), ["EDU_02c", "EDU_09b"])
+        self.assertEqual(list(self.result["queries"]), ["EDU_02c", "EDU_03a", "EDU_04a", "EDU_05a", "EDU_09b"])
         # Patient lab goals select the individual explanations; required test
         # purposes remain, while the unfocused optional panel query is omitted.
         self.assertNotIn("EDU_08c", self.result["queries"])
@@ -276,7 +276,7 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         row = next(row for row in result["sections"] if row["module_id"] == "EDU_08c")
         self.assertEqual(row["rag_status"], "approval_or_runtime_blocked")
         symptoms = next(row for row in result["sections"] if row["module_id"] == "EDU_04a")
-        self.assertEqual(symptoms["missing_evidence_ids"], ["KN_083"])
+        self.assertEqual(symptoms["missing_evidence_ids"], ["KN_083", "KN_018"])
         self.assertEqual(symptoms["evidence_keys"], [])
 
     def test_symptom_direct_lookup_reuses_draft_and_preserves_indexed_chunk_content(self):
@@ -288,7 +288,7 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         self.assertEqual(direct["medical_review_status"], "not_reviewed")
         self.assertFalse(direct["patient_release_enabled"])
         self.assertEqual(knowledge["KN_018"]["intended_use_after_approval"], "rag_detail")
-        self.assertNotIn("EDU_04a", self.result["queries"])
+        self.assertEqual([row["objective_id"] for row in self.result["queries"]["EDU_04a"]], ["EDU_04a.KN_018"])
         published = self.planner.modules_path.with_name("patient_education_chunks_v3.json")
         existing = json.loads(published.read_text(encoding="utf-8"))
         with TemporaryDirectory() as tmp:
