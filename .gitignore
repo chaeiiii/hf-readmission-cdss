@@ -1,0 +1,85 @@
+# Project outputs
+/outputs/
+/previews/
+/tmp/
+
+# Data and verification - pending review
+/cdss_patient_api/demo/
+/cdss_patient_api/verification/
+/cdss_patient_api/sql/*
+!/cdss_patient_api/sql/add_synthetic_outcomes.sql
+
+# Frontend builds
+node_modules/
+dist/
+dist-*/
+*.tsbuildinfo
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environment and credentials
+.env
+.env.*
+*.env
+*.env.local
+*.env.secret
+*.env.secrets
+.envrc
+!.env.example
+.netrc
+_netrc
+.pgpass
+pgpass.conf
+**/.aws/credentials
+id_rsa
+id_dsa
+id_ecdsa
+id_ecdsa_sk
+id_ed25519
+id_ed25519_sk
+*.pem
+*.key
+*.pfx
+*.p12
+*.jks
+*.keystore
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.bak
+
+# Model weights
+*.pt
+*.pth
+*.pkl
+*.joblib
+*.onnx
+*.safetensors
+
+# Logs and cache
+*.log
+logs/
+.cache/
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Backup files
+*.bak_*
+*.bak.*
+
+# Patient data and saved results - pending review
+
+/cdss_patient_api/app/demo_001_request.json
+/cdss_patient_api/app/s5_demo_cases.json

@@ -1,0 +1,181 @@
+.education-print-output { display: none; }
+
+.education-print-dialog {
+  width: min(94vw, 228mm);
+  max-width: none;
+  max-height: 92dvh;
+  margin: auto;
+  padding: 0;
+  border: 1px solid #c6d7de;
+  border-radius: 10px;
+  color: #244958;
+  background: #edf4f3;
+}
+.education-print-dialog::backdrop { background: rgb(23 51 59 / 56%); }
+.education-print-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 16px;
+  background: white;
+  border-bottom: 1px solid #c6d7de;
+}
+.education-print-toolbar h2 { font-size: 16px; }
+.education-print-toolbar p { margin-top: 4px; font-size: 13px; }
+.education-print-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.education-print-preview { padding: clamp(8px, 2vw, 16px); }
+.education-print-preview .education-print-sheet {
+  display: flex;
+  flex-direction: column;
+  max-width: 210mm;
+  min-height: 297mm;
+  margin: 0 auto;
+  padding: 10mm clamp(12px, 3vw, 11mm) 5mm;
+  box-shadow: 0 1px 5px rgb(23 51 59 / 14%);
+}
+.education-print-preview .education-print-content { flex: 1; }
+
+.education-print-sheet {
+  box-sizing: border-box;
+  color: #202e31;
+  background: white;
+  font-family: 'Malgun Gothic', 'Noto Sans KR', sans-serif;
+  font-size: 12pt;
+  line-height: 1.56;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+}
+.education-print-compact { font-size: 11pt; line-height: 1.5; }
+.education-print-header {
+  border-top: 1.4mm solid #087c70;
+  border-bottom: 1px solid #bcd6d0;
+  padding: 2.2mm 0 2.7mm;
+  margin-bottom: 4mm;
+}
+.education-print-masthead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2mm;
+  color: #08685e;
+}
+.education-print-label { font-size: 10pt; font-weight: 700; letter-spacing: .045em; }
+.education-print-status {
+  padding: .3mm 2mm;
+  border: 1px solid #a9c9c2;
+  border-radius: 2mm;
+  font-size: 10pt;
+  font-weight: 700;
+}
+.education-print-status[data-confirmed="false"] { background: #eaf5f2; }
+.education-print-header h1 { margin: .8mm 0 1.8mm; color: #08685e; font-size: 23pt; line-height: 1.25; }
+.education-print-header dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1mm 4mm;
+  margin: 0;
+  font-size: 11pt;
+}
+.education-print-header dl div { display: flex; flex-wrap: wrap; column-gap: 1.5mm; }
+.education-print-header dt { color: #416668; font-weight: 700; }
+.education-print-header dd { margin: 0; }
+
+.education-print-category { margin: 0 0 4.2mm; }
+.education-print-category h2 {
+  margin: 0 0 1.3mm;
+  padding-bottom: .6mm;
+  border-bottom: 1px solid #bcd6d0;
+  color: #08685e;
+  font-size: 15pt;
+  line-height: 1.28;
+}
+.education-print-block { margin: 0 0 1.35mm; }
+.education-print-block h3 { margin: 0 0 .45mm; font-size: 1em; line-height: 1.35; }
+.education-print-block h3 strong { margin-right: 1.8mm; color: #08685e; }
+.education-print-block p { margin: 0; white-space: pre-line; }
+.education-print-medication, .education-print-schedule, .education-print-priority {
+  margin-top: 1.5mm;
+  padding: .8mm 2mm;
+  border-left: .6mm solid #90b5af;
+}
+.education-print-schedule, .education-print-priority {
+  border-left-color: #087c70;
+  background: #f1f8f6;
+}
+.education-print-medication h3, .education-print-schedule h3 { color: #08685e; }
+.education-print-block .education-print-detail {
+  margin-bottom: .6mm;
+  font-weight: 700;
+  color: #284e51;
+}
+.education-print-block .education-print-detail:last-child { margin-bottom: 0; }
+
+.education-print-compact .education-print-header { margin-bottom: 2.7mm; padding-block: 1.5mm 1.8mm; }
+.education-print-compact .education-print-header h1 { font-size: 21pt; }
+.education-print-compact .education-print-category { margin-bottom: 2.2mm; }
+.education-print-compact .education-print-category h2 { font-size: 13pt; margin-bottom: .9mm; }
+.education-print-compact .education-print-block { margin-bottom: .8mm; }
+.education-print-compact .education-print-medication,
+.education-print-compact .education-print-schedule,
+.education-print-compact .education-print-priority { margin-top: 1mm; }
+@media screen and (min-width: 780px), print {
+  .education-print-compact .education-print-prose,
+  .education-print-compact .education-print-prose .education-print-lines,
+  .education-print-compact .education-print-note .education-print-lines,
+  .education-print-compact .education-print-note h3,
+  .education-print-compact .education-print-lines p { display: inline; }
+  .education-print-compact .education-print-lines p::after { content: ' '; }
+  .education-print-compact .education-print-note .education-print-lines p + p::before { content: ' · '; }
+  .education-print-compact .education-print-note h3 { margin-inline-end: 2mm; }
+  .education-print-compact .education-print-block:has(.education-print-detail) h3 { display: inline; }
+  .education-print-compact .education-print-detail { display: inline; margin-inline-start: 2mm; }
+  .education-print-compact .education-print-detail + .education-print-lines { margin-top: .45mm; }
+}
+
+.education-print-footer {
+  margin-top: 3mm;
+  padding-top: 2mm;
+  border-top: 1px solid #bcd6d0;
+  color: #416668;
+  text-align: center;
+  font-size: 9pt;
+  font-weight: 700;
+}
+@media screen and (max-width: 520px) {
+  .education-print-header h1 { font-size: 20pt; }
+  .education-print-preview .education-print-sheet { padding-top: 5mm; }
+}
+
+@media print {
+  @page heartlink-guide {
+    size: A4 portrait;
+    margin: 10mm 11mm 14mm;
+
+    @bottom-center {
+      content: '가상 환자 시연용 자료 (실제 환자 제공 금지)';
+      color: #416668;
+      font: 700 9pt 'Malgun Gothic', 'Noto Sans KR', sans-serif;
+    }
+  }
+
+  html:has(.education-print-guard), body:has(.education-print-guard) {
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: white !important;
+  }
+  body:has(.education-print-guard) > :not(.education-print-guard),
+  .education-print-guard .education-print-dialog { display: none !important; }
+  .education-print-output { display: block; page: heartlink-guide; }
+  .education-print-sheet { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  .education-print-footer { display: none; }
+  .education-print-header, .education-print-block { break-inside: avoid; }
+  .education-print-category h2, .education-print-block h3,
+  .education-print-detail:has(+ .education-print-lines) { break-after: avoid; }
+  .education-print-block p { orphans: 2; widows: 2; }
+}
