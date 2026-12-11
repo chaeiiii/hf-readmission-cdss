@@ -4,11 +4,13 @@ import json
 from pathlib import Path
 
 if __package__:
-    from .education_planner import (DEFAULT_MODULES, FEATURE_KNOWLEDGE, MODULE_CONFIRMATIONS,
-        SHAP_EMPHASIS, _clinical_features, _normalized, _requirements, _shap_concept, _unmet_groups)
+    from .education_planner import (DEFAULT_MODULES, FEATURE_KNOWLEDGE, _module_confirmation_groups,
+        SHAP_EMPHASIS, _clinical_features, _normalized, _requirements, _shap_concept, _unmet_groups,
+        _education_module_allowed, _education_knowledge_allowed)
 else:
-    from education_planner import (DEFAULT_MODULES, FEATURE_KNOWLEDGE, MODULE_CONFIRMATIONS,
-        SHAP_EMPHASIS, _clinical_features, _normalized, _requirements, _shap_concept, _unmet_groups)
+    from education_planner import (DEFAULT_MODULES, FEATURE_KNOWLEDGE, _module_confirmation_groups,
+        SHAP_EMPHASIS, _clinical_features, _normalized, _requirements, _shap_concept, _unmet_groups,
+        _education_module_allowed, _education_knowledge_allowed)
 
 
 PERFORMED_TEST_KNOWLEDGE = {
@@ -52,6 +54,8 @@ class EducationGoalPlanner:
                     if _concept(feature) in PERFORMED_TEST_KNOWLEDGE}
 
         def goal(gid, mid, path, kids):
+            kids = [kid for kid in kids
+                    if _education_knowledge_allowed(self.knowledge[kid])]
             if gid not in goals:
                 goals[gid] = {"goal_id": gid, "module_id": mid, "path": path,
                     "title": self.modules[mid]["title"] if mid else "Unsupported education goal",
@@ -69,7 +73,9 @@ class EducationGoalPlanner:
         # Confirmed curriculum and patient-specific objectives are selected before
         # the existing module/knowledge gates resolve them. Baseline holds survive.
         for mid, module in self.modules.items():
-            gates = (*_requirements(module["applicability"]), *MODULE_CONFIRMATIONS.get(mid, ()))
+            if not _education_module_allowed(mid):
+                continue
+            gates = (*_requirements(module["applicability"]), *_module_confirmation_groups(module))
             if ((module["required_in_baseline_plan"] and facts.get("confirmed_heart_failure") is True)
                     or not _unmet_groups(facts, gates)):
                 linkage = module["v4_knowledge_linkage"]
@@ -92,6 +98,8 @@ class EducationGoalPlanner:
                 elif concept in SHAP_EMPHASIS:
                     targets = []
                     for mid in SHAP_EMPHASIS[concept]:
+                        if not _education_module_allowed(mid):
+                            continue
                         linkage = self.modules[mid]["v4_knowledge_linkage"]
                         kids = linkage["direct_lookup_candidate_knowledge_ids"] + linkage["rag_detail_candidate_knowledge_ids"]
                         kids = [kid for kid in kids if concept not in FEATURE_KNOWLEDGE

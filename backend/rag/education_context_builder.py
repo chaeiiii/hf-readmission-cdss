@@ -15,10 +15,10 @@ import math
 from pathlib import Path
 
 if __package__:
-    from .education_planner import DEFAULT_MODULES, _available_slots, _conditions, _objective_plan, _goal_objectives, _performed_test_facts, _module_knowledge_requirements, _unmet_groups
+    from .education_planner import DEFAULT_MODULES, _available_slots, _conditions, _objective_plan, _goal_objectives, _performed_test_facts, _apply_lifestyle_policy, _module_confirmation_groups, _module_knowledge_requirements, _unmet_groups
     from .patient_education_retriever import _applicable, _citations, _runtime_approved
 else:
-    from education_planner import DEFAULT_MODULES, _available_slots, _conditions, _objective_plan, _goal_objectives, _performed_test_facts, _module_knowledge_requirements, _unmet_groups
+    from education_planner import DEFAULT_MODULES, _available_slots, _conditions, _objective_plan, _goal_objectives, _performed_test_facts, _apply_lifestyle_policy, _module_confirmation_groups, _module_knowledge_requirements, _unmet_groups
     from patient_education_retriever import _applicable, _citations, _runtime_approved
 
 
@@ -58,6 +58,7 @@ class EducationContextBuilder:
         catalog = json.loads(Path(modules_path).read_text(encoding="utf-8-sig"))
         if catalog.get("version") != "v4":
             raise ValueError("Expected education modules v4")
+        _apply_lifestyle_policy(catalog)
         self.modules = _records(catalog["modules"])
         self.knowledge = _records(catalog["knowledge_items"])
         self.sources = _records(catalog["source_registry"])
@@ -138,7 +139,7 @@ class EducationContextBuilder:
         mid = module["id"]
         row = dict(item, module_ids=item["related_module_ids"],
                    module_applicability={mid: module["applicability"]})
-        if not _applicable(row, mid, facts):
+        if not _applicable(row, mid, facts, confirmation_groups=_module_confirmation_groups(module)):
             return None, "conditions_unmet"
         refs = row.get("evidence_refs")
         if not isinstance(refs, list) or not refs or not isinstance(row.get("limitations"), list):
@@ -188,7 +189,9 @@ class EducationContextBuilder:
         matches = [
             chunk for chunk in metadata
             if chunk.get("knowledge_id") == kid and not _review_only(chunk) and self._indexed_allowed(chunk)
-            and _applicable(chunk, module_id, facts) and _citations(chunk) == hit.get("sources")
+            and _applicable(chunk, module_id, facts,
+                            conditional_food_preparation=item.get("conditional_food_preparation") is True)
+            and _citations(chunk) == hit.get("sources")
             and all(citation in citations for citation in hit["sources"])
         ]
         if len(matches) != 1:
@@ -593,7 +596,8 @@ class EducationContextBuilder:
         if not isinstance(query, str) or not query.strip() or self.retriever is None:
             return "query_or_retriever_missing"
 
-        scoped = dict(plan, selected=[dict(selected, rag_candidate_ids=list(rows))])
+        scoped = dict(plan, selected=[dict(selected, rag_candidate_ids=list(rows))],
+                      conditional_food_preparation=rows.get("KN_079", {}).get("conditional_food_preparation") is True)
         already_covered = {entry["knowledge_id"] for entry in current}
         def search(top_k):
             return self.retriever.search(scoped, mid, query, confirmed_facts=facts,

@@ -7,11 +7,22 @@ _PLAN_REF = "/confirmed_clinical_plan"
 _OTHER_FIELDS = (
     ("EDU_03", "confirmed_discharge_reference_weight", "기준 체중", "kg"),
     ("EDU_03", "confirmed_weight_contact_criteria", "체중 변화 연락 기준", None),
-    ("EDU_04", "confirmed_contact_information", "확정 연락처", None),
+    ("EDU_04", "confirmed_contact_information", "병원 연락처 및 상담 안내", None),
     ("EDU_05", "confirmed_diet_instructions", "확정 식이 지침", None),
     ("EDU_06", "confirmed_fluid_instructions", "확정 수분 지침", None),
     ("EDU_07", "confirmed_activity_instructions", "확정 활동 지침", None),
 )
+_SYNTHETIC_LABEL = "합성 데이터 · 시연용"
+_TEST_PURPOSE_HEADINGS = {
+    "KN_059": "크레아티닌 검사 목적", "KN_060": "혈액요소질소(BUN) 검사 목적",
+    "KN_061": "추정 사구체여과율(eGFR)의 의미", "KN_062": "나트륨 검사 목적",
+    "KN_063": "칼륨 검사 목적", "KN_064": "혈청 알부민 검사 목적",
+    "KN_065": "신장기능·전해질 검사 설명", "KN_066": "소변 알부민 대 크레아티닌 비율 검사 목적",
+}
+_WEIGHT_ALTERNATIVES = "소변을 본 뒤, 아침 식사 전, 또는 다른 날과 비슷한 무게의 옷을 입고 체중을 측정할 수 있습니다."
+_WEIGHT_TOGETHER = "소변을 본 뒤 아침 식사 전에, 다른 날과 비슷한 무게의 옷을 입고 체중을 측정하세요."
+_BARRIER_ACTION = "약 복용이나 체중 기록, 진료·검사를 이어가는 데 어려운 점이 있다면 적어 의료진과 상의해 주세요."
+_BARRIER_REPEAT = "관리 지침을 따르기 어려운 점이 있다면 의료진에게 알려 주세요."
 _FIELDS = {
     "confirmed_weight_contact_criteria": (("gain_kg", "체중 증가량", "kg"), ("within_hours", "기준 시간", "시간"),
                                           ("instructions", "", None)),
@@ -174,9 +185,15 @@ def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=N
                 if origin.get("kind") == "education":
                     key = (origin["module_id"], origin["knowledge_id"])
                     prior_visibility[key] = row["editable"], row["reason"]
+    previous_categories = (response.get("composed_guide") or {}).get("categories", [])
+    synthetic = response.get("synthetic_test_only") is True or any(
+        row.get("category_id") == "EDU_01" and row.get("title", "").endswith(f"({_SYNTHETIC_LABEL})")
+        for row in previous_categories)
     categories = {}
     for index, title in enumerate(_TITLES, 1):
         category_id = f"EDU_{index:02}"
+        if synthetic and index == 1:
+            title = f"{title} ({_SYNTHETIC_LABEL})"
         categories[category_id] = {"category_id": category_id, "title": title, "blocks": []}
 
     def block(category_id, key, kind, heading=None):
@@ -197,7 +214,7 @@ def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=N
             origins.append(origin)
 
     plan = response.get("confirmed_clinical_plan") or {}
-    medications, tests, generic = {}, {}, {}
+    medications, tests, generic, education_lines = {}, {}, {}, []
     validation = response.get("validation") or {}
     semantic = {row["module_id"]: row for row in validation.get("semantic_validation", {}).get("sections", [])}
     # Give education a stable destination before adding confirmed facts for display.
@@ -252,11 +269,34 @@ def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=N
                     elif category_id == "EDU_08" and len(labs) == 1:
                         tests.setdefault(labs[0]["code"], []).append(pending)
                     else:
-                        group = (category_id, tuple(meds), tuple(test["code"] for test in labs),
-                                 " ".join(part["text"].split()))
-                        if group not in generic:
-                            generic[group] = block(category_id, f"{mid}.{index}", "education")
-                        add_line(generic[group], part["text"], module_id=mid, evidence_ids=ids, origin=origin)
+                        education_lines.append((category_id, index, kid, tuple(meds),
+                                                tuple(test["code"] for test in labs), pending))
+
+    displayed_ids = {(category_id, kid, text)
+                     for category_id, _, kid, _, _, (_, _, text, _) in education_lines}
+    for category_id, index, kid, meds, lab_codes, (mid, ids, text, origin) in education_lines:
+        heading = None
+        group_text = " ".join(text.split())
+        if category_id == "EDU_01" and kid in {"KN_055", "KN_038"}:
+            heading = "박출률 감소 심부전" if any(
+                area == category_id and displayed_kid == "KN_055"
+                for area, displayed_kid, _ in displayed_ids) else "박출률의 의미"
+            group_text = heading
+        elif category_id == "EDU_03" and kid in {"KN_015", "KN_016"}:
+            heading = group_text = "체중 재는 방법"
+            if kid == "KN_016" and text == _WEIGHT_ALTERNATIVES:
+                text = _WEIGHT_TOGETHER
+                if origin is not None and origin["locked_reason"] is None:
+                    origin["locked_reason"] = "display_text_differs_from_source"
+        elif category_id == "EDU_08" and not lab_codes:
+            heading = _TEST_PURPOSE_HEADINGS.get(kid)
+        if (kid, text) == ("KN_034", _BARRIER_REPEAT) and (
+                category_id, "KN_032", _BARRIER_ACTION) in displayed_ids:
+            text = group_text = _BARRIER_ACTION
+        group = (category_id, meds, lab_codes, heading, group_text)
+        if group not in generic:
+            generic[group] = block(category_id, f"{mid}.{index}", "education", heading)
+        add_line(generic[group], text, module_id=mid, evidence_ids=ids, origin=origin)
 
     medication_blocks = {}
     for index, row in enumerate(plan.get("discharge_medications") or []):
@@ -292,7 +332,7 @@ def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=N
         ))), clinical_ref=clinical_ref)
     for index, row in enumerate(plan.get("followup_tests") or []):
         name = row.get("test_name") or row.get("name") or row.get("code")
-        item = block("EDU_08", f"test.{index}", "test", name)
+        item = block("EDU_08", f"test.{index}", "test", f"확정 검사 일정 · {name}")
         item["confirmed_test_code"] = row.get("code")
         clinical_ref = f"{_PLAN_REF}/followup_tests/{index}"
         item["clinical_refs"].append(clinical_ref)
@@ -300,7 +340,7 @@ def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=N
         for mid, ids, text, origin in tests.pop(row.get("code"), []):
             add_line(item, text, module_id=mid, evidence_ids=ids, origin=origin)
     for code, entries in tests.items():
-        item = block("EDU_08", f"test_education.{code}", "education")
+        item = block("EDU_08", f"test_education.{code}", "education", "검사 목적 안내")
         for mid, ids, text, origin in entries:
             add_line(item, text, module_id=mid, evidence_ids=ids, origin=origin)
 

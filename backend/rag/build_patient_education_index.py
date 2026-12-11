@@ -149,14 +149,17 @@ def select_approved_chunks(document):
 
 def _internal_chunks(document):
     rows = document["chunks"]
-    if (document["version"] != "v3" or len(rows) != 42
+    v3 = document["version"] == "v3" and len(rows) == 42
+    v4 = (document["version"] == "v4" and document.get("internal_synthetic_revision") == 5
+          and document.get("counts", {}).get("retrieval_chunks") == len(rows) and bool(rows))
+    if (not (v3 or v4)
             or document.get("patient_release_enabled") is not False
             or any(not isinstance(row, dict) or row.get("patient_release_enabled") is not False
                    or _review_only(row) or not isinstance(row.get("chunk_id"), str)
                    or not row["chunk_id"].strip() or not isinstance(row.get("embedding_text"), str)
                    or not row["embedding_text"].strip() for row in rows)
             or len({row["chunk_id"] for row in rows}) != len(rows)):
-        raise ValueError("Internal education requires 42 distinct v3 retrieval chunks with patient release disabled")
+        raise ValueError("Invalid internal education chunk version, inventory, or release status")
     return rows
 
 
@@ -169,15 +172,18 @@ def _output_path(output_path, encoder, internal):
 
 
 def build_index(input_path=None, output_path=None, *, encoder="bge-m3", device=None,
-                internal_education_approved=False):
+                internal_education_approved=False, verified_internal_v5=False):
     if encoder not in ("bge-m3", "e5") or (internal_education_approved and encoder != "bge-m3"):
         raise ValueError("Internal education mode requires the BGE-M3 encoder")
     if input_path is None:
         input_path = BGE_INPUT if encoder == "bge-m3" else DEFAULT_INPUT
     document = json.loads(Path(input_path).read_text(encoding="utf-8-sig"))
-    chunks = [row for row in select_approved_chunks(document) if not _review_only(row)]
     if internal_education_approved:
+        if document.get("version") == "v4" and not verified_internal_v5:
+            raise ValueError("Use the v5 index preparation tool to verify source permissions first")
         chunks = _internal_chunks(document)
+    else:
+        chunks = [row for row in select_approved_chunks(document) if not _review_only(row)]
     if not chunks:
         raise ValueError("No approved patient-education chunks. Indexing blocked.")
 

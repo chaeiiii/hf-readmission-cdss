@@ -17,7 +17,9 @@ from education_context_builder import EducationContextBuilder, _review_only
 from education_evidence_planner import CASE_DIR, EducationEvidencePlanner, load_fixture_inputs
 from education_guide_generator import CODE_ONLY_MODULES, EducationGuideGenerator
 from education_guide_review import EducationGuideReview
-from education_planner import DEFAULT_MODULES, EducationPlanner
+from education_planner import (
+    DEFAULT_MODULES, EducationPlanner, _available_slots, _conditions, _goal_objectives, _performed_test_facts,
+)
 from patient_education_retriever import PatientEducationRetriever, _applicable, _result
 
 
@@ -51,12 +53,18 @@ def offline_plan(plan):
 
 class SourcePermissions:
     def __init__(self, path, modules, chunks):
+        self.chunk_version = read(chunks).get("version")
+        self.knowledge_v5 = read(modules).get("internal_synthetic_revision", {}).get("revision") == 5
+        if self.knowledge_v5 != (self.chunk_version == "v4"):
+            raise ValueError("v5 catalog and v4 chunks must be paired")
         self.artifacts = {"catalog_sha256": sha256(modules.read_bytes()).hexdigest(),
                           "chunks_sha256": sha256(chunks.read_bytes()).hexdigest()}
         self.scope = None
         self.grants = {}
         if path is not None:
             self._load_record(read(path))
+        if self.knowledge_v5 and self.scope != SYNTHETIC_SCOPE:
+            raise ValueError("v5 requires a matching internal synthetic source authorization")
 
     def _load_record(self, record):
         if (not isinstance(record, dict) or record.get("scope") not in (SCOPE, SYNTHETIC_SCOPE)
@@ -149,6 +157,80 @@ class ExperimentContext(EducationContextBuilder):
             if mode == "direct_lookup":
                 self.direct_ms += elapsed(start)
 
+    def search_agent_evidence(self, planned, facts, data, context, oid, finding):
+        """Retry only the applicable RAG candidates of the selected education objective."""
+        mid = finding["module_id"]
+        plan = planned["education_plan"]
+        observed = _performed_test_facts(plan.get("performed_test_inputs", {}), self.knowledge)
+        facts = dict(facts, **{key: value for key, value in observed.items() if facts.get(key) is not False})
+        facts = _conditions(facts, data, _available_slots(data, self.slots | set(self._instruction_keys(data))))
+        selected = next(row for row in plan["selected"] if row["module_id"] == mid)
+        focus = plan["goal_plan"].get("focus_knowledge_ids", {}).get(mid, [])
+        objectives = _goal_objectives(selected.get("evidence_objectives", []), focus)
+        objective = next((row for row in objectives if row["objective_id"] == oid), None)
+        _, _, rag_allowed = self._access(plan)
+        module = self.modules[mid]
+        rows = {}
+        if objective and rag_allowed and self._module_allowed(module, rag=True) and selected.get(
+                "rag_allowed_by_module_policy") is True:
+            for link in objective["candidates"]:
+                kid = link["knowledge_id"]
+                if (not link["applicable"] or link["lookup_mode"] != "rag_detail"
+                        or link.get("render_mode") != "inline" or link.get("review_hold_reason")
+                        or kid == finding.get("knowledge_id")
+                        or link["confirmed_test_codes"] != finding.get("confirmed_test_codes", [])):
+                    continue
+                row, _ = self._objective_catalog_row(link, module, facts, self.conflict_ids)
+                if row is not None:
+                    rows[kid] = (link, row)
+        if not rows:
+            return None, {"status": "skipped", "reason": "no_eligible_additional_evidence", "evidence_ids": []}
+        # Use the reviewed catalog titles as an alternate search query. The model supplies no search terms.
+        query = " ".join(row["title"] for _, row in rows.values())
+        found, rejected = [], []
+        status = self._search_rag(plan, dict(selected, direct_candidate_ids=[]), mid, facts, set(rows), query,
+                                  found, rejected, {kid: row for kid, (_, row) in rows.items()}, required_only=True)
+        for item in found:
+            match = (rows[item["knowledge_id"]][0], item, mid)
+            try:
+                self.attach_agent_evidence(context, oid, match)
+            except ValueError:
+                rejected.append({"knowledge_id": item["knowledge_id"], "reason": "evidence_binding_conflict"})
+                continue
+            return match, {"status": "matched", "evidence_ids": [item["knowledge_id"]], "rejected": rejected}
+        return None, {"status": "unavailable", "reason": status if not found else "evidence_binding_conflict",
+                      "evidence_ids": [], "rejected": rejected}
+
+    def attach_agent_evidence(self, context, oid, match):
+        link, item, mid = match
+        candidate = deepcopy(context)
+        section = next(row for row in candidate["sections"] if row["module_id"] == mid)
+        states = section["objective_coverage"]
+        target = next(row for row in states if row["objective_id"] == oid)
+        evidence = candidate["evidence"]
+        key = self.knowledge[item["knowledge_id"]]["deduplication"]["canonical_render_key"]
+        previous = target.get("evidence_key")
+        if (key in evidence or key in section["evidence_conflicts"]
+                or (previous and (previous not in section["evidence_keys"] or any(
+                    row is not target and row.get("evidence_key") == previous
+                    for sec in candidate["sections"] for row in sec.get("objective_coverage", []))))):
+            raise ValueError("agent_evidence_binding_conflict")
+        if previous:
+            section["evidence_keys"].remove(previous)
+            del evidence[previous]
+        evidence[key] = deepcopy(item)
+        section["evidence_keys"].append(key)
+        target.pop("reason", None)
+        self._satisfy_objective(target, link, key, None)
+        required = [row for row in states if row["kind"] != "optional" and row["status"] != "not_applicable"]
+        section["required_evidence_ids"] = list(dict.fromkeys(
+            row["knowledge_id"] for row in required if row["status"] == "satisfied"))
+        section["missing_evidence_ids"] = list(dict.fromkeys(
+            kid for row in required if row["status"] != "satisfied" for kid in row["candidate_ids"]))
+        section["direct_sufficient"] = False
+        section["rag_status"] = "matched"
+        return candidate
+
 
 class ExperimentRetriever(PatientEducationRetriever):
     def __init__(self, index_dir, chunks, permissions, *, device=None):
@@ -161,7 +243,7 @@ class ExperimentRetriever(PatientEducationRetriever):
     def _load_metadata(self):
         manifest = read(self.index_dir / "manifest.json")
         metadata = read(self.index_dir / "metadata.json")
-        if (manifest.get("format_version") != 1 or manifest.get("input_version") != "v3"
+        if (manifest.get("format_version") != 1 or manifest.get("input_version") != self.permissions.chunk_version
                 or manifest.get("encoder") != BGE_CONFIG or manifest.get("chunk_count") != len(self.chunks)
                 or manifest.get("purpose") != "internal_education_only"
                 or manifest.get("internal_education_approved") is not True
@@ -194,7 +276,9 @@ class ExperimentRetriever(PatientEducationRetriever):
         module = modules[0]
         ids = set(module["rag_candidate_ids"]) - set(module["direct_candidate_ids"])
         eligible = [i for i, row in enumerate(self.chunks)
-                    if row["knowledge_id"] in ids and _applicable(row, module_id, facts or {})
+                    if row["knowledge_id"] in ids and _applicable(
+                        row, module_id, facts or {},
+                        conditional_food_preparation=plan.get("conditional_food_preparation") is True)
                     and not self.permissions.item_reasons(row, "rag_detail")]
         if not eligible:
             return _result("skipped", "no_permitted_applicable_candidates")
@@ -308,22 +392,33 @@ def organize_categories(builder, context, draft, withheld):
 
 
 def run(fixtures, modules, chunks_path, index, *, permission_path=None, device=None, prepare_only=False,
-        llm_factory=None):
+        llm_factory=None, enable_agent=False):
     inputs = load_fixture_inputs(fixtures, CASE_ID, extended=True)
     if inputs[0].get("subject_id") != CASE_ID:
         raise ValueError("Fixture subject or admission IDs do not match")
     return run_inputs(*inputs, modules=modules, chunks_path=chunks_path, index=index,
                       permission_path=permission_path, device=device, prepare_only=prepare_only,
-                      llm_factory=llm_factory)
+                      llm_factory=llm_factory, enable_agent=enable_agent)
 
 
-def _run_review_agent(review, ready, withheld, workflow, prediction):
+def _run_review_agent(review, ready, withheld, workflow, prediction, *, planned=None, facts=None, data=None):
     start = perf_counter()
     result = {"status": "skipped", "reason": "reviewed_draft_unavailable", "revalidation_accepted": False,
-              "attempt_counts": {}, "history": [], "elapsed_ms": None}
+              "attempt_counts": {}, "history": [], "elapsed_ms": None, "iterations": 0, "llm_call_count": 0}
     if review is not None and review["draft"] is not None:
         try:
-            from education_agent import build_education_agent, create_agent_state
+            from education_agent import build_education_agent, create_agent_state, run_goal_agent
+
+            if planned is not None:
+                catalog = workflow.generator.catalog
+                outcome, checked, context = run_goal_agent(
+                    review, ready, withheld, workflow, prediction,
+                    goals=planned["education_plan"]["goal_plan"]["goals"],
+                    search=partial(catalog.search_agent_evidence, planned, facts, data),
+                    attach=catalog.attach_agent_evidence)
+                if outcome["revalidation_accepted"]:
+                    outcome.update(final_validation=checked, final_context=context)
+                return outcome
 
             state = create_agent_state(review, original_draft=review["draft"], validation_context=ready,
                                        withheld_modules=withheld)
@@ -339,6 +434,43 @@ def _run_review_agent(review, ready, withheld, workflow, prediction):
             result.update(status="failed", reason="agent_execution_failed")
     result["elapsed_ms"] = elapsed(start)
     return result
+
+
+def plan_internal_education(planner, permissions, patient, prediction, discharge):
+    """Use confirmed plan context for v5 topic selection without putting patient values in queries."""
+    if not permissions.knowledge_v5:
+        return planner.plan_inputs(patient, prediction, discharge)
+
+    discharge = deepcopy(discharge)
+    facts = discharge["confirmed_facts"]
+    data = discharge["confirmed_data"]
+    fluid = data.get("confirmed_fluid_instructions") or {}
+    limit = fluid.get("daily_limit_ml")
+    facts["confirmed_positive_fluid_limit"] = (
+        type(limit) in (int, float) and 0 < limit < float("inf")
+        and facts.get("confirmed_fluid_instructions") is not False
+    )
+    if facts["confirmed_positive_fluid_limit"]:
+        if any(word in (fluid.get("instructions") or "") for word in ("기록", "합산", "측정")):
+            facts.setdefault("clinician_confirmed_fluid_tracking_need", True)
+    planned, facts, data = planner.plan_inputs(patient, prediction, discharge)
+    diet = data.get("confirmed_diet_instructions") or ""
+    activity = data.get("confirmed_activity_instructions") or ""
+    for queries in planned["queries"].values():
+        if not isinstance(queries, list):
+            continue
+        for row in queries:
+            if row["objective_id"] == "EDU_05a.meal_situation":
+                if any(word in diet for word in ("국물", "찌개", "국·")):
+                    row["query"] = "확정 저염 식사 지침에서 국이나 찌개를 먹을 때 국물을 어떻게 줄일 수 있나요?"
+                elif any(word in diet for word in ("포장", "가공식품", "영양표시")):
+                    row["query"] = "포장식품을 고를 때 영양표시의 1회 제공량과 나트륨을 어떻게 비교하나요?"
+                else:
+                    row["query"] = "저염 식사에서 포장식품의 나트륨을 비교하거나 국물 섭취를 줄이는 방법은 무엇인가요?"
+            elif row["objective_id"] == "EDU_07a.activity_detail" and any(
+                    word in activity for word in ("실내", "동행", "일과")):
+                row["query"] = "이미 허용된 활동을 실내 일과나 도움을 받을 수 있는 시간에 어떻게 이어 갈 수 있나요?"
+    return planned, facts, data
 
 
 def prepare_education_inputs(patient, prediction, discharge, *, modules=DEFAULT_MODULES,
@@ -363,7 +495,7 @@ def prepare_education_inputs(patient, prediction, discharge, *, modules=DEFAULT_
     start = perf_counter()
     planner = EducationEvidencePlanner(modules)
     planner.planner = TimedPlanner(modules)
-    planned, facts, data = planner.plan_inputs(patient, prediction, discharge)
+    planned, facts, data = plan_internal_education(planner, permissions, patient, prediction, discharge)
     permissions.require_encounter_scope(patient["subject_id"])
     timings["planner_and_evidence_planner_ms"] = elapsed(start)
     timings["education_planner_ms"] = planner.planner.elapsed_ms
@@ -377,7 +509,8 @@ def prepare_education_inputs(patient, prediction, discharge, *, modules=DEFAULT_
     timings["rag_search_ms"] = sum(entry["elapsed_ms"] for entry in retriever.trace)
     ready, withheld = generation_context(context, planned)
     return {"builder": builder, "plan": planned, "context": context, "ready": ready, "withheld": withheld,
-            "permissions": permissions, "inventory": inventory, "retrieval_trace": retriever.trace, "timings": timings}
+            "permissions": permissions, "inventory": inventory, "retrieval_trace": retriever.trace, "timings": timings,
+            "confirmed_facts": facts, "confirmed_data": data}
 
 
 def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFAULT_MODULES,
@@ -438,7 +571,25 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
     if enable_agent:
         # TimedReview is reused by the agent, so take a snapshot of first-pass timings.
         timings = dict(timings)
-        agent_result = _run_review_agent(review, ready, withheld, workflow, prediction)
+        goal_inputs = ({"planned": planned, "facts": prepared["confirmed_facts"], "data": prepared["confirmed_data"]}
+                       if permissions.knowledge_v5 else {})
+        agent_result = _run_review_agent(review, ready, withheld, workflow, prediction, **goal_inputs)
+        if permissions.knowledge_v5:
+            if agent_result["revalidation_accepted"]:
+                review = agent_result.pop("final_validation")
+                ready = agent_result.pop("final_context")
+                ready, updated_withheld = generation_context(ready, planned)
+                ready_modules = {row["module_id"] for row in ready["sections"]}
+                withheld = [row for row in withheld if row["module_id"] not in ready_modules] + updated_withheld
+                sections = {row["module_id"]: row for row in ready["sections"]}
+                context = dict(context, sections=[sections.get(row["module_id"], row) for row in context["sections"]])
+                status = (review["status"] if review["status"] == "clinician_confirmation_required" else
+                          "partial_internal_draft" if withheld else "internal_draft")
+            if review and review["draft"] is not None:
+                draft = review["draft"]
+                if agent_result["status"] in {"clinician_review_required", "failed"}:
+                    status = "clinician_confirmation_required"
+                    review = dict(review, status=status)
     reviewed = review["draft"] if review else None
     return {
         "case_id": subject_id, "subject_id": subject_id, "hadm_id": hadm_id,

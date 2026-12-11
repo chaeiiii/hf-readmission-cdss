@@ -27,3 +27,9 @@ guideline_chunks_20.md
 *.pem
 *.key
 .vscode/
+
+# Internal evaluation artifacts
+/evaluation/ground_truth/
+/evaluation/requests/
+/evaluation/results/
+/evaluation/reviews/

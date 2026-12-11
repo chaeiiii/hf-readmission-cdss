@@ -93,8 +93,13 @@ def _priority_education(draft, context, semantic_review, prediction, objectives=
         if not isinstance(name, str) or type(value) not in (int, float) or not 0 < value < math.inf:
             continue
         concept = _shap_concept(name)
-        if concept is not None:
-            positive.append((value, concept))
+        if concept not in SHAP_TEST_CODES and concept != "prior_admission_count":
+            continue
+        actual = feature.get("value", feature.get("feature_value"))
+        if ("value" in feature or "feature_value" in feature) and actual is None:
+            continue
+        observed = type(actual) in (int, float) and math.isfinite(actual)
+        positive.append((value, concept, observed))
 
     selected = {row["module_id"]: row for row in context["sections"]}
     checks = {row["module_id"]: row for row in semantic_review["sections"]}
@@ -109,16 +114,19 @@ def _priority_education(draft, context, semantic_review, prediction, objectives=
     plan = draft.get("confirmed_clinical_plan") or {}
     tests = {row["code"].strip().casefold() for row in plan.get("followup_tests") or []}
     priority = {}
-    for _, concept in sorted(positive, key=lambda entry: -entry[0]):
+    for _, concept, observed in sorted(positive, key=lambda entry: -entry[0]):
         code = SHAP_TEST_CODES.get(concept)
         mid, kid = ("EDU_08c", TEST_PURPOSES[code]) if code else ("EDU_11a", "KN_030")
-        key = (mid, kid, code)
         part = parts.get((mid, kid))
-        if not part or key in priority or key not in verified_objectives:
+        if not part or (mid, kid) in priority:
             continue
         if kid in selected[mid]["evidence_conflicts"] or kid in selected[mid]["missing_evidence_ids"]:
             continue
-        if code and (code not in tests or {row["code"] for row in part.get("confirmed_tests", [])} != {code}):
+        bound_tests = {row["code"] for row in part.get("confirmed_tests", [])}
+        confirmed_code = code if code and code in tests and bound_tests == {code} else None
+        if code and confirmed_code is None and (bound_tests or not observed):
+            continue
+        if (mid, kid, confirmed_code) not in verified_objectives:
             continue
         check = checks.get(mid, {})
         if "body_origin" in part:
@@ -130,9 +138,9 @@ def _priority_education(draft, context, semantic_review, prediction, objectives=
                          and check.get("rag_assessments", {}).get(kid, check.get("verdict")) == "supported")
         if supported:
             item = {"module_id": mid, "knowledge_id": kid, "text": part["text"], "evidence_ids": [kid]}
-            if code:
-                item["confirmed_test_code"] = code
-            priority[key] = item
+            if confirmed_code:
+                item["confirmed_test_code"] = confirmed_code
+            priority[mid, kid] = item
     return list(priority.values())
 
 
@@ -152,8 +160,24 @@ class EducationGuideReview:
         return self.review(self.generator.generate(context), context, prediction=prediction)
 
     def _inspect(self, draft, prepared, clinical, global_constraints, facts, blueprints=None, omitted=None):
+        if __package__:
+            from .education_planner import (
+                _education_module_allowed, _education_knowledge_allowed,
+            )
+        else:
+            from education_planner import (
+                _education_module_allowed, _education_knowledge_allowed,
+            )
+
         issues, legacy_views, seen_text = [], {}, set()
         expected = {section["module_id"]: section for section in prepared}
+
+        prescribed_names = {
+            value.strip().casefold()
+            for medication in (clinical.get("discharge_medications") or [])
+            for value in (medication.get("name"), medication.get("display_name"))
+            if isinstance(value, str) and value.strip()
+        }
 
         def issue(code, mid=None, *, repairable=False):
             issues.append({"code": code, "module_id": mid, "repairable": repairable})
@@ -195,6 +219,21 @@ class EducationGuideReview:
             if not isinstance(ids, list) or not ids or any(not isinstance(kid, str) for kid in ids):
                 issue("required_citations_missing_or_invalid", mid)
                 continue
+            if not _education_module_allowed(mid):
+                issue("service_scope_module_violation", mid)
+
+            if any(
+                kid in self.generator.catalog.knowledge
+                and not _education_knowledge_allowed(
+                    self.generator.catalog.knowledge[kid]
+                )
+                for kid in ids
+            ):
+                issue("service_scope_knowledge_violation", mid)
+
+            if any(name in text.casefold() for name in prescribed_names):
+                issue("individual_medication_education_violation", mid)
+
             required = set(trusted["required_evidence_ids"])
             if blueprints is not None:
                 required &= {entry["record"]["knowledge_id"] for entry in blueprints[mid]}
@@ -511,6 +550,11 @@ class EducationGuideReview:
                         'judges whether the evidence supports the draft claims. "objective_mentions" separately '
                         "records where the draft demonstrably fulfills each education objective. Support alone does not "
                         "establish fulfillment. Use only objective IDs from the list below. "
+                        "Evaluate every listed objective, including shared objectives. "
+                        "Multiple objective IDs may refer to the same knowledge ID. "
+                        "The same verbatim passage may fulfill multiple objectives "
+                        "when it independently satisfies each objective and its confirmed scope. "
+                        "Do not omit an objective merely because another objective uses the same evidence or quote. "
                         "Each value must be a non-empty string copied verbatim from the draft_text for that objective's "
                         "linked knowledge_id (the draft text above for a single item). "
                         "If fulfillment cannot be confirmed, omit that objective key and do not invent or paraphrase a quote. "

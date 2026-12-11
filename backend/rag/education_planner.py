@@ -316,11 +316,94 @@ def _matching_medications(medications, groups, facts, *, required_formulations=N
     return list(names.values())
 
 
+def _apply_lifestyle_policy(document):
+    """Apply selection policy to the authorized internal catalog without changing its artifact hash."""
+    if document.get("internal_synthetic_revision", {}).get("revision") != 4:
+        return
+    modules = {row["id"]: row for row in document["modules"]}
+    knowledge = {row["id"]: row for row in document["knowledge_items"]}
+
+    def link(kid, **conditions):
+        return {"knowledge_id": kid, "lookup_mode": knowledge[kid]["intended_use_after_approval"],
+                "render_mode": "inline", "additional_applicability": conditions}
+
+    def objective(mid, key, kind, *candidates, first_applicable=False):
+        return {"objective_id": f"{mid}.{key}", "kind": kind, "candidates": list(candidates),
+                "include_without_goal_focus": kind == "optional", "first_applicable": first_applicable}
+
+    support = modules["EDU_11b"]
+    support["specialized_knowledge_confirmation"] = {
+        "condition": "confirmed_execution_barrier_or_support_need",
+        "general_counseling_knowledge_ids": ["KN_077", "KN_078", "KN_079"],
+    }
+    support["applicability"]["any_of"] = []
+    support["applicability"]["required_confirmations"] = []
+    for kid in ("KN_077", "KN_078", "KN_079"):
+        knowledge[kid]["applicability"]["all_of"] = ["confirmed_heart_failure"]
+    knowledge["KN_079"]["applicability"]["any_of"] = ["confirmed_diet_plan", "confirmed_diet_instructions"]
+    knowledge["KN_079"]["conditional_food_preparation"] = True
+    reminder = ("복용할 약이 있다면 남은 양을 미리 확인하고, 약이 떨어지기 전에 "
+                "재처방이나 조제를 어디에 문의하면 되는지 알아두세요.")
+    knowledge["KN_078"]["candidate_patient_education_text"] = reminder
+    knowledge["KN_078"]["candidate_knowledge_summary_ko"] = reminder
+    support["v4_knowledge_linkage"]["evidence_objectives"] = [
+        objective("EDU_11b", kid, kind, link(kid))
+        for kind, kids in (("fixed_required", ("KN_032", "KN_033", "KN_034", "KN_054")),
+                           ("optional", ("KN_077", "KN_078", "KN_079")))
+        for kid in kids
+    ]
+
+    diets = modules["EDU_05a"]["v4_knowledge_linkage"]["evidence_objectives"]
+    diets.append(objective("EDU_05a", "KN_053", "optional", link("KN_053")))
+    knowledge["KN_040"]["limitations"].append(
+        "확정 식이 지침에서 허용하는 경우라는 조건을 붙여 조리 또는 외식 예시를 한 가지만 제시한다. "
+        "기존 김치·된장 예시와 반복하지 않으며 지침과 상충하거나 안전 여부가 불확실한 식품은 권하지 않는다.")
+    knowledge["KN_053"]["limitations"].append(
+        "확인된 개별 식이 지침과 양립하는 김치 또는 된장 조리 예시를 한 가지만 제시한다.")
+    knowledge["KN_079"]["limitations"].append(
+        "조리가 어렵다고 단정하지 말고 조건부로 안내한다. 새 식재료나 섭취량을 제시하지 않는다.")
+    for kid in ("KN_043", "KN_080"):
+        knowledge[kid]["limitations"].append(
+            "이미 의료진이 허용한 활동에 한해 실천 방법을 한 가지만 안내한다. "
+            "활동량·강도·시간을 새로 정하지 않는다.")
+    modules["EDU_07a"]["v4_knowledge_linkage"]["evidence_objectives"] = [
+        objective("EDU_07a", "KN_028", "fixed_required", link("KN_028")),
+        objective("EDU_07a", "activity_detail", "optional", link("KN_080"), link("KN_043"),
+                  first_applicable=True),
+    ]
+    modules["EDU_01c"]["v4_knowledge_linkage"]["evidence_objectives"] = [
+        objective("EDU_01c", kid, "fixed_required", link(kid))
+        for kid in ("KN_055", "KN_056", "KN_057", "KN_058")
+    ] + [
+        objective("EDU_01c", "KN_038", "optional", link("KN_038", all_of=["confirmed_hf_type_hfref"]))
+    ]
+
+
+def _module_confirmation_groups(module):
+    specialized = module.get("specialized_knowledge_confirmation", {})
+    return tuple(group for group in MODULE_CONFIRMATIONS.get(module["id"], ())
+                 if group != (specialized.get("condition"),))
+
+
 def _module_knowledge_requirements(module, kid):
     scope = module.get("specialized_knowledge_confirmation", {})
     if scope and kid not in scope["general_counseling_knowledge_ids"]:
         return [(scope["condition"],)]
     return []
+
+
+def _education_module_allowed(module_id):
+    """Exclude individual medication education from the current service."""
+    return module_id != "EDU_02c"
+
+
+def _education_knowledge_allowed(item):
+    """Keep general medication counseling, not drug-specific education."""
+    if item["id"] in {"KN_067", "KN_068"}:
+        return False
+
+    topic = item.get("medication_education_topic")
+    return not topic or topic == "general_side_effect_counseling"
 
 
 def _objective_plan(module, knowledge, facts, data):
@@ -337,13 +420,15 @@ def _objective_plan(module, knowledge, facts, data):
     confirmed = dict(facts)
     applicable = module["applicability"]
     module_applies = not _unmet_groups(facts, (*_requirements(applicable),
-                                               *MODULE_CONFIRMATIONS.get(module["id"], ())))
+                                               *_module_confirmation_groups(module)))
     objectives = []
     for definition in definitions:
         candidates = []
         for link in definition["candidates"]:
             kid = link["knowledge_id"]
             item = knowledge[kid]
+            if not _education_knowledge_allowed(item):
+                continue
             groups = [*_requirements(item["applicability"]),
                       *_requirements(link.get("additional_applicability", {})),
                       *_module_knowledge_requirements(module, kid)]
@@ -370,7 +455,10 @@ def _objective_plan(module, knowledge, facts, data):
                        and not _unmet_groups(confirmed, groups) and (not codes or bool(matching_codes) or observed_purpose))
             candidates.append(dict(link, lookup_mode=link.get("lookup_mode", item["intended_use_after_approval"]),
                                    applicable=applies, confirmed_test_codes=matching_codes))
-        objectives.append(dict(definition, candidates=candidates))
+            if applies and definition.get("first_applicable"):
+                break
+        if candidates:
+            objectives.append(dict(definition, candidates=candidates))
     return objectives
 
 def _performed_test_facts(inputs, knowledge):
@@ -415,7 +503,7 @@ def _goal_objectives(objectives, focus):
     result = []
     for objective in objectives:
         candidates = objective["candidates"]
-        if objective["kind"] == "optional":
+        if objective["kind"] == "optional" and not objective.get("include_without_goal_focus"):
             candidates = [link for link in candidates if link["knowledge_id"] in rank]
             if not candidates:
                 continue
@@ -461,6 +549,7 @@ class EducationPlanner:
         document = json.loads(Path(modules_path).read_text(encoding="utf-8-sig"))
         if document.get("version") != "v4":
             raise ValueError("Expected education modules v4")
+        _apply_lifestyle_policy(document)
         self.modules = document["modules"]
         self.knowledge = {item["id"]: item for item in document["knowledge_items"]}
         self.slots = {slot for module in self.modules for slot in module["confirmed_data_slots"]}
@@ -496,7 +585,7 @@ class EducationPlanner:
             mid = module["id"]
             applicability = module["applicability"]
             labels = applicability["required_confirmations"]
-            gates = MODULE_CONFIRMATIONS.get(mid, ())
+            gates = _module_confirmation_groups(module)
             if len(labels) != len(gates):
                 raise ValueError(f"Unmapped required confirmation: {mid}")
             missing_conditions = _unmet_groups(facts, _requirements(applicability))
@@ -508,6 +597,11 @@ class EducationPlanner:
             entry = {"module_id": mid, "baseline": module["required_in_baseline_plan"],
                      "available_slots": available_slots,
                      "missing_slots": [slot for slot in slots if slot not in available_slots]}
+            if not _education_module_allowed(mid):
+                excluded.append(dict(entry, reason="service_scope_excluded",
+                                     unmet_condition_groups=[], missing_confirmations=[]))
+                continue
+
             required_slot = REQUIRED_DATA_SLOTS.get(mid)
             if missing_conditions or missing_confirmations or required_slot in entry["missing_slots"]:
                 excluded.append(dict(entry, reason="applicability_not_met" if any(
@@ -531,13 +625,18 @@ class EducationPlanner:
             shared.update(module["shared_module_ids"])
             linkage = module["v4_knowledge_linkage"]
             entry["goal_evidence_ids"] = [kid for kid in linkage.get("goal_candidate_knowledge_ids", [])
-                if not _unmet_groups(facts, _requirements(self.knowledge[kid]["applicability"]))]
+                if _education_knowledge_allowed(self.knowledge[kid])
+                and not _unmet_groups(facts, _requirements(self.knowledge[kid]["applicability"]))]
             if "evidence_objectives" in linkage:
                 entry["evidence_objectives"] = _objective_plan(module, self.knowledge, facts, data)
             for kind, field in (("direct", "direct_lookup_candidate_knowledge_ids"),
                                 ("rag", "rag_detail_candidate_knowledge_ids")):
                 for kid in dict.fromkeys(linkage[field]):
                     item = self.knowledge[kid]
+                    if not _education_knowledge_allowed(item):
+                        entry["excluded_candidates"].append(
+                            {"id": kid, "reason": "service_scope_excluded"})
+                        continue
                     if (kid == "KN_042" or item.get("review_only_conflict_record") is True
                             or item.get("patient_generation_allowed_after_review") is False
                             or item.get("intended_retrieval_audience") == "clinician_review_only"):

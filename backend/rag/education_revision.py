@@ -563,6 +563,7 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
         with measure(trace, stage):
             withheld = list(withheld_modules)
             report = {"status": review["status"], "subject_id": payload["subject_id"], "hadm_id": payload["hadm_id"],
+                      "synthetic_test_only": True,
                       "validation": review, "withheld_modules": withheld, "plan": plan,
                       "education_categories": organize_categories(generator.catalog, context, review["draft"], withheld)}
             response = build_education_response(report, subject_id=payload["subject_id"], hadm_id=payload["hadm_id"])

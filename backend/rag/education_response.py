@@ -171,5 +171,6 @@ def build_education_response(result: dict, *, subject_id: str, hadm_id: str) -> 
         "priority_education": priority, "withheld_modules": list(withheld.values()),
         "validation": validation, "requires_clinician_review": True, "patient_release_enabled": False,
     }
-    response["composed_guide"] = compose_education_guide(response)
+    response["composed_guide"] = compose_education_guide(
+        dict(response, synthetic_test_only=result.get("synthetic_test_only") is True))
     return response

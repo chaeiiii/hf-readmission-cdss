@@ -25,6 +25,12 @@ CASE_DIR = Path(__file__).resolve().parent / "experiments" / "patient_education_
 # Owned by the education workflow. These are distinct curriculum objectives,
 # not expected document rankings and not search candidate filters.
 TOPIC_QUESTIONS = {
+    "KN_038": "박출률이 낮은 유형 설명을 돕기 위해 박출률의 뜻을 어떻게 쉽게 설명할 수 있나요?",
+    "KN_040": "확정 식이 지침을 따르면서 조리나 외식 때 저염식을 실천할 방법 한 가지는 무엇인가요?",
+    "KN_043": "이미 허용된 신체활동을 할 때 준비나 환경에 관한 실천 방법 한 가지는 무엇인가요?",
+    "KN_053": "개별 식이 지침에 맞는 김치나 된장 조리 예시 한 가지는 무엇인가요?",
+    "KN_079": "요리가 어려운 경우 확정 식사 지침에 맞춰 어떤 도움을 요청할 수 있나요?",
+    "KN_080": "이미 허용된 활동을 일상에서 꾸준히 이어 가는 방법 한 가지는 무엇인가요?",
     "KN_013": "예정된 디곡신 혈중 농도 검사는 무엇을 확인하나요?",
     "KN_041": "확인된 신장 관련 식사 지침에서 칼륨이 든 식품은 어떻게 확인하나요?",
     "KN_065": "크레아티닌·BUN 같은 신장기능 지표와 나트륨·칼륨 같은 전해질 검사는 무엇을 각각 확인하나요?",
@@ -79,6 +85,9 @@ def _shap_topics(prediction):
     for row in features:
         if not isinstance(row, dict) or not isinstance(row.get("feature"), str):
             raise ValueError("Expected a SHAP feature name")
+        # Explicitly missing measurements cannot drive education. Keep legacy name-only rows.
+        if "value" in row and row["value"] is None:
+            continue
         feature = row["feature"].strip().casefold()
         if feature not in topics:
             topics.append(feature)

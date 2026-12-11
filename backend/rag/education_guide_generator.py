@@ -822,8 +822,11 @@ class EducationGuideGenerator:
                     for link in matching_links
                 ] or [(groups, None)]
 
-                medication_scoped = (mid == "EDU_02c" or bool(item.get("medication_education_topic"))
-                                     or any(_medication_condition(key) for group in groups for key in group))
+                topic = item.get("medication_education_topic")
+                medication_scoped = topic != "general_side_effect_counseling" and (
+                    mid == "EDU_02c" or bool(topic)
+                    or any(_medication_condition(key) for group in groups for key in group)
+                )
                 drugs = list(dict.fromkeys(
                     name for rules, forms in scopes for name in _matching_medications(
                         medications, rules, facts, required_formulations=forms)

@@ -73,7 +73,12 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         patient, prediction, discharge = load_fixture_inputs()
         prediction["threshold"] = S5_RISK_THRESHOLD
         prediction.pop("management_group")
-        prediction["top_features"] = [{"feature": "sodium_first"}, {"feature": "wbc_last"}]
+        prediction["top_features"] = [
+            {"feature": "echo_lvef", "value": None},
+            {"feature": "sodium_first", "value": 0},
+            {"feature": "wbc_last"},
+        ]
+        self.assertEqual(_shap_topics(prediction), ["sodium_first", "wbc_last"])
         for probability in (0.2, 0.8):
             with self.subTest(probability=probability):
                 prediction["readmission_probability"] = probability
@@ -82,8 +87,16 @@ class EducationEvidencePlannerTests(unittest.TestCase):
                     result, facts, data = self.planner.plan_inputs(patient, prediction, discharge)
                 self.assertIs(planning.call_args.kwargs["patient"], patient)
                 personalization = result["education_plan"]["personalization"]
+                clinical_only, _, _ = self.planner.plan_inputs(
+                    patient, dict(prediction, top_features=[]), discharge)
                 self.assertTrue(personalization["clinical_candidates"])
+                self.assertEqual(personalization["clinical_candidates"],
+                                 clinical_only["education_plan"]["personalization"]["clinical_candidates"])
                 self.assertEqual(bool(personalization["shap_candidates"]), probability == 0.8)
+                self.assertFalse(any(
+                    row["feature"] == "echo_lvef" and row["source"] == "shap"
+                    for key in ("shap_candidates", "withheld") for row in personalization[key]
+                ))
                 if probability == 0.8:
                     self.assertIn({"source": "shap", "feature": "wbc_last", "reason": "no_existing_education_mapping"},
                                   personalization["withheld"])

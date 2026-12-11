@@ -9,12 +9,12 @@ if __package__:
     from .build_patient_education_index import (
         BGE_CONFIG, BGE_OUTPUT, DEFAULT_OUTPUT, DenseEncoder, _approved_sources, _permits_ingestion,
     )
-    from .education_planner import MODULE_CONFIRMATIONS, _requirements, _unmet_groups
+    from .education_planner import EXECUTION_BARRIERS, MODULE_CONFIRMATIONS, _requirements, _unmet_groups
 else:
     from build_patient_education_index import (
         BGE_CONFIG, BGE_OUTPUT, DEFAULT_OUTPUT, DenseEncoder, _approved_sources, _permits_ingestion,
     )
-    from education_planner import MODULE_CONFIRMATIONS, _requirements, _unmet_groups
+    from education_planner import EXECUTION_BARRIERS, MODULE_CONFIRMATIONS, _requirements, _unmet_groups
 
 
 def _result(status, reason, hits=()):
@@ -32,13 +32,14 @@ def _runtime_approved(row):
     )
 
 
-def _applicable(row, module_id, facts):
+def _applicable(row, module_id, facts, *, confirmation_groups=None, conditional_food_preparation=False):
     if (
         not isinstance(row.get("module_ids"), list)
         or module_id not in row["module_ids"]
         or not isinstance(row.get("module_applicability"), dict)
     ):
         return False
+    prevention = conditional_food_preparation and module_id == "EDU_11b" and row.get("knowledge_id") == "KN_079"
     for applicability in (row.get("applicability"), row["module_applicability"].get(module_id)):
         if not isinstance(applicability, dict):
             return False
@@ -47,9 +48,19 @@ def _applicable(row, module_id, facts):
             if not isinstance(conditions, list) or any(
                     not isinstance(condition, str) or not condition for condition in conditions):
                 return False
-        if _unmet_groups(facts, _requirements(applicability)):
+        requirements = _requirements(applicability)
+        if prevention:
+            # Recheck confirmed diet scope below, without the historic preparation barrier.
+            requirements = (group for group in requirements
+                            if group not in {("confirmed_food_preparation_barrier",),
+                                             ("confirmed_diet_plan",), EXECUTION_BARRIERS})
+        if _unmet_groups(facts, requirements):
             return False
-    return not _unmet_groups(facts, MODULE_CONFIRMATIONS.get(module_id, ()))
+    if prevention:
+        return facts.get("confirmed_heart_failure") is True and any(
+            facts.get(key) is True for key in ("confirmed_diet_plan", "confirmed_diet_instructions"))
+    groups = MODULE_CONFIRMATIONS.get(module_id, ()) if confirmation_groups is None else confirmation_groups
+    return not _unmet_groups(facts, groups)
 
 
 def _citations(row):
