@@ -8,8 +8,12 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from import_approved_rules import ARTIFACT_NAMES, ROOT, Expansion, FileAuthority, plan_synthetic
+from import_approved_rules import (
+    ARTIFACT_NAMES, ROOT, V6_CONTEXT_BUDGET, Expansion, FileAuthority, budgeted_proposal, plan_synthetic,
+)
+from knowledge_candidate_retriever import KnowledgeCandidateRetriever, authorized_sources
 from knowledge_v6_store import ExpansionStore
+from llm_client import DEFAULT_CONTEXT_BUDGET, ContextBudget, OllamaClient, OllamaGenerationError
 from prepare_knowledge_v5 import BASE, digest, write_new
 from rule_classifier import classify_rule
 from rule_validator import RuleValidator, revision_digest
@@ -119,12 +123,31 @@ class ExpansionTests(unittest.TestCase):
                 "locator": {"kind": "pdf_page_and_section", "section": span["section_id"], "pdf_pages": [1]},
             }
         permissions = SourcePermissions(self.paths[2], self.paths[0], self.paths[1])
+        self.candidate_permissions = {
+            "scope": SYNTHETIC_SCOPE, "knowledge_revision": 6, "baseline_sha256": digest(self.paths[0]),
+            "sources": [{"source_id": SOURCE, "source_sha256": digest(source_file),
+                         "operations": ["rag_search", "local_llm_generation"], "permission_reference": "fixture"}],
+        }
+        self.authority = Mock(side_effect=lambda rule_id: (self.grants.get(rule_id), self.approvals.get(rule_id)))
+        self.authority.search_permissions.return_value = self.candidate_permissions
+        self.encoder = Mock()
+        self.encoder.encode.side_effect = lambda values, *, documents: [[1, 0] for _ in values]
         self.expansion = Expansion(
             catalog, digest(self.paths[0]), permissions, validator,
-            lambda rule_id: (self.grants.get(rule_id), self.approvals.get(rule_id)),
-            source_root=self.root, section_root=self.root,
+            self.authority, source_root=self.root, section_root=self.root,
+            candidate_retriever=KnowledgeCandidateRetriever(encoder=self.encoder),
         )
         self.store = ExpansionStore(self.root / "test.sqlite", self.expansion)
+
+    def add_module_search_content(self):
+        module = self.expansion.catalog["modules"][0]
+        module.update(draft_education_text="Baseline fixture content", sources=[{
+            "source_id": SOURCE, "locator": {"kind": "fixture"},
+        }], content_ownership={"scope": "Fixture topic range"})
+        return module
+
+    def fixture_proposal(self, rule_id=RULE, *, existing_id="EDU_01b"):
+        return proposal(existing_id=existing_id, text=self.expansion.rule(rule_id)["source_span"]["text"])
 
     def mock_clinical_decision(self, rule_id, value):
         self.approvals[rule_id] = {
@@ -139,12 +162,20 @@ class ExpansionTests(unittest.TestCase):
         return self.store.approve(rule_id, expected_revision=row["revision"])
 
     def test_r0083_mock_proposal_approval_and_existing_planner_selection(self):
-        value = proposal()
+        self.add_module_search_content()
+        value = self.fixture_proposal()
         llm = Mock()
         llm.generate.return_value = json.dumps(value)
         pending = self.store.generate(RULE, llm)
         llm.generate.assert_called_once()
-        self.assertIn("known_kn_ids", llm.generate.call_args.args[0])
+        self.assertIn("Baseline fixture content", llm.generate.call_args.args[0])
+        options = llm.generate.call_args.kwargs
+        self.assertIs(options["context_budget"], V6_CONTEXT_BUDGET)
+        schema = options["json_schema"]
+        self.assertEqual(set(schema["required"]), value.keys())
+        self.assertFalse(schema["additionalProperties"])
+        self.assertFalse(schema["properties"]["module"]["additionalProperties"])
+        self.assertEqual(self.store.proposal_attempts(RULE)[0]["raw_response"], json.dumps(value))
         self.assertEqual(pending["state"], "pending")
         with self.assertRaisesRegex(ValueError, "independent_clinical_approval_unverified"):
             self.store.approve(RULE, expected_revision=1)
@@ -174,8 +205,12 @@ class ExpansionTests(unittest.TestCase):
             self.assertEqual(planner.planner.plan({}, {}, shap_top_features=["has_hf"])["selected"], [])
 
     def test_new_rule_and_edu_and_repeat_registration(self):
-        value = proposal(existing_id=None, text="Unrelated synthetic registration.")
-        approved = self.approve(OTHER, value)
+        value = self.fixture_proposal(OTHER, existing_id=None)
+        llm = Mock()
+        llm.generate.return_value = json.dumps(value)
+        pending = self.store.generate(OTHER, llm)
+        self.mock_clinical_decision(OTHER, value)
+        approved = self.store.approve(OTHER, expected_revision=pending["revision"])
         entry = self.store.register(OTHER, expected_revision=approved["revision"])
         catalog = self.store.experiment_catalog()
         module = next(row for row in catalog["modules"] if row["id"] == entry["module_id"])
@@ -199,6 +234,101 @@ class ExpansionTests(unittest.TestCase):
             self.store.generate(RULE, llm)
         llm.generate.assert_not_called()
         self.assertIsNone(self.store.get(RULE))
+        attempts = self.store.proposal_attempts(RULE)
+        self.assertEqual(attempts[0]["error"], "Duplicate JSON key")
+        self.assertIsNone(attempts[1]["raw_response"])
+        self.encoder.encode.assert_not_called()
+
+    def test_nested_output_and_unsupported_wording_are_recorded(self):
+        self.add_module_search_content()
+        value = self.fixture_proposal()
+        llm = Mock()
+        for output, reason in (
+            ({"format": value, "allowed_modes": ["direct_lookup"]}, "invalid_proposal_fields"),
+            (dict(value, education_text=value["education_text"] + " regularly"), "llm_proposal_text_not_verbatim_source"),
+            (dict(value, module={"existing_id": "EDU_01b", "new_title": "Extra"}), "invalid_proposal_values"),
+        ):
+            raw = json.dumps(output)
+            llm.generate.return_value = raw
+            with self.assertRaisesRegex(ValueError, reason):
+                self.store.generate(RULE, llm)
+            self.assertEqual(self.store.proposal_attempts(RULE)[-1]["raw_response"], raw)
+            self.assertEqual(self.store.proposal_attempts(RULE)[-1]["error"], reason)
+        self.assertIsNone(self.store.get(RULE))
+
+    def test_specialized_module_is_excluded_before_encoding(self):
+        base = self.add_module_search_content()
+        module = dict(base, id="EDU_01c", title="Specialist fixture", draft_education_text="specialist secret marker")
+        self.expansion.catalog["modules"].append(module)
+        llm = Mock()
+        llm.generate.return_value = json.dumps(self.fixture_proposal(existing_id="EDU_01c"))
+        with self.assertRaisesRegex(ValueError, "llm_proposal_module_not_eligible"):
+            self.store.generate(RULE, llm)
+        self.assertNotIn("specialist secret marker", llm.generate.call_args.args[0])
+        self.assertNotIn("specialist secret marker", str(self.encoder.encode.call_args_list))
+
+    def search_fixture_kn(self, index, *, text=None, source=SOURCE):
+        return {"id": f"KN_{index:03}", "title": f"Fixture KN {index}", "canonical_owner_module_id": "EDU_01b",
+                "candidate_patient_education_text": text or f"fixture candidate {index}",
+                "intended_use_after_approval": "direct_lookup", "runtime_use_enabled": False,
+                "patient_release_enabled": False, "applicability": {"all_of": ["confirmed_heart_failure"]},
+                "evidence_refs": [{"source_id": source, "locator": {"kind": "fixture"}}]}
+
+    def test_rank_limits_and_permission_filtering(self):
+        base = self.add_module_search_content()
+        catalog = deepcopy(self.expansion.catalog)
+        catalog["modules"].extend(dict(base, id=f"EDU_EXT_{i:03}", title=f"Fixture EDU {i}")
+                                  for i in range(7))
+        catalog["knowledge_items"] = [self.search_fixture_kn(i) for i in range(12)] + [
+            self.search_fixture_kn(900, text="ungranted content sentinel", source="SRC_UNGRANTED"),
+        ]
+        permitted = authorized_sources(self.candidate_permissions, catalog, self.expansion.baseline_hash,
+                                       self.expansion.grants, self.root)
+        self.assertEqual(permitted, {SOURCE})
+
+        def encode(values, *, documents):
+            if not documents:
+                return [[1, 0]]
+            return [[int(json.loads(value)["id"].split("_")[-1]) + 1, 1]
+                    if json.loads(value)["id"] != "EDU_01b" else [1, 1] for value in values]
+
+        self.encoder.encode.side_effect = encode
+        search = self.expansion.candidate_retriever.search
+        modules, knowledge = search(self.expansion.rule(RULE), ["confirmed_heart_failure"], catalog, permitted,
+                                    self.expansion.grants)
+        self.assertEqual([row["id"] for row in modules], [f"EDU_EXT_{i:03}" for i in range(6, 1, -1)])
+        self.assertEqual([row["id"] for row in knowledge], [f"KN_{i:03}" for i in range(11, 1, -1)])
+        self.assertNotIn("ungranted content sentinel", str(self.encoder.encode.call_args_list))
+        self.candidate_permissions["sources"][0]["operations"] = ["local_llm_generation"]
+        self.assertEqual(authorized_sources(self.candidate_permissions, catalog, self.expansion.baseline_hash,
+                                            self.expansion.grants, self.root), set())
+        self.encoder.reset_mock()
+        self.assertEqual(search(self.expansion.rule(RULE), ["confirmed_heart_failure"], catalog, set(),
+                                self.expansion.grants), ([], []))
+        self.encoder.encode.assert_not_called()
+
+    def test_grounded_duplicate_cannot_be_omitted_or_registered(self):
+        self.add_module_search_content()
+        value = self.fixture_proposal()
+        self.expansion.catalog["knowledge_items"].append(self.search_fixture_kn(100, text=value["education_text"]))
+        llm = Mock()
+        llm.generate.return_value = json.dumps(value)
+        with self.assertRaisesRegex(ValueError, "llm_proposal_known_duplicate_omitted"):
+            self.store.generate(RULE, llm)
+        llm.generate.return_value = json.dumps(dict(value, duplicate_kn_id="KN_100"))
+        pending = self.store.generate(RULE, llm)
+        self.assertEqual(pending["duplicate_of"], "KN_100")
+        with self.assertRaisesRegex(ValueError, "duplicate_knowledge"):
+            self.store.approve(RULE, expected_revision=pending["revision"])
+
+    def test_retriever_requests_only_cached_bge_model(self):
+        self.add_module_search_content()
+        with patch("knowledge_candidate_retriever.DenseEncoder", return_value=self.encoder) as factory:
+            retriever = KnowledgeCandidateRetriever(device="cpu")
+            modules, _ = retriever.search(self.expansion.rule(RULE), ["confirmed_heart_failure"],
+                                          self.expansion.catalog, {SOURCE}, self.expansion.grants)
+        factory.assert_called_once_with("bge-m3", device="cpu", local_files_only=True)
+        self.assertEqual(modules[0]["id"], "EDU_01b")
 
     def test_edit_requires_new_approval_and_conditions_cannot_be_claimed(self):
         row = self.store.submit(RULE, proposal())
@@ -228,6 +358,10 @@ class ExpansionTests(unittest.TestCase):
         experiment = self.store.experiment_catalog()
         self.assertEqual(experiment["knowledge_items"], [])
         self.assertEqual(experiment["knowledge_expansion_v6"]["withheld"][RULE], "rag_index_not_ready")
+        llm = Mock()
+        llm.generate.return_value = json.dumps(self.fixture_proposal(OTHER, existing_id=None))
+        self.store.generate(OTHER, llm)
+        self.assertNotIn(entry["knowledge_id"], llm.generate.call_args.args[0])
 
     def test_atomic_failure_rollback_and_baseline_preservation(self):
         base_hashes = [digest(path) for path in self.paths]
@@ -270,6 +404,47 @@ class ExpansionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "independent_clinical_approval_unverified"):
             self.store.rollback(1)
         self.assertEqual(self.store.versions()["active"], 0)
+
+
+class ProposalClientTests(unittest.TestCase):
+    def test_schema_and_budget_use_mocked_ollama_and_keep_legacy_defaults(self):
+        client = OllamaClient()
+        response = Mock(ok=True)
+        response.json.return_value = {"done_reason": "stop", "message": {"content": "fixture"}}
+        with patch("llm_client.requests.post", return_value=response) as post:
+            self.assertEqual(client.generate("legacy"), "fixture")
+            payload = post.call_args.kwargs["json"]
+            self.assertEqual(payload["format"], "json")
+            self.assertEqual(payload["options"]["num_ctx"], DEFAULT_CONTEXT_BUDGET.num_ctx)
+            schema = {"type": "object", "additionalProperties": False}
+            self.assertEqual(client.generate("v6", json_schema=schema, context_budget=V6_CONTEXT_BUDGET), "fixture")
+            payload = post.call_args.kwargs["json"]
+            self.assertEqual(payload["format"], schema)
+            self.assertEqual(payload["options"]["num_ctx"], V6_CONTEXT_BUDGET.num_ctx)
+            self.assertEqual(payload["options"]["num_predict"], V6_CONTEXT_BUDGET.num_predict)
+            self.assertIs(client.context_budget, DEFAULT_CONTEXT_BUDGET)
+            response.json.return_value = {"done_reason": "length", "message": {"content": "partial fixture"}}
+            with self.assertRaises(OllamaGenerationError) as raised:
+                client.generate("v6", json_schema=schema, context_budget=V6_CONTEXT_BUDGET)
+            self.assertEqual(raised.exception.raw_text, "partial fixture")
+
+    def test_context_budget_keeps_source_and_removes_weak_candidate(self):
+        data = {
+            "rule_excerpt": "a complete source sentence", "source_id": "SRC_FIXTURE",
+            "edu_candidates": [{"id": "EDU_001", "content": "a" * 100, "similarity": 0.8}],
+            "kn_candidates": [
+                {"id": "KN_001", "content": "b" * 100, "similarity": 0.7},
+                {"id": "KN_002", "content": "c" * 4000, "similarity": 0.1},
+            ],
+            "likely_duplicate_kn_id": "KN_001", "allowed_modes": ["direct_lookup"],
+        }
+        budget = ContextBudget(num_ctx=2300, num_predict=700, safety_margin_tokens=100)
+        prompt, schema, measured = budgeted_proposal(data, budget)
+        self.assertIn(data["rule_excerpt"], prompt)
+        self.assertIn("EDU_001", prompt)
+        self.assertNotIn("KN_002", prompt)
+        self.assertEqual(schema["properties"]["duplicate_kn_id"]["enum"], ["KN_001"])
+        self.assertLessEqual(measured["estimated_prompt_tokens"], budget.input_token_budget)
 
 
 class InstructorReleaseTests(unittest.TestCase):

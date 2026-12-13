@@ -29,14 +29,15 @@ BGE_CONFIG = {
 class DenseEncoder:
     """Use identical BGE encoding for indexed passages and search queries."""
 
-    def __init__(self, encoder, device=None):
+    def __init__(self, encoder, device=None, *, local_files_only=False):
         self.encoder = encoder
         if encoder == "bge-m3":
             from FlagEmbedding import BGEM3FlagModel
             from huggingface_hub import snapshot_download
 
             snapshot = snapshot_download(BGE_CONFIG["model"], revision=BGE_CONFIG["revision"],
-                                         ignore_patterns=["*.bin", "imgs/*"])
+                                         ignore_patterns=["*.bin", "imgs/*"],
+                                         **({"local_files_only": True} if local_files_only else {}))
             self.model = BGEM3FlagModel(snapshot, use_fp16=False,
                                        devices=[device] if device is not None else None)
         elif encoder == "e5":

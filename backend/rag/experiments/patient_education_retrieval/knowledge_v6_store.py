@@ -30,6 +30,10 @@ class ExpansionStore:
                 id INTEGER PRIMARY KEY CHECK (id = 1), baseline_sha256 TEXT NOT NULL,
                 active INTEGER NOT NULL REFERENCES versions(version)
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS proposal_attempts (
+                id INTEGER PRIMARY KEY, rule_id TEXT NOT NULL, raw_response TEXT, error TEXT,
+                diagnostics TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )""")
             db.execute("INSERT OR IGNORE INTO versions VALUES (0, NULL, '[]', ?)", (canonical_digest([]),))
             db.execute("INSERT OR IGNORE INTO state VALUES (1, ?, 0)", (expansion.baseline_hash,))
             if db.execute("SELECT baseline_sha256 FROM state WHERE id=1").fetchone()[0] != expansion.baseline_hash:
@@ -112,8 +116,25 @@ class ExpansionStore:
         return version
 
     def generate(self, rule_id, llm, *, expected_revision=None):
-        value = self.expansion.propose(rule_id, llm, catalog=self.review_catalog())
-        return self.submit(rule_id, value, expected_revision=expected_revision)
+        audit = {}
+        try:
+            value = self.expansion.propose(rule_id, llm, catalog=self.experiment_catalog(), audit=audit.update)
+            return self.submit(rule_id, value, expected_revision=expected_revision)
+        except Exception as error:
+            if not audit.get("error"):
+                audit["error"] = str(error)
+            raise
+        finally:
+            with self._connection(write=True) as db:
+                db.execute("INSERT INTO proposal_attempts (rule_id, raw_response, error, diagnostics) VALUES (?, ?, ?, ?)",
+                           (rule_id, audit.get("raw_response"), audit.get("error"),
+                            json.dumps({key: audit.get(key, {}) for key in ("budget", "metrics")})))
+
+    def proposal_attempts(self, rule_id):
+        with self._connection() as db:
+            return [dict(row, diagnostics=json.loads(row["diagnostics"])) for row in db.execute(
+                "SELECT * FROM proposal_attempts WHERE rule_id=? ORDER BY id", (rule_id,),
+            )]
 
     def submit(self, rule_id, value, *, expected_revision=None):
         self.expansion.rule(rule_id)

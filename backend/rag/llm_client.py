@@ -56,10 +56,11 @@ class OllamaGeneration:
 
 
 class OllamaGenerationError(RuntimeError):
-    def __init__(self, reason, metrics=None):
+    def __init__(self, reason, metrics=None, *, raw_text=None):
         super().__init__(reason)
         self.reason = reason
         self.metrics = metrics or {}
+        self.raw_text = raw_text
 
 
 def _count(result, name):
@@ -105,10 +106,15 @@ class OllamaClient:
         except (requests.RequestException, ValueError, TypeError):
             return None
 
-    def generate(self, prompt):
-        return self.generate_with_metrics(prompt).text
+    def generate(self, prompt, *, json_schema=None, context_budget=None):
+        if json_schema is None and context_budget is None:
+            return self.generate_with_metrics(prompt).text
+        return self.generate_with_metrics(prompt, json_schema=json_schema, context_budget=context_budget).text
 
-    def generate_with_metrics(self, prompt):
+    def generate_with_metrics(self, prompt, *, json_schema=None, context_budget=None):
+        if json_schema is not None and (not isinstance(json_schema, dict) or not json_schema):
+            raise ValueError("Expected a JSON Schema object")
+        budget = self.context_budget if context_budget is None else context_budget
         response = requests.post(
             f"{self.base_url}/api/chat",
             json={
@@ -121,11 +127,11 @@ class OllamaClient:
                 ],
                 "stream": False,
                 "think": False,
-                "format": "json",
+                "format": json_schema if json_schema is not None else "json",
                 "keep_alive": "1m",
                 "options": {
-                    "num_ctx": self.context_budget.num_ctx,
-                    "num_predict": self.context_budget.num_predict,
+                    "num_ctx": budget.num_ctx,
+                    "num_predict": budget.num_predict,
                     "temperature": 0
                 }
             },
@@ -150,20 +156,21 @@ class OllamaClient:
             "llm_eval_ms": _milliseconds(result, "eval_duration"),
             "done_reason": result.get("done_reason") if result.get("done_reason") in {"stop", "length"} else None,
         }
-        if (actual_input is not None and actual_input > self.context_budget.input_token_budget
+        content = result.get("message", {}).get("content", "")
+        raw_text = content if isinstance(content, str) else None
+        if (actual_input is not None and actual_input > budget.input_token_budget
                 or actual_input is not None and actual_output is not None
-                and actual_input + actual_output > self.context_budget.num_ctx):
-            raise OllamaGenerationError("llm_context_limit_exceeded", metrics)
+                and actual_input + actual_output > budget.num_ctx):
+            raise OllamaGenerationError("llm_context_limit_exceeded", metrics, raw_text=raw_text)
 
         # 응답이 정상적으로 끝났는지 확인
         if result.get("done_reason") == "length":
-            raise OllamaGenerationError("llm_response_truncated", metrics)
+            raise OllamaGenerationError("llm_response_truncated", metrics, raw_text=raw_text)
         if result.get("done_reason") != "stop":
-            raise OllamaGenerationError("llm_response_incomplete", metrics)
+            raise OllamaGenerationError("llm_response_incomplete", metrics, raw_text=raw_text)
 
-        content = result.get("message", {}).get("content", "")
         if not isinstance(content, str) or not content.strip():
-            raise OllamaGenerationError("llm_empty_response", metrics)
+            raise OllamaGenerationError("llm_empty_response", metrics, raw_text=raw_text)
 
         return OllamaGeneration(content, metrics)
 
