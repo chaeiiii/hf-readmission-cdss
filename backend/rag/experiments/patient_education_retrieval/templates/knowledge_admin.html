@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="ko">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -9,6 +9,44 @@ section { background: white; border: 1px solid #c8dce0; padding: 1rem; margin: 1
 button, input, select { font: inherit; margin: .25rem; padding: .35rem }
 button { color: white; background: #125567; border: 1px solid #125567; border-radius: .25rem; cursor: pointer }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #edf4f6; padding: 1rem }
+
+.summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 1rem;
+}
+.metric {
+  border: 1px solid #d6e4e7;
+  border-radius: .6rem;
+  padding: 1rem;
+  background: #f8fbfc;
+}
+.metric strong {
+  display: block;
+  font-size: 1.8rem;
+  margin-top: .4rem;
+}
+.new-education {
+  border-left: 4px solid #16836b;
+  background: #eef8f5;
+  padding: 1rem;
+  margin: .75rem 0;
+}
+.muted {
+  color: #526b76;
+  font-size: .9rem;
+}
+details {
+  margin: 1rem 0;
+  background: white;
+  border: 1px solid #c8dce0;
+  border-radius: .6rem;
+  padding: 1rem;
+}
+summary { cursor: pointer; font-weight: 600; }
+#rules { min-width: 280px; max-width: 100%; }
+#notice { color: #a12626; }
+
 </style>
 <h1>HeartLink 지식 확장 관리자</h1>
 <p>내부 합성 실험 전용 · 환자 배포 금지</p>
@@ -34,7 +72,11 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #edf4f6; paddi
 <button id="compare">등록 전후 비교</button><button id="demo">R0083 모의 승인 시연</button>
 </section>
 <p id="notice" role="status"></p>
+<section id="summary" hidden></section>
+<details id="raw-details">
+<summary>상세 결과 및 JSON 보기</summary>
 <pre id="result" aria-label="결과"></pre>
+</details>
 <script>
 const el = id => document.getElementById(id);
 let release = null, current = null;
@@ -56,7 +98,143 @@ async function request(path, body) {
 function options(id, rows) {
   el(id).replaceChildren(...rows.map(([value, label]) => new Option(label, value)));
 }
-function show(value) { el("result").textContent = JSON.stringify(value, null, 2); }
+
+function node(tag, content, className) {
+  const element = document.createElement(tag);
+  if (content !== undefined) element.textContent = content;
+  if (className) element.className = className;
+  return element;
+}
+
+function metric(label, value) {
+  const card = node("div", undefined, "metric");
+  card.append(node("span", label), node("strong", value));
+  return card;
+}
+
+function show(value) {
+  el("result").textContent = JSON.stringify(value, null, 2);
+  el("raw-details").open = false;
+
+  const panel = el("summary");
+  panel.replaceChildren();
+  panel.hidden = true;
+
+  if (value.before && value.after) {
+    panel.hidden = false;
+
+    const mock = value.mode === "mock_approval_temporary_db_only";
+    panel.append(node("h2", "지식 확장 전후 비교"));
+    panel.append(node("p",
+      mock
+        ? "합성 환자 대상 모의 승인 실험 · 임시 DB"
+        : "합성 환자 대상 등록 전후 비교",
+      "muted"
+    ));
+
+    const before = value.before.draft?.sections ?? [];
+    const after = value.after.draft?.sections ?? [];
+
+    const beforeIds = new Set(before.map(s => s.module_id));
+    const afterIds = new Set(after.map(s => s.module_id));
+
+    const added = after.filter(s => !beforeIds.has(s.module_id));
+    const missing = before.filter(s => !afterIds.has(s.module_id));
+    const retained = before.filter(s => afterIds.has(s.module_id));
+
+    const grid = node("div", undefined, "summary-grid");
+
+    grid.append(
+      metric("안내문 교육 항목", before.length + " → " + after.length),
+      metric("신규 교육 항목", added.length + "개"),
+      metric("유지된 교육 항목", retained.length + "개"),
+      metric("누락된 교육 항목", missing.length + "개")
+    );
+
+    panel.append(grid);
+    panel.append(node("h3", "새로 추가된 교육 내용"));
+
+    if (!added.length) {
+      panel.append(node("p", "새로 추가된 교육 항목 없음"));
+    }
+
+    for (const section of added) {
+      const card = node("div", undefined, "new-education");
+
+      card.append(
+        node("strong", section.module_id),
+        node("p", section.text ?? "")
+      );
+
+      for (const evidence of section.evidence ?? []) {
+        card.append(node("p",
+          "근거: " + (evidence.knowledge_id ?? "") +
+          " · " + (evidence.method ?? ""),
+          "muted"
+        ));
+
+        for (const source of evidence.sources ?? []) {
+          const pages = source.locator?.pdf_pages ?? [];
+
+          card.append(node("p",
+            (source.document ?? source.source_id ?? "") +
+            (pages.length ? " · " + pages.join(", ") + "페이지" : ""),
+            "muted"
+          ));
+        }
+      }
+
+      panel.append(card);
+    }
+
+    if (missing.length) {
+      panel.append(node("p",
+        "누락 항목: " + missing.map(s => s.module_id).join(", ")
+      ));
+    }
+
+    if (mock) {
+      panel.append(node("p",
+        "모의 승인 결과이며 실제 임상 승인 및 영구 등록이 아닙니다.",
+        "muted"
+      ));
+    }
+
+    panel.append(node("p",
+      "환자 배포 허용: " +
+      (value.patient_release_enabled === false ? "아니요" : "확인 필요"),
+      "muted"
+    ));
+
+    return;
+  }
+
+  if (value.rule) {
+    panel.hidden = false;
+    panel.append(
+      node("h2", "선택한 의료 규칙"),
+      node("p", value.rule.rule_id),
+      node("p", value.rule.source_span?.text ?? ""),
+      node("p",
+        "등록 제안 상태: " + (value.proposal?.state ?? "제안 없음")
+      )
+    );
+
+    const proposal = value.proposal?.value;
+
+    if (proposal) {
+      panel.append(
+        node("h3", "등록 제안"),
+        node("p", proposal.title ?? ""),
+        node("p", proposal.education_text ?? ""),
+        node("p", "활용 방식: " + (proposal.lookup_mode ?? ""))
+      );
+    }
+
+    return;
+  }
+}
+
 function task(callback) {
   return async event => {
     if (event) event.preventDefault();

@@ -1,4 +1,4 @@
-﻿"""Isolated, replay-only administration of synthetic education releases."""
+"""Isolated, replay-only administration of synthetic education releases."""
 
 from contextlib import closing
 from copy import copy
@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from import_approved_rules import Expansion, FileAuthority, _experiment_session, plan_synthetic
 from knowledge_v6_store import ExpansionStore
+from instructor_connector import load_bundle, MAX_FILES
 from prepare_knowledge_v5 import BASE, write_new
 from rule_validator import RuleValidator, revision_digest
 from education_guide_generator import _unique_json_object
@@ -54,11 +55,19 @@ class ReleaseRegistry:
     def upload(self, raw):
         if not raw or len(raw) > LIMIT:
             raise ValueError("invalid_zip_size")
+        with TemporaryDirectory() as temp:
+            bundle_path = Path(temp) / "release.zip"
+            bundle_path.write_bytes(raw)
+            try:
+                load_bundle(bundle_path)
+            except (OSError, BadZipFile, KeyError, TypeError, AttributeError) as error:
+                raise ValueError("invalid_release_bundle") from error
+
         files = {}
         try:
             with ZipFile(BytesIO(raw)) as archive:
                 entries = archive.infolist()
-                if len(entries) > 16 or sum(info.file_size for info in entries) > LIMIT:
+                if len(entries) > MAX_FILES or sum(info.file_size for info in entries) > LIMIT:
                     raise ValueError("invalid_zip_size")
                 for info in entries:
                     path = PurePosixPath(info.filename)
@@ -108,6 +117,7 @@ class ReleaseRegistry:
             raw = (path / "release.zip").read_bytes()
             if sha256(raw).hexdigest() != key:
                 raise ValueError("release_integrity_failure")
+            load_bundle(path / "release.zip")
             manifest = self.decode((path / "manifest.json").read_bytes())
             with ZipFile(BytesIO(raw)) as archive:
                 expected = {PurePosixPath(info.filename).name: sha256(archive.read(info)).hexdigest()
@@ -352,7 +362,9 @@ def app_from_env():
             authority / "source_permissions.json", authority / "clinical_decisions.json",
             candidate_permissions=authority / "candidate_permissions.json",
         ), candidate_retriever=OfflineRetriever())
-        return ExpansionStore(path / "experiment.sqlite", expansion)
+        experiment_dir = root / "experiments" / path.name
+        experiment_dir.mkdir(parents=True, exist_ok=True)
+        return ExpansionStore(experiment_dir / "experiment.sqlite", expansion)
 
     return create_app(ReleaseRegistry(root, store_factory), token,
                       lambda key, rule_id: Replay(authorities / key / "replay" / (rule_id.replace("::", "__") + ".json")))

@@ -1,6 +1,7 @@
-﻿"""Offline admin integration tests with synthetic authorities and replay clients."""
+"""Offline admin integration tests with synthetic authorities and replay clients."""
 
 from io import BytesIO
+from hashlib import sha256
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -44,15 +45,53 @@ class KnowledgeAdminTests(unittest.TestCase):
         }
         if tamper:
             rules = [dict(rules[0], action="tampered"), *rules[1:]]
+        rulebase = {
+            "version": "fixture",
+            "sha256": "a" * 64,
+            "rules": rules,
+            "priority_graph": {
+                "unresolved_conflicts": [],
+                "edges": [],
+            },
+        }
+
+        files = {
+            "knowledge/rulebase.json": json.dumps(rulebase).encode(),
+            "knowledge/release_record.json": json.dumps(release).encode(),
+            "knowledge/sources.json": b"{}",
+            "schemas/rule_unit.schema.json": b"{}",
+        }
+
+        manifest = {
+            "format": "hfguide-bundle/1",
+            "release": {
+                key: release[key]
+                for key in (
+                    "release_id",
+                    "version",
+                    "rulebase_sha256",
+                    "approvals",
+                    "required_approvals",
+                )
+            },
+            "counts": {
+                "rules": len(rules),
+                "priority_edges": 0,
+            },
+            "files": {
+                name: sha256(raw).hexdigest()
+                for name, raw in files.items()
+            },
+        }
+
         stream = BytesIO()
         with ZipFile(stream, "w") as archive:
-            archive.writestr("export/rulebase.json", json.dumps({
-                "version": "fixture", "sha256": "a" * 64, "rules": rules,
-                "priority_graph": {"unresolved_conflicts": []},
-            }))
-            archive.writestr("export/release_record.json", json.dumps(release))
+            archive.writestr("manifest.json", json.dumps(manifest))
+            for name, raw in files.items():
+                archive.writestr(name, raw)
             if unsafe:
                 archive.writestr("../escape.json", "{}")
+
         return stream.getvalue()
 
     def upload(self, payload):
