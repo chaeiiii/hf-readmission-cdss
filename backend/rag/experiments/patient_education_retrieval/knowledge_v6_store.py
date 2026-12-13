@@ -34,6 +34,9 @@ class ExpansionStore:
                 id INTEGER PRIMARY KEY, rule_id TEXT NOT NULL, raw_response TEXT, error TEXT,
                 diagnostics TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS proposal_search_cache (
+                search_key TEXT PRIMARY KEY, candidates TEXT NOT NULL
+            )""")
             db.execute("INSERT OR IGNORE INTO versions VALUES (0, NULL, '[]', ?)", (canonical_digest([]),))
             db.execute("INSERT OR IGNORE INTO state VALUES (1, ?, 0)", (expansion.baseline_hash,))
             if db.execute("SELECT baseline_sha256 FROM state WHERE id=1").fetchone()[0] != expansion.baseline_hash:
@@ -115,10 +118,16 @@ class ExpansionStore:
         db.execute("UPDATE state SET active=? WHERE id=1", (version,))
         return version
 
-    def generate(self, rule_id, llm, *, expected_revision=None):
+    def _cached_search(self, search_key):
+        with self._connection() as db:
+            row = db.execute("SELECT candidates FROM proposal_search_cache WHERE search_key=?", (search_key,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def generate(self, rule_id, llm, *, expected_revision=None, reuse_candidates=True):
         audit = {}
         try:
-            value = self.expansion.propose(rule_id, llm, catalog=self.experiment_catalog(), audit=audit.update)
+            value = self.expansion.propose(rule_id, llm, catalog=self.experiment_catalog(), audit=audit.update,
+                                           cached_search=self._cached_search if reuse_candidates else None)
             return self.submit(rule_id, value, expected_revision=expected_revision)
         except Exception as error:
             if not audit.get("error"):
@@ -126,6 +135,9 @@ class ExpansionStore:
             raise
         finally:
             with self._connection(write=True) as db:
+                if "search_key" in audit:
+                    db.execute("INSERT OR REPLACE INTO proposal_search_cache VALUES (?, ?)",
+                               (audit["search_key"], json.dumps(audit["search_candidates"], ensure_ascii=False)))
                 db.execute("INSERT INTO proposal_attempts (rule_id, raw_response, error, diagnostics) VALUES (?, ?, ?, ?)",
                            (rule_id, audit.get("raw_response"), audit.get("error"),
                             json.dumps({key: audit.get(key, {}) for key in ("budget", "metrics")})))

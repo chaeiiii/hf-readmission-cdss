@@ -1,4 +1,4 @@
-﻿"""Mock-only tests for the independent v6 knowledge expansion workflow."""
+"""Mock-only tests for the independent v6 knowledge expansion workflow."""
 
 from copy import deepcopy
 from hashlib import sha256
@@ -59,6 +59,13 @@ def proposal(*, source=SOURCE, mode="direct_lookup", existing_id="EDU_01b", text
         "lookup_reason": "Fixture retrieval rationale", "title": "Fixture topic", "education_text": text,
         "source_id": source, "review_items": ["Fixture limitation"],
     }
+
+
+def model_decision(value, *, single_mode=False):
+    excluded = {"disease", "source_id", "education_text", "required_facts"}
+    if single_mode:
+        excluded.add("lookup_mode")
+    return {key: field for key, field in value.items() if key not in excluded}
 
 
 class ExpansionTests(unittest.TestCase):
@@ -165,17 +172,17 @@ class ExpansionTests(unittest.TestCase):
         self.add_module_search_content()
         value = self.fixture_proposal()
         llm = Mock()
-        llm.generate.return_value = json.dumps(value)
+        llm.generate.return_value = json.dumps(model_decision(value))
         pending = self.store.generate(RULE, llm)
         llm.generate.assert_called_once()
         self.assertIn("Baseline fixture content", llm.generate.call_args.args[0])
         options = llm.generate.call_args.kwargs
         self.assertIs(options["context_budget"], V6_CONTEXT_BUDGET)
         schema = options["json_schema"]
-        self.assertEqual(set(schema["required"]), value.keys())
+        self.assertEqual(set(schema["required"]), model_decision(value).keys())
         self.assertFalse(schema["additionalProperties"])
         self.assertFalse(schema["properties"]["module"]["additionalProperties"])
-        self.assertEqual(self.store.proposal_attempts(RULE)[0]["raw_response"], json.dumps(value))
+        self.assertEqual(self.store.proposal_attempts(RULE)[0]["raw_response"], json.dumps(model_decision(value)))
         self.assertEqual(pending["state"], "pending")
         with self.assertRaisesRegex(ValueError, "independent_clinical_approval_unverified"):
             self.store.approve(RULE, expected_revision=1)
@@ -207,7 +214,7 @@ class ExpansionTests(unittest.TestCase):
     def test_new_rule_and_edu_and_repeat_registration(self):
         value = self.fixture_proposal(OTHER, existing_id=None)
         llm = Mock()
-        llm.generate.return_value = json.dumps(value)
+        llm.generate.return_value = json.dumps(model_decision(value))
         pending = self.store.generate(OTHER, llm)
         self.mock_clinical_decision(OTHER, value)
         approved = self.store.approve(OTHER, expected_revision=pending["revision"])
@@ -244,9 +251,9 @@ class ExpansionTests(unittest.TestCase):
         value = self.fixture_proposal()
         llm = Mock()
         for output, reason in (
-            ({"format": value, "allowed_modes": ["direct_lookup"]}, "invalid_proposal_fields"),
-            (dict(value, education_text=value["education_text"] + " regularly"), "llm_proposal_text_not_verbatim_source"),
-            (dict(value, module={"existing_id": "EDU_01b", "new_title": "Extra"}), "invalid_proposal_values"),
+            ({"format": model_decision(value), "allowed_modes": ["direct_lookup"]}, "invalid_proposal_fields"),
+            (dict(model_decision(value), education_text="unsupported instruction"), "invalid_proposal_fields"),
+            (dict(model_decision(value), module={"existing_id": "EDU_01b", "new_title": "Extra"}), "invalid_proposal_values"),
         ):
             raw = json.dumps(output)
             llm.generate.return_value = raw
@@ -256,12 +263,44 @@ class ExpansionTests(unittest.TestCase):
             self.assertEqual(self.store.proposal_attempts(RULE)[-1]["error"], reason)
         self.assertIsNone(self.store.get(RULE))
 
+    def test_single_mode_fence_and_permission_checked_cache(self):
+        self.add_module_search_content()
+        self.grants[RULE]["operations"] = ["direct_lookup", "local_llm_generation"]
+        value = self.fixture_proposal()
+        decision = model_decision(value, single_mode=True)
+        llm = Mock()
+        raw = "```json\n" + json.dumps(decision) + "\n```"
+        llm.generate.return_value = "extra prose\n" + raw
+        with self.assertRaises(ValueError):
+            self.store.generate(RULE, llm)
+        self.assertEqual(self.encoder.encode.call_count, 2)
+
+        llm.generate.return_value = raw
+        row = self.store.generate(RULE, llm)
+        self.assertEqual(row["value"], value)
+        self.assertEqual(self.encoder.encode.call_count, 2)
+        self.assertNotIn("lookup_mode", llm.generate.call_args.kwargs["json_schema"]["required"])
+        self.assertEqual(self.store.proposal_attempts(RULE)[-1]["raw_response"], raw)
+
+        self.candidate_permissions["sources"].clear()
+        with self.assertRaisesRegex(ValueError, "llm_proposal_module_not_eligible"):
+            self.store.generate(RULE, llm, expected_revision=row["revision"])
+        self.assertNotIn("Baseline fixture content", llm.generate.call_args.args[0])
+
+    def test_reduced_decision_still_requires_all_fields_and_mode(self):
+        value = model_decision(self.fixture_proposal(existing_id=None))
+        llm = Mock()
+        for missing in ("goal", "lookup_mode"):
+            llm.generate.return_value = json.dumps({key: field for key, field in value.items() if key != missing})
+            with self.assertRaisesRegex(ValueError, "invalid_proposal_fields"):
+                self.store.generate(RULE, llm)
+
     def test_specialized_module_is_excluded_before_encoding(self):
         base = self.add_module_search_content()
         module = dict(base, id="EDU_01c", title="Specialist fixture", draft_education_text="specialist secret marker")
         self.expansion.catalog["modules"].append(module)
         llm = Mock()
-        llm.generate.return_value = json.dumps(self.fixture_proposal(existing_id="EDU_01c"))
+        llm.generate.return_value = json.dumps(model_decision(self.fixture_proposal(existing_id="EDU_01c")))
         with self.assertRaisesRegex(ValueError, "llm_proposal_module_not_eligible"):
             self.store.generate(RULE, llm)
         self.assertNotIn("specialist secret marker", llm.generate.call_args.args[0])
@@ -312,10 +351,10 @@ class ExpansionTests(unittest.TestCase):
         value = self.fixture_proposal()
         self.expansion.catalog["knowledge_items"].append(self.search_fixture_kn(100, text=value["education_text"]))
         llm = Mock()
-        llm.generate.return_value = json.dumps(value)
+        llm.generate.return_value = json.dumps(model_decision(value))
         with self.assertRaisesRegex(ValueError, "llm_proposal_known_duplicate_omitted"):
             self.store.generate(RULE, llm)
-        llm.generate.return_value = json.dumps(dict(value, duplicate_kn_id="KN_100"))
+        llm.generate.return_value = json.dumps(model_decision(dict(value, duplicate_kn_id="KN_100")))
         pending = self.store.generate(RULE, llm)
         self.assertEqual(pending["duplicate_of"], "KN_100")
         with self.assertRaisesRegex(ValueError, "duplicate_knowledge"):
@@ -359,7 +398,7 @@ class ExpansionTests(unittest.TestCase):
         self.assertEqual(experiment["knowledge_items"], [])
         self.assertEqual(experiment["knowledge_expansion_v6"]["withheld"][RULE], "rag_index_not_ready")
         llm = Mock()
-        llm.generate.return_value = json.dumps(self.fixture_proposal(OTHER, existing_id=None))
+        llm.generate.return_value = json.dumps(model_decision(self.fixture_proposal(OTHER, existing_id=None)))
         self.store.generate(OTHER, llm)
         self.assertNotIn(entry["knowledge_id"], llm.generate.call_args.args[0])
 

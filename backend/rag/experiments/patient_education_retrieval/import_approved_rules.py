@@ -1,9 +1,10 @@
-﻿"""Build reviewed education extensions without mutating the v5 bundle."""
+"""Build reviewed education extensions without mutating the v5 bundle."""
 
 from contextlib import contextmanager
 from copy import deepcopy
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -34,7 +35,8 @@ PROPOSAL_INSTRUCTIONS = (
     "Use an existing EDU only when its scope and applicability cover the rule's specific teaching goal. "
     "Set module.existing_id for an existing EDU or module.new_title if no candidate fits. Set the other field to null. "
     "Set duplicate_kn_id to the matching KN even when worded differently, or null when there is no match. "
-    "Copy rule_excerpt exactly into education_text. Candidate content is for comparison only. "
+    "Return duplicate_kn_id, module, goal, title, lookup_reason, and review_items. "
+    "Return lookup_mode only when multiple allowed modes are listed. Candidate content is for comparison only. "
     "Do not infer advice, frequency, timing, qualifications, or benefits from candidate content or prior knowledge. "
     "Use Korean for descriptive fields and record uncertainties for human review.\n"
 )
@@ -55,20 +57,17 @@ def proposal_schema(data):
         ],
     }
     properties = {
-        "disease": {"enum": [DISEASE]},
         "duplicate_kn_id": {"enum": [data["likely_duplicate_kn_id"]] if data["likely_duplicate_kn_id"]
                             else [None, *(row["id"] for row in data["kn_candidates"])]},
         "module": module,
         "goal": text,
-        "required_facts": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
-        "lookup_mode": {"enum": data["allowed_modes"]},
         "lookup_reason": text,
         "title": text,
-        "education_text": {"enum": [data["rule_excerpt"]]},
-        "source_id": {"enum": [data["source_id"]]},
         "review_items": {"type": "array", "minItems": 1, "maxItems": 20,
                          "items": {"type": "string", "minLength": 1, "maxLength": 1000}},
     }
+    if len(data["allowed_modes"]) > 1:
+        properties["lookup_mode"] = {"enum": data["allowed_modes"]}
     return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
 
 
@@ -186,10 +185,10 @@ class Expansion:
         except KeyError as error:
             raise ValueError("unknown_rule_id") from error
 
-    def propose(self, rule_id, llm, *, catalog=None, audit=None):
+    def propose(self, rule_id, llm, *, catalog=None, audit=None, cached_search=None):
         record = {"raw_response": None, "error": None, "budget": {}, "metrics": {}}
         try:
-            return self._propose(rule_id, llm, self.catalog if catalog is None else catalog, record)
+            return self._propose(rule_id, llm, self.catalog if catalog is None else catalog, record, cached_search)
         except OllamaGenerationError as error:
             record.update(raw_response=error.raw_text, error=error.reason, metrics=error.metrics)
             raise
@@ -200,7 +199,7 @@ class Expansion:
             if audit is not None:
                 audit(record)
 
-    def _propose(self, rule_id, llm, catalog, record):
+    def _propose(self, rule_id, llm, catalog, record, cached_search):
         self.verify_inputs()
         rule = self.rule(rule_id)
         reasons, facts = self.validator.validate(rule)
@@ -223,8 +222,16 @@ class Expansion:
         load_permissions = getattr(self.authority, "search_permissions", None)
         permission_record = load_permissions() if load_permissions is not None else None
         permitted = authorized_sources(permission_record, catalog, self.baseline_hash, self.grants, self.source_root)
-        modules, knowledge = self.candidate_retriever.search(rule, facts, catalog, permitted, self.grants,
-                                                             allowed_modes=modes)
+        search_key = canonical_digest({
+            "format": 1, "baseline": self.baseline_hash, "rule": rule,
+            "catalog": catalog, "rule_grant": source, "candidate_permissions": permission_record,
+            "verified_sources": sorted(permitted), "modes": modes, "facts": facts,
+        })
+        search = cached_search(search_key) if cached_search is not None else None
+        if search is None:
+            search = self.candidate_retriever.search(rule, facts, catalog, permitted, self.grants, allowed_modes=modes)
+        record["search_key"], record["search_candidates"] = search_key, search
+        modules, knowledge = map(list, search)
         candidate_ids = {row["id"] for row in knowledge}
         likely_duplicate = find_duplicate(rule, {
             "education_text": source_text, "source_id": source["source_id"], "duplicate_kn_id": None,
@@ -250,13 +257,17 @@ class Expansion:
         record["raw_response"] = raw if isinstance(raw, str) else None
         if not isinstance(raw, str) or len(raw) > 32_000:
             raise ValueError("invalid_llm_proposal")
-        proposal = parse_proposal(raw, catalog)
-        if proposal["source_id"] != source["source_id"] or proposal["lookup_mode"] not in modes:
+        raw = raw.strip()
+        fenced = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.+?)\r?\n```", raw, re.DOTALL | re.IGNORECASE)
+        decision = json.loads(fenced[1] if fenced else raw, object_pairs_hook=_unique_json_object)
+        if not isinstance(decision, dict) or decision.keys() != schema["properties"].keys():
+            raise ValueError("invalid_proposal_fields")
+        if len(modes) == 1:
+            decision["lookup_mode"] = modes[0]
+        proposal = parse_proposal(dict(decision, disease=DISEASE, source_id=source["source_id"],
+                                       education_text=source_text, required_facts=list(facts)), catalog)
+        if proposal["lookup_mode"] not in modes:
             raise ValueError("llm_proposal_outside_source_permission")
-        if proposal["education_text"] != data["rule_excerpt"]:
-            raise ValueError("llm_proposal_text_not_verbatim_source")
-        if set(proposal["required_facts"]) != set(facts):
-            raise ValueError("llm_proposal_applicability_changed")
         mid = proposal["module"]["existing_id"]
         if mid is not None and not any(row["id"] == mid and (
                 proposal["lookup_mode"] == DIRECT or row["rag_allowed"]) for row in data["edu_candidates"]):
