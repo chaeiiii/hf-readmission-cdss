@@ -172,6 +172,82 @@ class Expansion:
         }
         return expansion
 
+    @classmethod
+    def from_bundle(cls, instructor_bundle, bundle, authority, *,
+                    source_root=ROOT, candidate_retriever=None):
+        """Connect a verified instructor ZIP without changing v5."""
+        from instructor_connector import load_bundle
+
+        instructor_bundle = Path(instructor_bundle).resolve()
+        bundle = Path(bundle)
+
+        bundle_hash = digest(instructor_bundle)
+        imported = load_bundle(instructor_bundle)
+
+        if digest(instructor_bundle) != bundle_hash:
+            raise ValueError("instructor_bundle_changed_during_load")
+
+        catalog_path, chunks_path, permissions_path = (
+            bundle / name for name in ARTIFACT_NAMES
+        )
+
+        permissions_hash = digest(permissions_path)
+        grants = SourcePermissions(
+            permissions_path, catalog_path, chunks_path
+        )
+
+        if not grants.knowledge_v5 or grants.scope != SYNTHETIC_SCOPE:
+            raise ValueError("Expected authorized v5 synthetic bundle")
+
+        catalog_bytes = catalog_path.read_bytes()
+
+        if (
+            sha256(catalog_bytes).hexdigest()
+            != grants.artifacts["catalog_sha256"]
+            or digest(permissions_path) != permissions_hash
+        ):
+            raise ValueError("baseline_artifacts_changed_during_load")
+
+        catalog = json.loads(catalog_bytes.decode("utf-8-sig"))
+
+        baseline_hash = canonical_digest({
+            **grants.artifacts,
+            "permissions_sha256": permissions_hash,
+        })
+
+        expansion = cls(
+            catalog,
+            baseline_hash,
+            grants,
+            imported["validator"],
+            authority,
+            source_root=source_root,
+            section_root=authority.section_root,
+            candidate_retriever=candidate_retriever,
+        )
+
+        expansion.input_paths = (
+            instructor_bundle,
+            bundle.resolve(),
+            authority.source_records.resolve(),
+            authority.approval_records.resolve(),
+        )
+
+        if authority.candidate_permissions is not None:
+            expansion.input_paths += (
+                authority.candidate_permissions.resolve(),
+            )
+
+        expansion.input_hashes = {
+            catalog_path.resolve(): grants.artifacts["catalog_sha256"],
+            chunks_path.resolve(): grants.artifacts["chunks_sha256"],
+            permissions_path.resolve(): permissions_hash,
+            instructor_bundle: bundle_hash,
+        }
+
+        expansion.verify_inputs()
+        return expansion
+
     def verify_inputs(self):
         try:
             if any(digest(path) != expected for path, expected in self.input_hashes.items()):
