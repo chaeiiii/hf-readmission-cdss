@@ -211,6 +211,71 @@ class ExpansionTests(unittest.TestCase):
             self.assertFalse(education["patient_release_enabled"])
             self.assertEqual(planner.planner.plan({}, {}, shap_top_features=["has_hf"])["selected"], [])
 
+    def test_missing_inactive_module_field_is_normalized(self):
+        self.add_module_search_content()
+
+        for rule_id, existing_id, omitted in (
+            (RULE, "EDU_01b", "new_title"),
+            (OTHER, None, "existing_id"),
+        ):
+            value = self.fixture_proposal(
+                rule_id, existing_id=existing_id
+            )
+            decision = deepcopy(model_decision(value))
+            del decision["module"][omitted]
+
+            llm = Mock()
+            llm.generate.return_value = json.dumps(decision)
+
+            row = self.store.generate(rule_id, llm)
+            self.assertEqual(row["value"], value)
+
+    def test_new_module_generation_constraints_and_category(self):
+        from types import SimpleNamespace
+        from run_demo001_education_experiment import organize_categories
+
+        value = self.fixture_proposal(OTHER, existing_id=None)
+        approved = self.approve(OTHER, value)
+
+        entry = self.store.register(
+            OTHER, expected_revision=approved["revision"]
+        )
+
+        catalog = self.store.experiment_catalog()
+        modules = {
+            row["id"]: row for row in catalog["modules"]
+        }
+
+        mid = entry["module_id"]
+        kid = entry["knowledge_id"]
+        module = modules[mid]
+
+        self.assertEqual(module["generation_constraints"], {
+            "inherits_global_constraints": True,
+            "module_specific": [],
+        })
+        self.assertEqual(module["parent_education_ids"], [mid])
+        self.assertEqual(module["module_kind"], "education")
+
+        section = {
+            "module_id": mid,
+            "text": value["education_text"],
+            "evidence_ids": [kid],
+        }
+
+        categories = organize_categories(
+            SimpleNamespace(modules=modules),
+            {"sections": [section]},
+            {"sections": [section]},
+            [],
+        )
+
+        for i in range(1, 12):
+            self.assertIn(f"EDU_{i:02}", categories)
+
+        self.assertIn(mid, categories)
+        self.assertEqual(categories[mid]["sections"], [section])
+
     def test_new_rule_and_edu_and_repeat_registration(self):
         value = self.fixture_proposal(OTHER, existing_id=None)
         llm = Mock()

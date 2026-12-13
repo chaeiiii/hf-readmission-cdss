@@ -262,6 +262,12 @@ class Expansion:
         decision = json.loads(fenced[1] if fenced else raw, object_pairs_hook=_unique_json_object)
         if not isinstance(decision, dict) or decision.keys() != schema["properties"].keys():
             raise ValueError("invalid_proposal_fields")
+        module = decision["module"]
+        if isinstance(module, dict):
+            if set(module) == {"new_title"}:
+                module["existing_id"] = None
+            elif set(module) == {"existing_id"}:
+                module["new_title"] = None
         if len(modes) == 1:
             decision["lookup_mode"] = modes[0]
         proposal = parse_proposal(dict(decision, disease=DISEASE, source_id=source["source_id"],
@@ -376,11 +382,18 @@ class Expansion:
         if module is None:
             module = {
                 "id": mid, "title": proposal["module"]["new_title"], "required_in_baseline_plan": False,
+                "parent_education_ids": [mid],
+                "module_kind": "education",
+                "content_ownership": {"scope": proposal["module"]["new_title"]},
+                "related_module_ids": [],
                 "applicability": {**applicability, "required_confirmations": [], "never_activate_from": ["shap_only"]},
                 "confirmed_data_slots": [], "shared_module_ids": [],
                 "retrieval": {"planned_mode": "direct_lookup_then_rag_if_gap",
                               "rag_allowed_after_approval": mode == RAG_DETAIL, "runtime_enabled": False},
-                "generation_constraints": deepcopy(catalog["global_generation_constraints"]),
+                "generation_constraints": {
+                    "inherits_global_constraints": True,
+                    "module_specific": [],
+                },
                 "v4_knowledge_linkage": {"direct_lookup_candidate_knowledge_ids": [],
                                          "rag_detail_candidate_knowledge_ids": []},
                 **OFFLINE_FLAGS,

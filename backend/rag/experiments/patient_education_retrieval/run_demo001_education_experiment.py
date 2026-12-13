@@ -374,6 +374,14 @@ def generation_context(context, planned):
 def organize_categories(builder, context, draft, withheld):
     categories = {f"EDU_{i:02}": {"sections": [], "confirmed_plan_module_ids": [],
                                 "withheld_modules": [], "shared_module_ids": []} for i in range(1, 12)}
+    for module in builder.modules.values():
+        for parent in module.get("parent_education_ids", []):
+            categories.setdefault(parent, {
+                "sections": [],
+                "confirmed_plan_module_ids": [],
+                "withheld_modules": [],
+                "shared_module_ids": [],
+            })
     for section in (draft or {}).get("sections", []):
         mid = section["module_id"]
         parent, *other = builder.modules[mid]["parent_education_ids"]
