@@ -1,0 +1,118 @@
+﻿<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HeartLink 지식 확장 관리자</title>
+<style>
+body { font: 16px system-ui, sans-serif; max-width: 74rem; padding: 1.5rem; margin: auto; color: #182c36; background: #f1f6f7 }
+section { background: white; border: 1px solid #c8dce0; padding: 1rem; margin: 1rem 0; border-radius: .6rem }
+button, input, select { font: inherit; margin: .25rem; padding: .35rem }
+button { color: white; background: #125567; border: 1px solid #125567; border-radius: .25rem; cursor: pointer }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #edf4f6; padding: 1rem }
+</style>
+<h1>HeartLink 지식 확장 관리자</h1>
+<p>내부 합성 실험 전용 · 환자 배포 금지</p>
+<section>
+<h2>릴리스</h2>
+<form id="upload"><label>Release ZIP <input name="file" type="file" accept=".zip" required></label><button>업로드</button></form>
+<label>저장된 릴리스 <select id="releases"></select></label><button id="select">활성 릴리스 선택</button>
+<p id="counts"></p>
+</section>
+<section>
+<h2>규칙 및 등록 제안</h2>
+<form id="search-form"><label>규칙 ID, 유형 또는 내용 <input id="query"></label><button>검색</button></form>
+<label>검색 결과 <select id="rules" size="7"></select></label><button id="detail">상세 조회</button>
+<p id="current"></p>
+<button data-action="generate">저장 응답으로 제안 생성</button>
+<button data-action="approve">독립 임상 승인 확인</button>
+<button data-action="register">등록</button>
+<label>보류 이유 <input id="reason"></label><button data-action="hold">보류</button>
+</section>
+<section>
+<h2>실험 버전과 합성 안내문</h2>
+<label>버전 <select id="versions"></select></label><button id="rollback">선택 버전 복원</button>
+<button id="compare">등록 전후 비교</button><button id="demo">R0083 모의 승인 시연</button>
+</section>
+<p id="notice" role="status"></p>
+<pre id="result" aria-label="결과"></pre>
+<script>
+const el = id => document.getElementById(id);
+let release = null, current = null;
+async function request(path, body) {
+  const headers = {};
+  if (body !== undefined) {
+    headers["X-HeartLink-Admin"] = "1";
+    if (release) headers["X-Release-Id"] = release;
+    if (!(body instanceof FormData)) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(body);
+    }
+  }
+  const response = await fetch(path, {method: body === undefined ? "GET" : "POST", headers, body});
+  const value = await response.json();
+  if (!response.ok) throw Error(typeof value.detail === "string" ? value.detail : JSON.stringify(value.detail));
+  return value;
+}
+function options(id, rows) {
+  el(id).replaceChildren(...rows.map(([value, label]) => new Option(label, value)));
+}
+function show(value) { el("result").textContent = JSON.stringify(value, null, 2); }
+function task(callback) {
+  return async event => {
+    if (event) event.preventDefault();
+    try { el("notice").textContent = ""; await callback(); }
+    catch (error) { el("notice").textContent = error.message; }
+  };
+}
+async function refresh() {
+  const releases = await request("/api/releases");
+  options("releases", releases.map(r => [r.id, r.label + " · " + r.id.slice(0, 12) + (r.active ? " · 활성" : "")]));
+  const active = releases.find(r => r.active);
+  if (!active) return;
+  el("releases").value = active.id;
+  const state = await request("/api/rules?q=" + encodeURIComponent(el("query").value));
+  release = state.release;
+  options("rules", state.rules.map(r => [r.id, r.id + " · " + r.category + (r.reasons.length ? " · 보류 사유 있음" : " · 검토 가능")]));
+  options("versions", state.versions.versions.map(v => [v.version, "버전 " + v.version]));
+  el("versions").value = state.versions.active;
+  const {knowledge_items: kn, modules: edu} = state.counts;
+  el("counts").textContent = "KN " + kn.baseline + " → " + kn.active + " · EDU " + edu.baseline + " → " + edu.active;
+}
+async function detail() {
+  const id = el("rules").value;
+  if (!id) return;
+  current = await request("/api/rules/" + encodeURIComponent(id));
+  release = current.release;
+  el("current").textContent = id + " · " + (current.proposal?.state ?? "제안 없음");
+  show(current);
+}
+el("upload").onsubmit = task(async () => { show(await request("/api/releases", new FormData(el("upload")))); await refresh(); });
+el("select").onclick = task(async () => {
+  await request("/api/releases/" + el("releases").value + "/select", {});
+  current = null;
+  el("current").textContent = "";
+  show({});
+  await refresh();
+});
+el("search-form").onsubmit = task(refresh);
+el("detail").onclick = task(detail);
+el("rules").onchange = task(detail);
+for (const button of document.querySelectorAll("[data-action]")) {
+  button.onclick = task(async () => {
+    await detail();
+    if (!current) return;
+    await request("/api/rules/" + encodeURIComponent(current.rule.rule_id), {
+      action: button.dataset.action, revision: current.proposal?.revision ?? null, reason: el("reason").value
+    });
+    await detail();
+  });
+}
+el("rollback").onclick = task(async () => {
+  show(await request("/api/rollback", {action: "rollback", version: Number(el("versions").value)}));
+  await refresh();
+});
+el("compare").onclick = task(async () => show(await request("/api/compare")));
+el("demo").onclick = task(async () => show(await request("/api/compare/mock-r0083")));
+task(refresh)();
+</script>
+</html>
