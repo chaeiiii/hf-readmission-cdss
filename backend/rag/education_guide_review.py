@@ -157,6 +157,7 @@ class EducationGuideReview:
         # Set only by the server revision pipeline after verifying the signed state.
         self.revision_request = None
         self.semantic_reuse = {}
+        self.semantic_refresh = {}
         self.revision_deletions = set()
 
     def generate(self, context, *, prediction=None):
@@ -437,20 +438,22 @@ class EducationGuideReview:
         if self.semantic_llm is None and not hybrid:
             return {"status": "not_run", "sections": [], "requires_clinician_review": True}
         request = self.revision_request
-        target_module = request["module_id"] if request else None
+        refresh = self.semantic_refresh if hybrid else {}
+        if request:
+            refresh = {request["module_id"]: {request["knowledge_id"]}}
         checks = []
         for section in draft["sections"]:
             mid = section["module_id"]
-            if mid in self.semantic_reuse and mid != target_module:
+            if mid in self.semantic_reuse and mid not in refresh:
                 checks.append(deepcopy(self.semantic_reuse[mid]))
                 continue
             direct = {part["knowledge_id"]: part["text"] for part in section.get("components", [])
                       if part["method"] == "direct" and "body_origin" not in part}
             revised = {part["knowledge_id"] for part in section.get("components", []) if "body_origin" in part}
             ids = set(section["evidence_ids"]) - direct.keys()
-            reuse_unchanged = hybrid and mid == target_module and mid in self.semantic_reuse
+            reuse_unchanged = hybrid and mid in refresh and mid in self.semantic_reuse
             if reuse_unchanged:
-                ids.intersection_update({request["knowledge_id"]})
+                ids.intersection_update(refresh[mid])
                 revised.intersection_update(ids)
             scoped = {entry["record"]["knowledge_id"]: entry for entry in (blueprints or {}).get(mid, [])}
             source_based = {kid for kid, entry in scoped.items() if entry.get("source_based_revision")}
@@ -667,28 +670,29 @@ class EducationGuideReview:
                 )
             if relevant and "objective_mentions" in response:
                 self._check_objective_mentions(check, response["objective_mentions"], relevant, texts, diagnostics)
-        if hybrid and target_module in self.semantic_reuse:
-            current = next(check for check in checks if check["module_id"] == target_module)
-            self._restore_unchanged_assessments(current, self.semantic_reuse[target_module], objectives, request)
+        for current in checks:
+            mid = current["module_id"]
+            if hybrid and mid in refresh and mid in self.semantic_reuse:
+                self._restore_unchanged_assessments(current, self.semantic_reuse[mid], objectives, refresh[mid])
         status = "assisted_support" if all(check["verdict"] == "supported" for check in checks) else "needs_review"
         return {"status": status if checks else "not_applicable", "sections": checks,
                 "requires_clinician_review": True}
 
     @staticmethod
-    def _restore_unchanged_assessments(current, prior, objectives, request):
+    def _restore_unchanged_assessments(current, prior, objectives, refreshed):
         """Merge signed judgments for unchanged components after reviewing the edited component."""
-        mid, target = request["module_id"], request["knowledge_id"]
+        mid = current["module_id"]
         for field in ("rag_assessments", "revised_direct_assessments"):
-            unchanged = {kid: verdict for kid, verdict in prior.get(field, {}).items() if kid != target}
+            unchanged = {kid: verdict for kid, verdict in prior.get(field, {}).items() if kid not in refreshed}
             if unchanged:
                 current.setdefault(field, {}).update(unchanged)
         for field in ("supported_evidence_ids", "source_preserved_direct_ids"):
-            unchanged = [kid for kid in prior.get(field, []) if kid != target]
+            unchanged = [kid for kid in prior.get(field, []) if kid not in refreshed]
             if unchanged:
                 current[field] = list(dict.fromkeys([*current.get(field, []), *unchanged]))
         mentions = prior.get("objective_mentions", {})
         unchanged = {row["objective_id"]: mentions[row["objective_id"]] for row in objectives
-                     if row.get("rendered_in") == mid and row["knowledge_id"] != target
+                     if row.get("rendered_in") == mid and row["knowledge_id"] not in refreshed
                      and row["objective_id"] in mentions}
         if unchanged:
             current.setdefault("objective_mentions", {}).update(unchanged)

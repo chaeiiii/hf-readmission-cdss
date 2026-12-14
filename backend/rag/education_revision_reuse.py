@@ -120,15 +120,20 @@ def reusable(snapshot, draft, key):
         return False, "expired"
     if meta.get("draft_sha256") != _digest(draft):
         return False, "draft_or_pending_manual"
-    return verified_coverage(snapshot, draft)
+    return verified_coverage(snapshot, draft, allow_pending=True)
 
 
-def verified_coverage(snapshot, draft):
+def verified_coverage(snapshot, draft, *, allow_pending=False):
     """Check signed review coverage after live rule and evidence validation."""
-    if snapshot.get("pending_manual_components"):
+    pending = {(row["module_id"], row["knowledge_id"]) for row in snapshot.get("pending_manual_components", [])}
+    if pending and not allow_pending:
         return False, "draft_or_pending_manual"
+    if pending and not pending <= {(section["module_id"], part["knowledge_id"])
+                                   for section in draft["sections"] for part in section.get("components", [])
+                                   if part.get("body_origin") == "manual_revision" or part["method"] == "rag"}:
+        return False, "coverage_incomplete"
     semantic = snapshot.get("semantic_validation", {})
-    if semantic.get("status") not in {"assisted_support", "not_applicable"}:
+    if semantic.get("status") not in ({"not_run"} if pending else {"assisted_support", "not_applicable"}):
         return False, "semantic_incomplete"
     checks = semantic.get("sections", [])
     if len(checks) != len(draft["sections"]) or len({c["module_id"] for c in checks}) != len(checks):
@@ -136,10 +141,17 @@ def verified_coverage(snapshot, draft):
     by_id = {c["module_id"]: c for c in checks}
     for section in draft["sections"]:
         check = by_id.get(section["module_id"], {})
-        if check.get("verdict") != "supported" or check.get("invalid_objective_ids"):
+        mid = section["module_id"]
+        expected = "not_run" if any(owner == mid for owner, _ in pending) else "supported"
+        if check.get("verdict") != expected or check.get("invalid_objective_ids"):
             return False, "semantic_incomplete"
         for part in section.get("components", []):
             kid = part["knowledge_id"]
+            if (mid, kid) in pending:
+                if kid in check.get("supported_evidence_ids", []) or (
+                        check.get("rag_assessments", {}) | check.get("revised_direct_assessments", {})).get(kid) != "not_run":
+                    return False, "semantic_incomplete"
+                continue
             if part["method"] == "direct" and "body_origin" not in part:
                 if check.get("verified_direct", {}).get(kid) != part["text"]:
                     return False, "coverage_incomplete"
@@ -157,12 +169,14 @@ def verified_coverage(snapshot, draft):
                 "module_id", "kind", "knowledge_id", "evidence_key", "rendered_in", "evidence_status",
                 "confirmed_test_codes", "confirmed_tests", "medical_review_required")):
             return False, "objective_coverage_changed"
+        if (row.get("rendered_in"), row.get("knowledge_id")) in pending and row.get("outcome") == "inclusion_not_verified":
+            continue
         allowed = {"supported_inclusion", "not_applicable"}
         if row["kind"] == "optional":
             allowed |= {"optional_content_omitted", "optional_content_omitted_context_budget"}
         if row.get("outcome") not in allowed:
             return False, "objectives_incomplete"
-    return True, "eligible"
+    return True, "pending_manual" if pending else "eligible"
 
 
 def restore_review(rules, snapshot):
@@ -180,7 +194,7 @@ def attach_metadata(review, key, prior=None):
                                     "draft_sha256": _digest(review["draft"])}
 
 
-def retain_metadata_after_deletion(review, snapshot, baseline):
+def retain_metadata_for_unchanged(review, snapshot, baseline):
     prior = snapshot.get("reuse_metadata", {})
     if prior.get("draft_sha256") == _digest(baseline) and type(prior.get("verified_at")) in (int, float):
         attach_metadata(review, prior.get("fingerprint"), prior)

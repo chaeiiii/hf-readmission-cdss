@@ -17,7 +17,7 @@ if __package__:
     from .education_revision_diagnostics import RevisionModelMetrics, measure
     from .education_revision_state import issue_revision_state, revision_validation_snapshot, verify_revision_state
     from .education_revision_reuse import (ModelIdentityGuard, fingerprint, reusable, restore_review, attach_metadata,
-                                           retain_metadata_after_deletion, verified_coverage)
+                                           retain_metadata_for_unchanged, verified_coverage)
     from .experiments.patient_education_retrieval.run_demo001_education_experiment import organize_categories
 else:
     from education_guide_generator import (
@@ -30,7 +30,7 @@ else:
     from education_revision_diagnostics import RevisionModelMetrics, measure
     from education_revision_state import issue_revision_state, revision_validation_snapshot, verify_revision_state
     from education_revision_reuse import (ModelIdentityGuard, fingerprint, reusable, restore_review, attach_metadata,
-                                          retain_metadata_after_deletion, verified_coverage)
+                                          retain_metadata_for_unchanged, verified_coverage)
     from experiments.patient_education_retrieval.run_demo001_education_experiment import organize_categories
 
 
@@ -365,7 +365,7 @@ def _apply_delete_validation(review, snapshot, baseline, removed, reviewer):
                   objective_validation=reviewer._objective_findings(ledger, draft, semantic, True),
                   priority_education=[row for row in snapshot.get("priority_education", [])
                                       if row.get("knowledge_id") in remaining.get(row["module_id"], set())])
-    retain_metadata_after_deletion(review, snapshot, baseline)
+    retain_metadata_for_unchanged(review, snapshot, baseline)
 
 
 def _candidate_review_issue(baseline, review, draft, origin):
@@ -555,7 +555,14 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
                 trace.record_review(stage, result, diagnostics)
             return result
 
-        if use_reuse:
+        if use_reuse and reuse_reason == "pending_manual":
+            reviewer.semantic_reuse = {row["module_id"]: row for row in snapshot["semantic_validation"]["sections"]}
+            for row in snapshot["pending_manual_components"]:
+                reviewer.semantic_refresh.setdefault(row["module_id"], set()).add(row["knowledge_id"])
+            baseline = review_at("baseline_reviewer", baseline_draft, baseline_origins)
+            if not verified_coverage(baseline, baseline_draft)[0]:
+                return rejected("revision_baseline_semantic_validation_failed", "baseline_semantic")
+        elif use_reuse:
             with measure(trace, "baseline_reviewer"):
                 rules = reviewer.review_rules(deepcopy(baseline_draft), context, direct_revision_origins=baseline_origins)
                 baseline = restore_review(rules, snapshot)
@@ -606,7 +613,7 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
                                       if p["knowledge_id"] != origin["knowledge_id"]],
             }
             if use_reuse:
-                reviewer.semantic_reuse = {r["module_id"]: r for r in snapshot["semantic_validation"]["sections"]
+                reviewer.semantic_reuse = {r["module_id"]: r for r in baseline["semantic_validation"]["sections"]
                                            if origin["method"] == "direct" or r["module_id"] != origin["module_id"]}
         review = review_at(stage, candidate, candidate_origins)
         stage = "adoption_checks"
@@ -630,6 +637,7 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
                         return rejected("revision_delete_unverified", "candidate_objectives")
                 else:
                     _apply_manual_validation(review, snapshot, origin)
+                    retain_metadata_for_unchanged(review, snapshot, baseline_draft)
         else:
             with measure(trace, stage):
                 reason = _candidate_review_issue(baseline, review, candidate, origin)

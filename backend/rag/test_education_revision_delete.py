@@ -133,6 +133,42 @@ class EducationDeletionTests(unittest.TestCase):
         self.writer.generate.assert_called_once()
         self.semantic.generate.assert_called_once()
 
+    def test_delete_then_direct_then_ai_rechecks_only_pending_text(self):
+        self.prepare(rag=True)
+        result = self.apply(self.target("DUP_A"), mode="delete")
+        self.assertEqual(result["status"], "accepted", result)
+        self.state = result["revision_state"]
+        self.binding["base_version"] = 2
+        manual_body = "Record the information for your visit."
+        manual = self.apply(self.target("REQUIRED"), mode="direct", replacement_body=manual_body)
+        self.assertEqual(manual["status"], "accepted", manual)
+        self.state = manual["revision_state"]
+        self.binding["base_version"] = 3
+        snapshot = self.state["payload"]["validation_snapshot"]
+        self.assertEqual(snapshot["semantic_validation"]["status"], "not_run")
+        self.assertIn("reuse_metadata", snapshot)
+        self.assertTrue(snapshot["pending_manual_components"])
+        self.semantic.generate.assert_not_called()
+        self.writer.model = self.semantic.model
+        self.writer.get_model_digest.return_value = self.semantic.get_model_digest.return_value
+        candidate = "Bring your record to your visit."
+        self.writer.generate.return_value = json.dumps({"body": candidate})
+
+        def assess(prompt):
+            self.assertNotIn('"id": "SINGLE"', prompt)
+            body = candidate if "revision_quality as an" in prompt else manual_body
+            return json.dumps({"verdict": "supported", "supported_evidence_ids": ["REQUIRED"],
+                               "objective_mentions": {"REQUIRED": body}, "revision_quality": QUALITY_PASS})
+
+        self.semantic.generate.side_effect = assess
+        with patch.dict("os.environ", {"HEARTLINK_REVISION_REUSE_ENABLED": "1"}):
+            result = self.apply(self.target("REQUIRED"), mode="ai", instruction="Make this clearer.")
+        self.assertEqual(result["status"], "accepted", result)
+        self.assertEqual(self.semantic.generate.call_count, 2)
+        final = result["revision_state"]["payload"]["validation_snapshot"]
+        self.assertNotIn("pending_manual_components", final)
+        self.assertEqual(final["deleted_components"], snapshot["deleted_components"])
+
     def test_duplicate_line_removes_both_origins_and_optional_shared_goal(self):
         self.prepare()
         single = self.apply(self.target("SINGLE"), mode="delete")
