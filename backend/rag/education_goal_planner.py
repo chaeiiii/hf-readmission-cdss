@@ -141,7 +141,17 @@ class EducationGoalPlanner:
                 # Observation supports a candidate explanation only. It does not
                 # satisfy confirmed test plans or alter catalog applicability.
                 kids = row["candidate_knowledge_ids"] if facts.get("confirmed_heart_failure") is True else []
-                eligible = (selected_module or {}).get("direct_candidate_ids", [])
+                selected_module = selected_module or {}
+                eligible = set(selected_module.get("direct_candidate_ids", []))
+                if selected_module.get("rag_allowed_by_module_policy") is True:
+                    rag_ids = set(selected_module["rag_candidate_ids"])
+                    eligible.update(link["knowledge_id"]
+                        for objective in selected_module.get("evidence_objectives", [])
+                        for link in objective["candidates"]
+                        if link["knowledge_id"] in rag_ids and link["applicable"]
+                        and link["lookup_mode"] == "rag_detail"
+                        and not link.get("review_hold_reason")
+                        and link.get("render_mode") not in {"shared_ref", "withheld"})
                 if kids and all(kid in eligible for kid in kids):
                     row.update(status="candidate", knowledge_ids=kids)
                     row["evidence_links"] = [{"knowledge_id": kid,

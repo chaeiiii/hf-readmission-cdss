@@ -109,7 +109,7 @@ def fingerprint(generator, context, model):
                     "policy": policy, "model": identity, "options": options})
 
 
-def reusable(snapshot, draft, context, origin, key):
+def reusable(snapshot, draft, key):
     if os.environ.get("HEARTLINK_REVISION_REUSE_ENABLED", "0") != "1":
         return False, "disabled"
     meta = snapshot.get("reuse_metadata", {})
@@ -139,18 +139,22 @@ def reusable(snapshot, draft, context, origin, key):
             elif (check.get("rag_assessments", {}) | check.get("revised_direct_assessments", {})).get(kid) != "supported":
                 return False, "semantic_incomplete"
     objectives = snapshot.get("objective_validation", [])
-    if {r["objective_id"] for r in objectives} != {r["objective_id"] for r in draft.get("objective_validation", [])}:
+    draft_rows = draft.get("objective_validation", [])
+    draft_objectives = {r["objective_id"]: r for r in draft_rows}
+    if (len(objectives) != len(draft_objectives) or len(draft_rows) != len(draft_objectives)
+            or {r["objective_id"] for r in objectives} != draft_objectives.keys()):
         return False, "objective_coverage_changed"
     for row in objectives:
+        source = draft_objectives[row["objective_id"]]
+        if any(row.get(field) != source.get(field) for field in (
+                "module_id", "kind", "knowledge_id", "evidence_key", "rendered_in", "evidence_status",
+                "confirmed_test_codes", "confirmed_tests", "medical_review_required")):
+            return False, "objective_coverage_changed"
         allowed = {"supported_inclusion", "not_applicable"}
         if row["kind"] == "optional":
             allowed |= {"optional_content_omitted", "optional_content_omitted_context_budget"}
         if row.get("outcome") not in allowed:
             return False, "objectives_incomplete"
-        # A cross-module dependency requires the established full review path.
-        owner, declared = row.get("rendered_in"), row.get("module_id")
-        if owner and declared and owner != declared and origin["module_id"] in (owner, declared):
-            return False, "shared_objective"
     return True, "eligible"
 
 

@@ -11,8 +11,8 @@ from education_guide_composition import compose_education_guide_with_edit_map
 from education_guide_review import EducationGuideReview
 from education_revision import apply_education_revision
 from education_revision_diagnostics import RevisionDiagnostics
-from education_revision_reuse import ModelIdentityGuard, attach_metadata, fingerprint
-from education_revision_state import issue_revision_state, revision_validation_snapshot
+from education_revision_reuse import ModelIdentityGuard, attach_metadata, fingerprint, reusable
+from education_revision_state import SECRET_ENV, issue_revision_state, revision_validation_snapshot
 import test_education_revision as helpers
 
 
@@ -235,7 +235,7 @@ class RevisionOptimizationTests(unittest.TestCase):
                 self.assertFalse(self.trace.metadata["semantic_reuse"])
                 self.assertEqual(self.semantic.generate.call_count, 2)
 
-    def test_shared_objective_uses_full_review(self):
+    def test_changed_shared_objective_owner_uses_full_review(self):
         snapshot = deepcopy(self.original_review)
         row = next(row for row in snapshot["objective_validation"] if row.get("knowledge_id") == "SUPPLEMENT")
         row["rendered_in"] = "EDU_01b"
@@ -243,7 +243,7 @@ class RevisionOptimizationTests(unittest.TestCase):
             **self.binding, validation_snapshot=revision_validation_snapshot(snapshot))
         result = self.apply()
         self.assertEqual(result["status"], "accepted", result)
-        self.assertEqual(self.trace.metadata["reuse_reason"], "shared_objective")
+        self.assertEqual(self.trace.metadata["reuse_reason"], "objective_coverage_changed")
         self.assertEqual(self.semantic.generate.call_count, 2)
 
     def test_permission_revocation_blocks_before_models(self):
@@ -326,6 +326,77 @@ class RevisionOptimizationTests(unittest.TestCase):
         self.assertEqual(result["status"], "rejected", result)
         self.assertNotIn("revision_state", result)
         self.semantic.generate.assert_not_called()
+
+
+class SharedObjectiveRevisionTests(unittest.TestCase):
+    def test_reuses_verified_baseline_and_rechecks_shared_candidate(self):
+        self.enterContext(patch.dict("os.environ", {SECRET_ENV: "synthetic shared revision key",
+                                                   "HEARTLINK_REVISION_REUSE_ENABLED": "1"}))
+        fixture = helpers.fixtures.EducationGuideGeneratorTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        generator = fixture.configure_objectives()
+        generator._hybrid = True
+        generator.catalog.modules["EDU_01a"]["parent_education_ids"] = ["EDU_01"]
+        generator.catalog.modules["EDU_03a"]["v4_knowledge_linkage"]["evidence_objectives"].pop()
+        context = fixture.context
+        review = EducationGuideReview(generator).review(generator.generate(context), context)
+        draft = review["draft"]
+        _, edit_map = compose_education_guide_with_edit_map({
+            "validation": review, "confirmed_clinical_plan": draft["confirmed_clinical_plan"],
+            "education_categories": {"EDU_01": {"sections": draft["sections"]}},
+        }, review=review)
+        target = helpers.EducationRevisionTests.coordinates(next(line for line in edit_map["lines"] if line["editable"]))
+        encounter = {"subject_id": "SYN", "hadm_id": "ADM"}
+        binding = {**encounter, "guide_id": "GUIDE", "base_version": 1,
+                   "artifact_hashes": {"catalog_sha256": "a" * 64, "chunks_sha256": "b" * 64},
+                   "normalized_inputs": {key: encounter for key in ("patient", "prediction", "discharge")}}
+        writer, reviewer = Mock(), Mock()
+        for client in (writer, reviewer):
+            client.model = "synthetic:revision"
+            client.get_model_digest.return_value = "sha256:" + "c" * 64
+        key = fingerprint(generator, context, ModelIdentityGuard(reviewer))
+        attach_metadata(review, key)
+        snapshot = revision_validation_snapshot(review)
+        changed = deepcopy(snapshot)
+        changed["objective_validation"][1]["evidence_key"] = "OTHER"
+        self.assertEqual(reusable(changed, draft, key), (False, "objective_coverage_changed"))
+        self.assertEqual(reusable(snapshot, draft, "changed fingerprint"), (False, "identity_or_context_changed"))
+        state = issue_revision_state(draft, edit_map, **binding, validation_snapshot=snapshot)
+
+        def apply(state, body, *, shared=True):
+            def assess(prompt):
+                if "revision_quality as an" not in prompt:
+                    return json.dumps({"verdict": "not_supported", "supported_evidence_ids": []})
+                mentions = {"role": body}
+                if shared:
+                    mentions["shared"] = body
+                return json.dumps({"verdict": "supported", "supported_evidence_ids": ["KN_001"],
+                                   "objective_mentions": mentions, "revision_quality": helpers.QUALITY_PASS})
+
+            reviewer.generate.side_effect = assess
+            writer.generate.return_value = json.dumps({"body": body})
+            return apply_education_revision(state, target, binding=binding, generator=generator, context=context,
+                mode="ai", instruction="Use simpler wording.", llm=writer, semantic_llm=reviewer, trace=trace)
+
+        trace = RevisionDiagnostics()
+        first = apply(state, "교육 문장 예시입니다.")
+        self.assertEqual(first["status"], "accepted", (first, trace.failure_stage))
+        state = first["revision_state"]
+        binding["base_version"] = 2
+        trace = RevisionDiagnostics()
+        with patch.dict("os.environ", {"HEARTLINK_REVISION_REUSE_ENABLED": "0"}):
+            failed = apply(state, "교육에 쓰는 예시 문장입니다.")
+        self.assertEqual(failed["reason"], "revision_baseline_semantic_validation_failed")
+        trace = RevisionDiagnostics()
+        reviewer.generate.reset_mock()
+        second = apply(state, "교육에 쓰는 예시 문장입니다.")
+        self.assertEqual(second["status"], "accepted", second)
+        self.assertEqual(trace.metadata["reuse_reason"], "eligible")
+        reviewer.generate.assert_called_once()
+        missing = apply(state, "교육에 쓰는 예시 문장입니다.", shared=False)
+        self.assertEqual(missing["reason"], "revision_objective_inclusion_not_verified")
+        self.assertNotIn("revision_state", missing)
 
 
 if __name__ == "__main__":

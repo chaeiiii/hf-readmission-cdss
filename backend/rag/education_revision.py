@@ -442,7 +442,7 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
             try:
                 reuse_key = (fingerprint(generator, context, semantic_llm)
                              if all(checked.verified_digest is not None for checked in identity_guards.values()) else None)
-                use_reuse, reuse_reason = reusable(snapshot, baseline_draft, context, origin, reuse_key)
+                use_reuse, reuse_reason = reusable(snapshot, baseline_draft, reuse_key)
             except (KeyError, ValueError, TypeError, OSError):
                 # Incompatible cache metadata can never authorize reuse or block the full path.
                 reuse_key, use_reuse, reuse_reason = None, False, "cache_unavailable"
@@ -518,6 +518,7 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
                                       if p["knowledge_id"] != origin["knowledge_id"]],
             }
             if use_reuse:
+                # The renderer's fresh review covers all objectives linked to this section.
                 reviewer.semantic_reuse = {r["module_id"]: r for r in snapshot["semantic_validation"]["sections"]
                                            if r["module_id"] != origin["module_id"]}
         review = review_at(stage, candidate, candidate_origins)

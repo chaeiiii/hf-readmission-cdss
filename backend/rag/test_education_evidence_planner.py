@@ -13,6 +13,51 @@ from education_planner import S5_RISK_THRESHOLD
 from prediction_contract import C2_MODEL_VERSION, C2_RISK_THRESHOLD
 
 
+class PerformedTestEvidenceRoutingTests(unittest.TestCase):
+    def test_observed_test_group_queries_only_applicable_rag_objective(self):
+        mid = "EDU_08c"
+        oid = f"{mid}.KN_065"
+        conditions = {"all_of": ["confirmed_relevant_tests_or_cmp"]}
+        link = {"knowledge_id": "KN_065", "additional_applicability": conditions}
+        catalog = {"version": "v4", "modules": [{
+            "id": mid, "title": "Lab education", "required_in_baseline_plan": False,
+            "applicability": {"required_confirmations": ["test plan"]},
+            "confirmed_data_slots": ["confirmed_followup_tests"], "shared_module_ids": [],
+            "retrieval": {"planned_mode": "direct_lookup_then_rag_if_gap", "rag_allowed_after_approval": True},
+            "v4_knowledge_linkage": {"direct_lookup_candidate_knowledge_ids": ["KN_059", "KN_063"],
+                "rag_detail_candidate_knowledge_ids": ["KN_065"],
+                "evidence_objectives": [{"objective_id": oid, "kind": "optional", "candidates": [link]}]},
+        }], "knowledge_items": [
+            {"id": kid, "title": kid, "canonical_owner_module_id": mid,
+             "deduplication": {"canonical_render_key": kid},
+             "intended_use_after_approval": mode, "applicability": gate}
+            for kid, mode, gate in (("KN_059", "direct_lookup", {}), ("KN_063", "direct_lookup", {}),
+                                    ("KN_065", "rag_detail", conditions))]}
+        facts = {"confirmed_heart_failure": True, "confirmed_followup_tests": True}
+        tests = [{"code": code} for code in ("serum_creatinine", "serum_potassium")]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "catalog.json"
+            observed = ("creatinine", "potassium")
+            for labs, documented_tests, held, allowed, expected in (
+                (observed, tests, False, True, [oid]), (observed[:1], tests, False, True, []),
+                (observed, tests[:1], False, True, []), (observed, tests, True, True, []),
+                (observed, tests, False, False, []),
+            ):
+                with self.subTest(labs=labs, documented_tests=documented_tests, held=held, allowed=allowed):
+                    patient = {"labs": {"items": [{"lab_code": code, "last_value": 1} for code in labs]}}
+                    link["render_mode"] = "withheld" if held else "inline"
+                    catalog["modules"][0]["retrieval"]["rag_allowed_after_approval"] = allowed
+                    path.write_text(json.dumps(catalog), encoding="utf-8")
+                    result = EducationEvidencePlanner(path).plan(
+                        facts, {"confirmed_followup_tests": documented_tests}, patient=patient)
+                    self.assertEqual([query["objective_id"] for query in result["queries"].get(mid, [])], expected)
+                    if expected:
+                        goal = next(goal for goal in result["education_plan"]["goal_plan"]["goals"]
+                                    if goal["goal_id"] == "GOAL_PERFORMED_KN_065")
+                        self.assertEqual(goal["evidence_links"][0]["status"], "withheld")
+                    self.assertFalse(result["education_plan"]["rag_search_enabled"])
+
+
 class EducationEvidencePlannerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -38,10 +83,8 @@ class EducationEvidencePlannerTests(unittest.TestCase):
         self.assertEqual(routes["EDU_04a"]["required_evidence_ids"], ["KN_083", "KN_018"])
         self.assertEqual(routes["EDU_09a"]["required_evidence_ids"], ["KN_024"])
         self.assertEqual(routes["EDU_09a"]["shared_module_ids"], ["EDU_SHARED_LAB_01"])
-        self.assertEqual(list(self.result["queries"]), ["EDU_02c", "EDU_03a", "EDU_04a", "EDU_05a", "EDU_09b"])
-        # Patient lab goals select the individual explanations; required test
-        # purposes remain, while the unfocused optional panel query is omitted.
-        self.assertNotIn("EDU_08c", self.result["queries"])
+        self.assertEqual([mid for mid in self.result["queries"] if mid != "EDU_08c"],
+                         ["EDU_02c", "EDU_03a", "EDU_04a", "EDU_05a", "EDU_09b"])
 
 
     def test_prior_admission_direct_objective_keeps_trigger_evidence_optional(self):
