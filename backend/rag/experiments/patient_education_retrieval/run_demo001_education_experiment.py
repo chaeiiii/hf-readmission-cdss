@@ -17,6 +17,10 @@ from education_context_builder import EducationContextBuilder, _review_only
 from education_evidence_planner import CASE_DIR, EducationEvidencePlanner, load_fixture_inputs
 from education_guide_generator import CODE_ONLY_MODULES, EducationGuideGenerator
 from education_guide_review import EducationGuideReview
+from education_revision_reuse import (
+    ModelIdentityGuard, GenerationIdentityGuard,
+    attach_metadata, fingerprint,
+)
 from education_planner import (
     DEFAULT_MODULES, EducationPlanner, _available_slots, _conditions, _goal_objectives, _performed_test_facts,
 )
@@ -535,6 +539,8 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
     permissions, timings = prepared["permissions"], prepared["timings"]
     subject_id, hadm_id = patient["subject_id"], patient["hadm_id"]
     draft, review, workflow = None, None, None
+    identity_guard = None
+    verified_context = None
     diagnostics = {"generation_failures": [], "semantic_evaluation_failures": []}
     generator = ExperimentGenerator(builder, None)
     status = "prepared_only" if prepare_only else "blocked_no_permitted_complete_education"
@@ -557,6 +563,14 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
             from llm_client import OllamaClient
             llm_factory = lambda: OllamaClient(model=MODEL)
         llm = llm_factory()
+        if callable(getattr(type(llm), "get_model_digest", None)):
+            guard_type = (
+                GenerationIdentityGuard
+                if callable(getattr(type(llm), "generate_with_metrics", None))
+                else ModelIdentityGuard
+            )
+            identity_guard = guard_type(llm)
+            llm = identity_guard
         generator = ExperimentGenerator(builder, llm)
         if existing_draft is None:
             start = perf_counter()
@@ -565,6 +579,7 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
         timings.update(rule_validation_ms=0, repair_ms=0, semantic_validation_ms=0)
         workflow = TimedReview(generator, llm, timings)
         start = perf_counter()
+        verified_context = deepcopy(ready)
         review = workflow.review(draft, ready, prediction=prediction,
                                  diagnostics=diagnostics["semantic_evaluation_failures"])
         timings["validator_repair_and_priority_ms"] = elapsed(start)
@@ -586,6 +601,7 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
             if agent_result["revalidation_accepted"]:
                 review = agent_result.pop("final_validation")
                 ready = agent_result.pop("final_context")
+                verified_context = deepcopy(ready)
                 ready, updated_withheld = generation_context(ready, planned)
                 ready_modules = {row["module_id"] for row in ready["sections"]}
                 withheld = [row for row in withheld if row["module_id"] not in ready_modules] + updated_withheld
@@ -598,6 +614,28 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
                 if agent_result["status"] in {"clinician_review_required", "failed"}:
                     status = "clinician_confirmation_required"
                     review = dict(review, status=status)
+    if (
+        identity_guard is not None
+        and verified_context is not None
+        and verified_context == ready
+        and review is not None
+        and review.get("draft") is not None
+        and review.get("rule_validation", {}).get("status") == "checks_passed"
+        and review.get("semantic_validation", {}).get("status")
+            in {"assisted_support", "not_applicable"}
+        and status in {"internal_draft", "partial_internal_draft"}
+    ):
+        identity_guard.check()
+        if identity_guard.verified_digest is not None:
+            try:
+                attach_metadata(
+                    review,
+                    fingerprint(generator, verified_context, identity_guard)
+                )
+            except (KeyError, ValueError, TypeError, OSError):
+                # Metadata is optional; never bypass full validation.
+                pass
+
     reviewed = review["draft"] if review else None
     return {
         "case_id": subject_id, "subject_id": subject_id, "hadm_id": hadm_id,

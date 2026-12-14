@@ -1,5 +1,6 @@
 
 
+import os
 from dataclasses import dataclass
 import re
 
@@ -77,12 +78,17 @@ class OllamaClient:
     def __init__(
         self,
         model="gemma4:12b",
-        base_url="http://127.0.0.1:11434",
+        base_url=None,
         *,
         context_budget=DEFAULT_CONTEXT_BUDGET,
     ):
         self.model = model
-        self.base_url = base_url.rstrip("/")
+        self.base_url = (
+            base_url if base_url is not None else os.environ.get(
+                "HEARTLINK_OLLAMA_BASE_URL",
+                "http://127.0.0.1:11434"
+            )
+        ).rstrip("/")
         self.context_budget = context_budget
 
     def get_model_digest(self):

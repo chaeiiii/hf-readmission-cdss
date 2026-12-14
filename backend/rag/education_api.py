@@ -49,6 +49,31 @@ PERMISSION_PATH = Path(
     )
 )
 
+KNOWLEDGE_PROFILE = os.environ.get(
+    "HEARTLINK_KNOWLEDGE_PROFILE", "legacy"
+)
+
+if KNOWLEDGE_PROFILE not in {"legacy", "v5"}:
+    raise RuntimeError("Invalid knowledge profile")
+
+if KNOWLEDGE_PROFILE == "v5":
+    ROOT = Path(__file__).resolve().parents[2]
+    V5_BUNDLE = Path(os.environ.get(
+        "HEARTLINK_V5_BUNDLE",
+        str(ROOT / "backend/rag/experiments/patient_education_retrieval/knowledge_v5"),
+    ))
+    DEFAULT_MODULES = V5_BUNDLE / "catalog.json"
+    BGE_INPUT = V5_BUNDLE / "chunks.json"
+    PERMISSION_PATH = V5_BUNDLE / "permissions.json"
+    BGE_INTERNAL_OUTPUT = Path(os.environ.get(
+        "HEARTLINK_V5_INDEX",
+        str(ROOT / ".local/knowledge_v5_index"),
+    ))
+
+ENABLE_AGENT = os.environ.get(
+    "HEARTLINK_ENABLE_AGENT", "0"
+) == "1"
+
 DEVICE = os.environ.get("HEARTLINK_DEVICE", "cuda")
 
 GENERATION_LOCK = Lock()
@@ -212,9 +237,13 @@ def generate_patient_education(payload: dict, request: Request):
             patient,
             prediction,
             discharge,
+            modules=DEFAULT_MODULES,
+            chunks_path=BGE_INPUT,
+            index=BGE_INTERNAL_OUTPUT,
             permission_path=PERMISSION_PATH,
             device=DEVICE,
             prepare_only=False,
+            enable_agent=ENABLE_AGENT,
         )
 
         response = build_education_response(

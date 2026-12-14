@@ -59,15 +59,29 @@ class ModelIdentityGuard:
         if self.changed or self.require_verified and self.verified_digest is None:
             raise RuntimeError("revision_model_identity_unverified")
 
-    def generate(self, prompt):
+    def _guarded_call(self, method, *args, **kwargs):
         self.check()
         self._assert_identity()
         try:
-            result = self.client.generate(prompt)
+            result = method(*args, **kwargs)
         finally:
             self.check()
         self._assert_identity()
         return result
+
+    def generate(self, prompt, **kwargs):
+        return self._guarded_call(
+            self.client.generate, prompt, **kwargs
+        )
+
+
+class GenerationIdentityGuard(ModelIdentityGuard):
+    """Preserve generation metrics while tracking model identity."""
+
+    def generate_with_metrics(self, prompt, **kwargs):
+        return self._guarded_call(
+            self.client.generate_with_metrics, prompt, **kwargs
+        )
 
 
 def _digest(value):
