@@ -46,7 +46,7 @@ unknown_objective_id objective_test_binding_mismatch llm_call_failed invalid_res
 missing_or_invalid_evidence_verdict invalid_supported_evidence_ids invalid_evidence_assessments invalid_verdict
 missing_or_invalid_supported_evidence_ids_field missing_or_invalid_verdict_field prompt_construction_failed
 """.split())
-_CATEGORY = r"EDU_(?:0[1-9]|1[01])"
+_CATEGORY = r"EDU_(?:0[1-9]|1[01]|EXT_\d{3,})"
 _BLOCK = re.compile(
     rf"{_CATEGORY}\.(?:(?:medication|appointment|test|education)\.\d{{1,4}}"
     rf"|(?:{_CATEGORY}[a-z]?|EDU_SHARED_LAB_\d{{2}})\.\d{{1,4}}"

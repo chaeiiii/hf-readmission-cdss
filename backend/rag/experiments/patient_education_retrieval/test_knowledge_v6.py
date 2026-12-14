@@ -467,6 +467,91 @@ class ExpansionTests(unittest.TestCase):
         self.store.generate(OTHER, llm)
         self.assertNotIn(entry["knowledge_id"], llm.generate.call_args.args[0])
 
+    def test_active_snapshot_drives_existing_prepare_and_generation(self):
+        from knowledge_api import DirectGuideReplay
+        from knowledge_runtime import active_snapshot
+        from education_response import build_education_response
+        from run_demo001_education_experiment import BGE_CONFIG, ExperimentRetriever, prepare_education_inputs, run_inputs
+
+        modules, chunks, permissions = self.paths
+        bundle = modules.parent
+        baseline = read(permissions)
+        row = {"chunk_id": "synthetic-baseline", "knowledge_id": "BASELINE", "embedding_text": "Fixture",
+               "patient_release_enabled": False}
+        chunks.write_text(json.dumps({"version": "v4", "internal_synthetic_revision": 5,
+            "counts": {"retrieval_chunks": 1}, "chunks": [row], "patient_release_enabled": False}), encoding="utf-8")
+        baseline["chunks_sha256"] = digest(chunks)
+        permissions.write_text(json.dumps(baseline), encoding="utf-8")
+        self.expansion.input_hashes.update({path.resolve(): digest(path) for path in self.paths})
+        self.expansion.catalog["education_objective_policy"] = {
+            "confirmed_instructions": {"assembly": "independent_of_evidence", "data_keys": []}}
+        self.expansion.catalog["global_generation_constraints"] = []
+        self.expansion.catalog["modules"][0]["parent_education_ids"] = ["EDU_01"]
+        index = self.root / "index"
+        index.mkdir()
+        write_new(index / "metadata.json", [row])
+        write_new(index / "manifest.json", {"format_version": 1, "input_version": "v4", "encoder": BGE_CONFIG,
+            "chunk_count": 1, "purpose": "internal_education_only", "internal_education_approved": True,
+            "patient_release_enabled": False})
+        registry = Mock()
+        registry.store.side_effect = lambda expected=None: ("fixture", ExpansionStore(self.store.path, self.expansion))
+        approved = self.approve(RULE, self.fixture_proposal(existing_id=None))
+        entry = self.store.register(RULE, expected_revision=approved["revision"])
+        patient = {"subject_id": "SYN", "hadm_id": "SYN-A"}
+        discharge = dict(patient, synthetic_test_only=True, patient_release_enabled=False,
+                         confirmed_facts={"confirmed_heart_failure": True}, confirmed_data={})
+        with active_snapshot(bundle, registry=registry) as (catalog, grant):
+            kwargs = dict(modules=catalog, chunks_path=chunks, index=index, permission_path=grant)
+            retriever = ExperimentRetriever(index, [row], SourcePermissions(grant, catalog, chunks))
+            retriever._load_metadata()
+            self.assertEqual(retriever.metadata, [row])
+            for risk in (0.1, 0.8):
+                prediction = dict(patient, readmission_probability=risk)
+                prepared = prepare_education_inputs(patient, prediction, discharge, prepare_only=True, **kwargs)
+                self.assertIn(entry["knowledge_id"], prepared["ready"]["evidence"])
+                retriever = prepared["builder"].retriever
+                self.assertIsNone(retriever)
+                report = run_inputs(patient, prediction, discharge, llm_factory=DirectGuideReplay, **kwargs)
+                self.assertEqual(report["knowledge_version"]["version"], entry["version"])
+                result = build_education_response(report, **patient)
+                self.assertIn(entry["knowledge_id"], {source["knowledge_id"] for source in result["evidence_sources"]}, report["validation"]["rule_validation"])
+                self.assertIn(entry["module_id"], {category["category_id"]
+                    for category in result["composed_guide"]["categories"]})
+            blocked = prepare_education_inputs(patient, prediction, dict(discharge, confirmed_facts={}),
+                                               prepare_only=True, **kwargs)
+            self.assertNotIn(entry["knowledge_id"], blocked["ready"]["evidence"])
+        with self.assertRaisesRegex(ValueError, "active_knowledge_snapshot_changed"):
+            with active_snapshot(bundle, registry=registry):
+                self.store.rollback(0)
+        with active_snapshot(bundle, registry=registry) as (catalog, grant):
+            self.assertEqual(read(catalog)["knowledge_items"], [])
+            self.assertEqual(read(grant)["sources"], baseline["sources"])
+
+    def test_snapshot_rejects_non_synthetic_input_and_mid_request_revocation(self):
+        from knowledge_runtime import active_snapshot
+        from run_demo001_education_experiment import prepare_education_inputs
+
+        for path in self.paths:
+            self.expansion.input_hashes[path.resolve()] = digest(path)
+        approved = self.approve(RULE, self.fixture_proposal(existing_id=None))
+        entry = self.store.register(RULE, expected_revision=approved["revision"])
+        registry = Mock()
+        registry.store.side_effect = lambda expected=None: (
+            "fixture", ExpansionStore(self.store.path, self.expansion))
+        bundle = self.paths[0].parent
+        identity = {"subject_id": "SYN", "hadm_id": "SYN-A"}
+        with self.assertRaisesRegex(ValueError, "active_knowledge_snapshot_changed"):
+            with active_snapshot(bundle, registry=registry) as (modules, permissions):
+                with patch("run_demo001_education_experiment._internal_chunks", return_value=[]):
+                    with self.assertRaisesRegex(ValueError, "internal synthetic discharge fixture"):
+                        prepare_education_inputs(identity, identity, dict(identity, synthetic_test_only=False,
+                            patient_release_enabled=False, confirmed_facts={}, confirmed_data={}),
+                            modules=modules, permission_path=permissions,
+                            chunks_path=self.paths[1], index=self.root, prepare_only=True)
+                del self.approvals[RULE]
+        with active_snapshot(bundle, registry=registry) as (modules, _):
+            self.assertNotIn(entry["knowledge_id"], {row["id"] for row in read(modules)["knowledge_items"]})
+
     def test_atomic_failure_rollback_and_baseline_preservation(self):
         base_hashes = [digest(path) for path in self.paths]
         approved = self.approve(RULE, proposal())

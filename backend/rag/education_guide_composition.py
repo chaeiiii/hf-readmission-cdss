@@ -207,6 +207,9 @@ def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=N
         if synthetic and index == 1:
             title = f"{title} ({_SYNTHETIC_LABEL})"
         categories[category_id] = {"category_id": category_id, "title": title, "blocks": []}
+    for category_id, category in response.get("education_categories", {}).items():
+        if category_id.startswith("EDU_EXT_") and category.get("title"):
+            categories[category_id] = {"category_id": category_id, "title": category["title"], "blocks": []}
 
     def block(category_id, key, kind, heading=None):
         result = {"block_id": f"{category_id}.{key}", "kind": kind, "heading": heading,

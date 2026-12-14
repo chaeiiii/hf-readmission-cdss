@@ -1,6 +1,7 @@
 """Offline admin integration tests with synthetic authorities and replay clients."""
 
 from io import BytesIO
+from copy import copy
 from hashlib import sha256
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +12,8 @@ from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 
-from knowledge_api import ReleaseRegistry, create_app
+from knowledge_api import MockAuthority, ReleaseRegistry, create_app
+from knowledge_runtime import active_snapshot
 from knowledge_v6_store import ExpansionStore
 import test_knowledge_v6 as fixture
 
@@ -102,7 +104,9 @@ class KnowledgeAdminTests(unittest.TestCase):
 
     def test_auth_ui_and_zip_validation(self):
         self.assertEqual(TestClient(self.app).get("/").status_code, 401)
-        self.assertIn("R0083", self.client.get("/").text)
+        html = self.client.get("/").text
+        self.assertIn('data-action="mock_approve"', html)
+        self.assertIn('id="knowledge-search"', html)
         self.assertEqual(self.client.post("/api/releases", files={"file": ("fixture.zip", b"x")}).status_code, 403)
         for payload in (b"broken", self.archive("modified", tamper=True), self.archive("unsafe", unsafe=True)):
             self.assertEqual(self.upload(payload).status_code, 409)
@@ -150,6 +154,44 @@ class KnowledgeAdminTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/rollback", headers=head,
                                           json={"action": "rollback", "version": 0}).status_code, 200)
         self.assertEqual(self.client.get("/api/rules").json()["counts"], before)
+
+    def test_mock_registration_persists_in_active_snapshot_and_rolls_back(self):
+        grants = self.fx.root / "source_permissions.json"
+        grants.write_text(json.dumps(list(self.fx.grants.values())), encoding="utf-8")
+        for path in self.fx.paths:
+            self.fx.expansion.input_hashes[path.resolve()] = fixture.digest(path)
+
+        def factory(path):
+            expansion = copy(self.fx.expansion)
+            expansion.authority = MockAuthority(grants, self.fx.root / "candidate_permissions.json",
+                                                path / "mock-decisions.sqlite")
+            return ExpansionStore(path / "demo.sqlite", expansion)
+
+        self.registry.store_factory = factory
+        key = self.upload(self.archive("demo")).json()["id"]
+        self.select(key)
+        headers = {**self.headers, "X-Release-Id": key}
+        endpoint = f"/api/rules/{fixture.RULE}"
+        pending = self.client.post(endpoint, headers=headers, json={"action": "submit", "proposal": self.value})
+        self.assertEqual(pending.status_code, 200, pending.text)
+        self.assertEqual(self.client.post(endpoint, headers=headers,
+            json={"action": "approve", "revision": 1}).status_code, 409)
+        approved = self.client.post(endpoint, headers=headers, json={"action": "mock_approve", "revision": 1})
+        self.assertEqual(approved.status_code, 200, approved.text)
+        result = self.client.post(endpoint, headers=headers,
+                                  json={"action": "register", "revision": approved.json()["revision"]})
+        self.assertEqual(result.status_code, 200, result.text)
+        kid = result.json()["knowledge_id"]
+        self.assertEqual(self.client.get(endpoint).json()["knowledge"][0]["id"], kid)
+        self.assertEqual(self.client.get("/api/knowledge", params={"q": kid}).json()[0]["id"], kid)
+        self.assertIn(kid, self.client.get("/api/compare").json()["added"])
+        with active_snapshot(self.fx.paths[0].parent, registry=self.registry) as (catalog, _):
+            self.assertIn(kid, {row["id"] for row in fixture.read(catalog)["knowledge_items"]})
+        for version in (0, result.json()["version"]):
+            rolled = self.client.post("/api/rollback", headers=headers, json={"action": "rollback", "version": version})
+            self.assertEqual(rolled.status_code, 200, rolled.text)
+            self.assertEqual(bool(self.client.get(endpoint).json()["knowledge"]), version != 0)
+        self.llm.generate.assert_not_called()
 
     def test_concurrent_reupload_is_idempotent_and_inactive(self):
         payload = self.archive("concurrent")

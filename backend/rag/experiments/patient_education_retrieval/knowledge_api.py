@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from copy import copy
+from datetime import datetime, timezone
 from hashlib import sha256
 from hmac import compare_digest
 from io import BytesIO
@@ -15,17 +16,17 @@ from zipfile import BadZipFile, ZipFile
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from import_approved_rules import Expansion, FileAuthority, _experiment_session, plan_synthetic
 from knowledge_v6_store import ExpansionStore
 from instructor_connector import load_bundle, MAX_FILES
 from prepare_knowledge_v5 import BASE, write_new
+from rule_classifier import classify_rule
 from rule_validator import RuleValidator, revision_digest
 from education_guide_generator import _unique_json_object
 from education_guide_review import EducationGuideReview
-from run_demo001_education_experiment import ExperimentGenerator, generation_context
+from run_demo001_education_experiment import ExperimentGenerator, SYNTHETIC_SCOPE, generation_context
 
 
 LIMIT = 4 * 1024 * 1024
@@ -183,6 +184,47 @@ class Mutation(BaseModel):
     revision: int | None = None
     version: int | None = None
     reason: str = ""
+    proposal: dict | None = None
+
+
+class MockAuthority(FileAuthority):
+    """Keep mock decisions in the demo registry, separate from clinician files."""
+
+    def __init__(self, source_records, candidate_permissions, database):
+        super().__init__(source_records, source_records, candidate_permissions=candidate_permissions)
+        self.database = database
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS mock_decisions (rule_id TEXT PRIMARY KEY, decision TEXT)")
+
+    def __call__(self, rule_id):
+        source, _ = super().__call__(rule_id)
+        with closing(sqlite3.connect(self.database)) as db:
+            row = db.execute("SELECT decision FROM mock_decisions WHERE rule_id=?", (rule_id,)).fetchone()
+        return source, json.loads(row[0]) if row else None
+
+    def approve(self, store, rule_id, revision):
+        pending = store.get(rule_id)
+        if not pending or pending["state"] != "pending" or pending["revision"] != revision:
+            raise ValueError("mock_requires_current_pending_proposal")
+        expansion = store.expansion
+        proposal = pending["value"]
+        source, prior = self(rule_id)
+        expansion._source(expansion.rule(rule_id), source, proposal["lookup_mode"])
+        if proposal["lookup_mode"] != "direct_lookup":
+            raise ValueError("mock_requires_direct_lookup")
+        binding = expansion.binding(rule_id, proposal, source)
+        if prior and any(prior.get(key) != value for key, value in binding.items()):
+            raise ValueError("mock_decision_already_bound_to_another_proposal")
+        decision = prior or {**binding, "scope": SYNTHETIC_SCOPE, "decision": "APPROVE_SYNTHETIC_EXPERIMENT",
+                             "role": "CLINICIAN", "duplicate_checked": True,
+                             "reviewed_by": "MOCK_SYNTHETIC_ONLY",
+                             "reviewed_at": datetime.now(timezone.utc).isoformat()}
+        preview = copy(expansion)
+        preview.authority = lambda _: (source, decision)
+        preview.authorize(rule_id, proposal, store.review_catalog())
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("INSERT OR IGNORE INTO mock_decisions VALUES (?, ?)", (rule_id, json.dumps(decision)))
+        return store.approve(rule_id, expected_revision=revision)
 
 
 def compare_guides(store):
@@ -209,7 +251,9 @@ def compare_guides(store):
 
     before, after = render(baseline), render(current)
     old, new = before["evidence"], after["evidence"]
-    return {"mode": "internal_synthetic_existing_authorization", "patient_release_enabled": False,
+    mode = ("mock_approval_persistent_synthetic" if isinstance(store.expansion.authority, MockAuthority)
+            else "internal_synthetic_existing_authorization")
+    return {"mode": mode, "patient_release_enabled": False,
             "before": before, "after": after, "retained": sorted(old.keys() & new.keys()),
             "added": {key: new[key] for key in sorted(new.keys() - old.keys())},
             "missing": sorted(old.keys() - new.keys())}
@@ -242,6 +286,8 @@ def compare_mock_r0083(store):
 
 
 def create_app(registry, token, replay_factory):
+    from fastapi.templating import Jinja2Templates
+
     if not token:
         raise ValueError("HEARTLINK_ADMIN_TOKEN is required")
     security = HTTPBasic()
@@ -310,24 +356,48 @@ def create_app(registry, token, replay_factory):
                     reasons = ("v6_source_permission_or_original_unverified",)
             rows.append({"id": rid, "category": rule.get("guide_category"), "reasons": reasons})
         return {"release": key, "rules": rows, "versions": store.versions(),
+                "approval_mode": "mock" if isinstance(store.expansion.authority, MockAuthority) else "clinician",
                 "counts": {name: {"baseline": len(store.expansion.catalog[name]), "active": len(catalog[name])}
                            for name in ("knowledge_items", "modules")}}
 
     @app.get("/api/rules/{rule_id}")
     def detail(rule_id: str):
         key, store = registry.store()
-        return {"release": key, "rule": store.expansion.rule(rule_id), "proposal": store.get(rule_id),
-                "history": store.history(rule_id)}
+        rule, proposal = store.expansion.rule(rule_id), store.get(rule_id)
+        catalog = store.experiment_catalog()
+        items = [row for row in catalog["knowledge_items"] if row.get("instructor_rule", {}).get("rule_id") == rule_id]
+        goals = [goal for module in catalog["modules"] for goal in module.get("v6_education_goals", [])
+                 if goal["knowledge_id"] in {item["id"] for item in items}]
+        classification = (classify_rule(rule, proposal["value"], store.expansion.validator, store.review_catalog())
+                          if proposal else None)
+        return {"release": key, "rule": rule, "proposal": proposal, "history": store.history(rule_id),
+                "knowledge": items, "goals": goals,
+                "duplicate_of": classification.duplicate_of if classification and not items else None,
+                "withheld": catalog["knowledge_expansion_v6"]["withheld"].get(rule_id)}
+
+    @app.get("/api/knowledge")
+    def knowledge(q: str):
+        _, store = registry.store()
+        return [{key: item.get(key) for key in ("id", "title", "canonical_owner_module_id")}
+                for item in store.experiment_catalog()["knowledge_items"]
+                if q.strip() and q.strip().casefold() in " ".join(
+                    str(item.get(key, "")) for key in ("id", "title", "candidate_knowledge_summary_ko")).casefold()][:30]
 
     @app.post("/api/rules/{rule_id}", dependencies=[Depends(write_guard)])
     def mutate(rule_id: str, data: Mutation, x_release_id: str = Header(...)):
         key, store = registry.store(x_release_id)
         if data.action == "generate":
             return store.generate(rule_id, replay_factory(key, rule_id), expected_revision=data.revision)
+        if data.action == "submit":
+            return store.submit(rule_id, data.proposal, expected_revision=data.revision)
         if data.action == "hold":
             return store.hold(rule_id, data.reason, expected_revision=data.revision)
         if data.action == "approve":
+            if isinstance(store.expansion.authority, MockAuthority):
+                raise ValueError("clinician_approval_unavailable_in_mock_mode")
             return store.approve(rule_id, expected_revision=data.revision)
+        if data.action == "mock_approve" and isinstance(store.expansion.authority, MockAuthority):
+            return store.expansion.authority.approve(store, rule_id, data.revision)
         if data.action == "register":
             return store.register(rule_id, expected_revision=data.revision)
         raise ValueError("unknown_action")
@@ -350,21 +420,30 @@ def create_app(registry, token, replay_factory):
     return app
 
 
-def app_from_env():
+def registry_from_env(bundle=None):
     root = Path(os.environ.get("HEARTLINK_ADMIN_STATE", ".local/knowledge-admin")).resolve()
-    bundle = Path(os.environ.get("HEARTLINK_V5_BUNDLE", BASE / "knowledge_v5"))
+    mock_mode = os.environ.get("HEARTLINK_V6_MOCK_APPROVAL") == "1"
+    if mock_mode:
+        root = root / "mock-synthetic"
+    bundle = Path(bundle or os.environ.get("HEARTLINK_V5_BUNDLE", BASE / "knowledge_v5"))
     authorities = Path(os.environ.get("HEARTLINK_V6_AUTHORITY", ".local/v6_authority")).resolve()
-    token = os.environ.get("HEARTLINK_ADMIN_TOKEN", "")
 
     def store_factory(path):
         authority = authorities / path.name
-        expansion = Expansion.from_files(path, bundle, FileAuthority(
-            authority / "source_permissions.json", authority / "clinical_decisions.json",
-            candidate_permissions=authority / "candidate_permissions.json",
-        ), candidate_retriever=OfflineRetriever())
         experiment_dir = root / "experiments" / path.name
         experiment_dir.mkdir(parents=True, exist_ok=True)
+        approval = MockAuthority(authority / "source_permissions.json", authority / "candidate_permissions.json",
+                                 experiment_dir / "mock-approvals.sqlite") if mock_mode else FileAuthority(
+            authority / "source_permissions.json", authority / "clinical_decisions.json",
+            candidate_permissions=authority / "candidate_permissions.json",
+        )
+        expansion = Expansion.from_files(path, bundle, approval, candidate_retriever=OfflineRetriever())
         return ExpansionStore(experiment_dir / "experiment.sqlite", expansion)
 
-    return create_app(ReleaseRegistry(root, store_factory), token,
+    return ReleaseRegistry(root, store_factory)
+
+
+def app_from_env():
+    authorities = Path(os.environ.get("HEARTLINK_V6_AUTHORITY", ".local/v6_authority")).resolve()
+    return create_app(registry_from_env(), os.environ.get("HEARTLINK_ADMIN_TOKEN", ""),
                       lambda key, rule_id: Replay(authorities / key / "replay" / (rule_id.replace("::", "__") + ".json")))

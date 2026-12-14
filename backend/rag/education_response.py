@@ -123,6 +123,7 @@ def build_education_response(result: dict, *, subject_id: str, hadm_id: str) -> 
                        if item["module_id"] in displayed]
         used.update(section_ids)
         categories[category_id] = {
+            **_project(category, ("title",)),
             "sections": [displayed[mid] for mid in section_ids],
             "confirmed_plan_module_ids": deepcopy(category.get("confirmed_plan_module_ids", [])) if draft else [],
             "shared_module_ids": [mid for mid in category.get("shared_module_ids", []) if mid in displayed],

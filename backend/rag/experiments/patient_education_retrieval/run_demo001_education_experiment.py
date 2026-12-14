@@ -58,7 +58,9 @@ def offline_plan(plan):
 class SourcePermissions:
     def __init__(self, path, modules, chunks):
         self.chunk_version = read(chunks).get("version")
-        self.knowledge_v5 = read(modules).get("internal_synthetic_revision", {}).get("revision") == 5
+        catalog = read(modules)
+        self.knowledge_v5 = catalog.get("internal_synthetic_revision", {}).get("revision") == 5
+        self.knowledge_version = catalog.get("knowledge_expansion_v6")
         if self.knowledge_v5 != (self.chunk_version == "v4"):
             raise ValueError("v5 catalog and v4 chunks must be paired")
         self.artifacts = {"catalog_sha256": sha256(modules.read_bytes()).hexdigest(),
@@ -386,6 +388,8 @@ def organize_categories(builder, context, draft, withheld):
                 "withheld_modules": [],
                 "shared_module_ids": [],
             })
+            if parent == module["id"] and parent.startswith("EDU_EXT_"):
+                categories[parent]["title"] = module["title"]
     for section in (draft or {}).get("sections", []):
         mid = section["module_id"]
         parent, *other = builder.modules[mid]["parent_education_ids"]
@@ -643,6 +647,7 @@ def run_inputs(patient: dict, prediction: dict, discharge: dict, *, modules=DEFA
         "synthetic_test_only": True, "status": status,
         "runtime_use_enabled": False, "patient_release_enabled": False, "requires_clinician_review": True,
         "model": MODEL, "encoder": BGE_CONFIG, "artifact_hashes": permissions.artifacts,
+        **({"knowledge_version": permissions.knowledge_version} if permissions.knowledge_version else {}),
         "evidence_inventory": prepared["inventory"], "plan": planned, "context_sections": context["sections"],
         "withheld_modules": withheld, "retrieval_trace": prepared["retrieval_trace"], "generated_draft": draft,
         "validation": review, "priority_education": review["priority_education"] if reviewed else [],

@@ -1,6 +1,7 @@
 
 """HeartLink B API for internal synthetic patient education."""
 
+from contextlib import nullcontext
 from hmac import compare_digest
 import json
 import re
@@ -53,10 +54,15 @@ KNOWLEDGE_PROFILE = os.environ.get(
     "HEARTLINK_KNOWLEDGE_PROFILE", "legacy"
 )
 
-if KNOWLEDGE_PROFILE not in {"legacy", "v5"}:
+if KNOWLEDGE_PROFILE not in {"legacy", "v5", "v6"}:
     raise RuntimeError("Invalid knowledge profile")
 
-if KNOWLEDGE_PROFILE == "v5":
+if KNOWLEDGE_PROFILE == "v6":
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "experiments/patient_education_retrieval"))
+
+if KNOWLEDGE_PROFILE in {"v5", "v6"}:
     ROOT = Path(__file__).resolve().parents[2]
     V5_BUNDLE = Path(os.environ.get(
         "HEARTLINK_V5_BUNDLE",
@@ -132,19 +138,29 @@ async def restrict_client_ip(request: Request, call_next):
     return response
 
 
-def check_configuration():
+def knowledge_snapshot():
+    if KNOWLEDGE_PROFILE == "v6":
+        from knowledge_runtime import active_snapshot
+
+        return active_snapshot(V5_BUNDLE)
+    return nullcontext((DEFAULT_MODULES, PERMISSION_PATH))
+
+
+def check_configuration(modules=None, permission_path=None):
+    modules = modules if modules is not None else DEFAULT_MODULES
+    permission_path = permission_path if permission_path is not None else PERMISSION_PATH
     for path in (
-        DEFAULT_MODULES,
+        modules,
         BGE_INPUT,
         BGE_INTERNAL_OUTPUT,
-        PERMISSION_PATH,
+        permission_path,
     ):
         if not Path(path).exists():
             raise RuntimeError("Required artifact not found")
 
     permissions = SourcePermissions(
-        PERMISSION_PATH,
-        DEFAULT_MODULES,
+        permission_path,
+        modules,
         BGE_INPUT,
     )
 
@@ -157,7 +173,8 @@ def check_configuration():
 @app.get("/health")
 def health():
     try:
-        check_configuration()
+        with knowledge_snapshot() as (modules, permission_path):
+            check_configuration(modules, permission_path)
     except Exception:
         logger.exception("Configuration check failed")
 
@@ -231,44 +248,48 @@ def generate_patient_education(payload: dict, request: Request):
         )
 
     try:
-        check_configuration()
+        with knowledge_snapshot() as (modules, permission_path):
+            check_configuration(modules, permission_path) if KNOWLEDGE_PROFILE == "v6" else check_configuration()
 
-        report = run_inputs(
-            patient,
-            prediction,
-            discharge,
-            modules=DEFAULT_MODULES,
-            chunks_path=BGE_INPUT,
-            index=BGE_INTERNAL_OUTPUT,
-            permission_path=PERMISSION_PATH,
-            device=DEVICE,
-            prepare_only=False,
-            enable_agent=ENABLE_AGENT,
-        )
+            report = run_inputs(
+                patient,
+                prediction,
+                discharge,
+                modules=modules,
+                chunks_path=BGE_INPUT,
+                index=BGE_INTERNAL_OUTPUT,
+                permission_path=permission_path,
+                device=DEVICE,
+                prepare_only=False,
+                enable_agent=ENABLE_AGENT,
+            )
 
-        response = build_education_response(
-            report,
-            subject_id=patient["subject_id"],
-            hadm_id=patient["hadm_id"],
-        )
+            response = build_education_response(
+                report,
+                subject_id=patient["subject_id"],
+                hadm_id=patient["hadm_id"],
+            )
+            if "knowledge_version" in report:
+                response["knowledge_version"] = report["knowledge_version"]
+                response["artifact_hashes"] = report["artifact_hashes"]
 
-        review = report.get("validation") or {}
-        if (_authorized_c(request, _revision_credentials())
-                and review.get("rule_validation", {}).get("status") == "checks_passed" and review.get("draft")):
-            _, edit_map = compose_education_guide_with_edit_map(response, review=review)
-            guide_id = request.headers.get("X-HeartLink-Guide-Id") or None
-            if guide_id is None or guide_id.strip():
-                try:
-                    response["revision_state"] = issue_revision_state(
-                        review["draft"], edit_map, **_revision_binding(
-                            (patient, prediction, discharge), report["artifact_hashes"], INITIAL_VERSION, guide_id),
-                        validation_snapshot=revision_validation_snapshot(review))
-                except ValueError:
-                    logger.warning("Reviewed guide could not be issued with revision state")
-                else:
-                    add_edit_fields(response, review["draft"], edit_map)
-                    return JSONResponse(content=response, headers=NO_STORE)
-        return JSONResponse(content=response)
+            review = report.get("validation") or {}
+            if (_authorized_c(request, _revision_credentials())
+                    and review.get("rule_validation", {}).get("status") == "checks_passed" and review.get("draft")):
+                _, edit_map = compose_education_guide_with_edit_map(response, review=review)
+                guide_id = request.headers.get("X-HeartLink-Guide-Id") or None
+                if guide_id is None or guide_id.strip():
+                    try:
+                        response["revision_state"] = issue_revision_state(
+                            review["draft"], edit_map, **_revision_binding(
+                                (patient, prediction, discharge), report["artifact_hashes"], INITIAL_VERSION, guide_id),
+                            validation_snapshot=revision_validation_snapshot(review))
+                    except ValueError:
+                        logger.warning("Reviewed guide could not be issued with revision state")
+                    else:
+                        add_edit_fields(response, review["draft"], edit_map)
+                        return JSONResponse(content=response, headers=NO_STORE)
+            return JSONResponse(content=response)
 
     except Exception as exc:
         logger.exception("Patient education generation failed")
@@ -323,58 +344,62 @@ def revise_patient_education(guide_id: str, payload: dict, request: Request):
         return fail(503, "education_generation_busy", "generation_lock", headers={"Retry-After": "30"})
     stage = "configuration"
     try:
-        with trace.measure(stage):
-            permissions = check_configuration()
-        version = payload["base_version"]
-        state = payload["revision_state"]
-        binding = _revision_binding(inputs, permissions.artifacts, version, guide_id)
-        initial_state_id = request.headers.get("X-HeartLink-Initial-State-Id")
-        stage = "signature_validation"
-        with trace.measure(stage):
-            try:
-                if initial_state_id is not None and version != INITIAL_VERSION:
-                    return fail(409, "invalid_initial_revision_binding", stage)
-                expected = binding if initial_state_id is None else dict(binding, guide_id=None)
-                baseline = verify_revision_state(state, **expected)
-                if initial_state_id is not None and baseline["state_id"] != initial_state_id:
-                    return fail(409, "initial_revision_state_id_mismatch", stage)
-            except ValueError as exc:
-                return fail(409, str(exc), stage)
-        stage = "target_validation"
-        with trace.measure(stage):
-            try:
-                resolve_target = _delete_origins if mode == "delete" else _target_origin
-                resolve_target(baseline["edit_map"], payload["target"])
-                if initial_state_id is not None:
-                    # C attests that it owns this initial state for this guide.
-                    state = issue_revision_state(baseline["draft"], baseline["edit_map"], **binding,
-                                                 validation_snapshot=baseline.get("validation_snapshot"))
-            except ValueError as exc:
-                return fail(409, str(exc), stage)
+        with knowledge_snapshot() as (modules, permission_path):
+            with trace.measure(stage):
+                permissions = check_configuration(modules, permission_path) if KNOWLEDGE_PROFILE == "v6" else check_configuration()
+            version = payload["base_version"]
+            state = payload["revision_state"]
+            binding = _revision_binding(inputs, permissions.artifacts, version, guide_id)
+            initial_state_id = request.headers.get("X-HeartLink-Initial-State-Id")
+            stage = "signature_validation"
+            with trace.measure(stage):
+                try:
+                    if initial_state_id is not None and version != INITIAL_VERSION:
+                        return fail(409, "invalid_initial_revision_binding", stage)
+                    expected = binding if initial_state_id is None else dict(binding, guide_id=None)
+                    baseline = verify_revision_state(state, **expected)
+                    if initial_state_id is not None and baseline["state_id"] != initial_state_id:
+                        return fail(409, "initial_revision_state_id_mismatch", stage)
+                except ValueError as exc:
+                    return fail(409, str(exc), stage)
+            stage = "target_validation"
+            with trace.measure(stage):
+                try:
+                    resolve_target = _delete_origins if mode == "delete" else _target_origin
+                    resolve_target(baseline["edit_map"], payload["target"])
+                    if initial_state_id is not None:
+                        # C attests that it owns this initial state for this guide.
+                        state = issue_revision_state(baseline["draft"], baseline["edit_map"], **binding,
+                                                     validation_snapshot=baseline.get("validation_snapshot"))
+                except ValueError as exc:
+                    return fail(409, str(exc), stage)
 
-        stage = "preparation_and_retrieval"
-        with trace.measure(stage):
-            prepared = prepare_education_inputs(*inputs, modules=DEFAULT_MODULES, chunks_path=BGE_INPUT,
-                                                index=BGE_INTERNAL_OUTPUT, permission_path=PERMISSION_PATH,
-                                                device=DEVICE)
-            fresh = prepared["permissions"]
-            if fresh.scope != permissions.scope or fresh.artifacts != permissions.artifacts:
-                return fail(409, "revision_artifact_or_scope_changed", stage)
-        stage = "revision_pipeline"
-        with trace.measure(stage):
-            llm = OllamaClient(model=MODEL) if mode == "ai" else None
-            result = apply_education_revision(
-                state, payload["target"], binding=binding, generator=ExperimentGenerator(prepared["builder"], None),
-                context=prepared["ready"], plan=prepared["plan"], withheld_modules=prepared["withheld"],
-                semantic_llm=llm, llm=llm, trace=trace, **edit,
-            )
-        if result["status"] != "accepted":
-            return fail(409, result["reason"], stage)
-        stage = "api_response"
-        with trace.measure(stage):
-            signed = result["revision_state"]["payload"]
-            add_edit_fields(result["guide_content"], signed["draft"], signed["edit_map"])
-            return JSONResponse(content={**result, "validation": result["guide_content"]["validation"]}, headers=NO_STORE)
+            stage = "preparation_and_retrieval"
+            with trace.measure(stage):
+                prepared = prepare_education_inputs(*inputs, modules=modules, chunks_path=BGE_INPUT,
+                                                    index=BGE_INTERNAL_OUTPUT, permission_path=permission_path,
+                                                    device=DEVICE)
+                fresh = prepared["permissions"]
+                if fresh.scope != permissions.scope or fresh.artifacts != permissions.artifacts:
+                    return fail(409, "revision_artifact_or_scope_changed", stage)
+            stage = "revision_pipeline"
+            with trace.measure(stage):
+                llm = OllamaClient(model=MODEL) if mode == "ai" else None
+                result = apply_education_revision(
+                    state, payload["target"], binding=binding, generator=ExperimentGenerator(prepared["builder"], None),
+                    context=prepared["ready"], plan=prepared["plan"], withheld_modules=prepared["withheld"],
+                    semantic_llm=llm, llm=llm, trace=trace, **edit,
+                )
+            if result["status"] != "accepted":
+                return fail(409, result["reason"], stage)
+            stage = "api_response"
+            with trace.measure(stage):
+                signed = result["revision_state"]["payload"]
+                if KNOWLEDGE_PROFILE == "v6":
+                    result["guide_content"]["knowledge_version"] = prepared["permissions"].knowledge_version
+                    result["guide_content"]["artifact_hashes"] = signed["artifact_hashes"]
+                add_edit_fields(result["guide_content"], signed["draft"], signed["edit_map"])
+                return JSONResponse(content={**result, "validation": result["guide_content"]["validation"]}, headers=NO_STORE)
     except Exception:
         return fail(500, "education_revision_failed", stage)
     finally:

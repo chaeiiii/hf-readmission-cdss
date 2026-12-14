@@ -93,6 +93,27 @@ class EducationApiRevisionTests(unittest.TestCase):
         self.assertIsNone(self.revise.call_args.kwargs["semantic_llm"])
         self.assertIsNone(self.revise.call_args.kwargs["llm"])
 
+    def test_v6_revision_pins_paths_and_rejects_previous_catalog(self):
+        from contextlib import nullcontext
+        from pathlib import Path
+
+        state = self.initial_state(guide_id="GUIDE")
+        modules, permission_path = Path("pinned/catalog.json"), Path("pinned/permissions.json")
+        current = self.prepare.return_value["permissions"]
+        current.knowledge_version = {"version": 1, "release_id": "fixture"}
+        with patch.object(api, "KNOWLEDGE_PROFILE", "v6"), \
+                patch.object(api, "knowledge_snapshot", side_effect=lambda: nullcontext((modules, permission_path))):
+            response = self.client.post(self.route, json=self.request_body(state), headers=self.auth)
+            self.assertEqual(response.status_code, 200, response.json())
+            self.assertEqual(response.json()["guide_content"]["knowledge_version"], current.knowledge_version)
+            self.assertEqual(self.prepare.call_args.kwargs["modules"], modules)
+            self.assertEqual(self.prepare.call_args.kwargs["permission_path"], permission_path)
+            self.prepare.reset_mock()
+            current.artifacts = dict(self.artifacts, catalog_sha256="c" * 64)
+            response = self.client.post(self.route, json=self.request_body(state), headers=self.auth)
+            self.assertEqual(response.status_code, 409)
+            self.prepare.assert_not_called()
+
     def test_delete_uses_existing_route_and_rejects_extra_body(self):
         state = self.initial_state(guide_id="GUIDE")
         invalid = ({"mode": "delete", "replacement_body": ""}, {"mode": "direct", "replacement_body": " "})
