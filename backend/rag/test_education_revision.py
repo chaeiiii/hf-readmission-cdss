@@ -779,6 +779,7 @@ class SourceBasedDirectRevisionTests(unittest.TestCase):
     sources = {
         "EDU_01a": ("KN_001", "심부전은 심장 기능과 관련된 상태입니다."),
         "EDU_03a": ("KN_015", "같은 조건에서 체중을 확인하세요."),
+        "EDU_04a": ("KN_022", "증상이 새로 나타나거나 악화되면 담당 의료진에게 연락하세요."),
         "EDU_05a": ("KN_039", "짜게 먹으면 몸에 수분이 쌓일 수 있습니다."),
         "EDU_09b": ("KN_023", "콩팥 상태를 고려해 식사 지침을 확인하세요."),
         "EDU_04b": ("KN_021", "가슴 통증이 지속되면 즉시 응급실로 가세요."),
@@ -816,10 +817,13 @@ class SourceBasedDirectRevisionTests(unittest.TestCase):
         fixture.llm.generate.assert_not_called()
         self.draft = self.review["draft"]
         self.assertEqual(self.review["rule_validation"]["status"], "checks_passed", self.review["rule_validation"])
+        categories = {}
+        for section in self.draft["sections"]:
+            category = categories.setdefault(section["module_id"][:6], {"sections": []})
+            category["sections"].append(section)
         self.response = {
             "validation": self.review, "confirmed_clinical_plan": {"followup_tests": [{"code": "bun", "scheduled_date": "2030-01-05"}]},
-            "education_categories": {section["module_id"][:6]: {"sections": [section]}
-                                     for section in self.draft["sections"]},
+            "education_categories": categories,
         }
         _, self.map = compose_education_guide_with_edit_map(self.response, review=self.review)
         encounter = {"subject_id": "SYN", "hadm_id": "ADM"}
@@ -882,6 +886,30 @@ class SourceBasedDirectRevisionTests(unittest.TestCase):
                 self.assertFalse(edited["patient_release_enabled"])
         self.writer.generate.assert_not_called()
         self.semantic.generate.assert_not_called()
+
+    def test_ai_rephrasing_blocks_added_contact_urgency_and_keeps_neutral_contact(self):
+        mid, kid = "EDU_04a", "KN_022"
+        before = deepcopy(self.state)
+        for urgency in ("즉시", "바로"):
+            with self.subTest(urgency=urgency):
+                self.writer.generate.reset_mock()
+                self.writer.generate.return_value = json.dumps({
+                    "body": f"새 증상이 생기거나 더 심해지면 {urgency} 담당 의료진에게 연락하세요."})
+                result = self.apply(mid, mode="ai", instruction="이해하기 쉽게 써 주세요.")
+                self.assertEqual(result["reason"], "revision_protected_education_content")
+                self.writer.generate.assert_called_once()
+                self.semantic.generate.assert_not_called()
+                self.assertNotIn("revision_state", result)
+                self.assertEqual(self.state, before)
+                self.assertIn("Do not add urgency words", self.writer.generate.call_args.args[0])
+        self.writer.generate.return_value = json.dumps({
+            "body": "새 증상이 생기거나 지금보다 더 심해지면 담당 의료진에게 연락하세요."})
+        self.semantic.generate.return_value = json.dumps({
+            "verdict": "supported", "supported_evidence_ids": [kid], "revision_quality": QUALITY_PASS,
+            "direct_source_preservation": {kid: "preserved"}})
+        result = self.apply(mid, mode="ai", instruction="이해하기 쉽게 써 주세요.")
+        self.assertEqual(result["status"], "accepted", result)
+        self.semantic.generate.assert_called_once()
 
     def test_ai_rephrasing_requires_source_preservation_as_well_as_support(self):
         mid, kid = "EDU_05a", "KN_039"

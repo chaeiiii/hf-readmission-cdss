@@ -337,10 +337,36 @@ class SharedObjectiveRevisionTests(unittest.TestCase):
         fixture.setUp()
         generator = fixture.configure_objectives()
         generator._hybrid = True
-        generator.catalog.modules["EDU_01a"]["parent_education_ids"] = ["EDU_01"]
-        generator.catalog.modules["EDU_03a"]["v4_knowledge_linkage"]["evidence_objectives"].pop()
+        owner, consumer = (generator.catalog.modules[mid] for mid in ("EDU_01a", "EDU_03a"))
+        owner["parent_education_ids"] = ["EDU_01"]
+        owner_objectives = owner["v4_knowledge_linkage"]["evidence_objectives"]
+        consumer_objectives = consumer["v4_knowledge_linkage"]["evidence_objectives"]
+        owner_objectives.append(consumer_objectives.pop())
+        consumer_objectives.append({"objective_id": "shared_supplement", "kind": "fixed_required", "candidates": [
+            {"knowledge_id": "KN_002", "lookup_mode": "rag_detail", "render_mode": "shared_ref",
+             "shared_from": "EDU_01a"}]})
+        supplement = "합성 기록 안내입니다."
+        generator.catalog.knowledge["KN_002"].update(intended_use_after_approval="rag_detail",
+            related_module_ids=["EDU_01a", "EDU_03a"], candidate_knowledge_summary_ko=supplement)
         context = fixture.context
-        review = EducationGuideReview(generator).review(generator.generate(context), context)
+        evidence = deepcopy(context["evidence"]["KN_001"])
+        evidence.update(knowledge_id="KN_002", method="rag", text=supplement, chunk_id="SYNTHETIC")
+        evidence["generation_constraints"].pop("source_support_scope")
+        context["evidence"]["KN_002"] = evidence
+        owner_section, consumer_section = context["sections"]
+        owner_section["evidence_keys"].append("KN_002")
+        consumer_section["objective_coverage"].pop()
+        for section, oid, render_mode in ((owner_section, "supplement", "inline"),
+                                          (consumer_section, "shared_supplement", "shared_ref")):
+            section["objective_coverage"].append(dict(objective_id=oid, status="satisfied", knowledge_id="KN_002",
+                evidence_key="KN_002", render_mode=render_mode, shared_from="EDU_01a"))
+        fixture.llm.generate.return_value = json.dumps({"sections": [
+            {"module_id": "EDU_01a.KN_002", "evidence_ids": ["KN_002"], "text": supplement}]})
+        supported_supplement = {"verdict": "supported", "supported_evidence_ids": ["KN_002"],
+                                "objective_mentions": {"supplement": supplement, "shared_supplement": supplement}}
+        initial_reviewer = Mock()
+        initial_reviewer.generate.return_value = json.dumps(supported_supplement)
+        review = EducationGuideReview(generator, semantic_llm=initial_reviewer).review(generator.generate(context), context)
         draft = review["draft"]
         _, edit_map = compose_education_guide_with_edit_map({
             "validation": review, "confirmed_clinical_plan": draft["confirmed_clinical_plan"],
@@ -364,13 +390,18 @@ class SharedObjectiveRevisionTests(unittest.TestCase):
         self.assertEqual(reusable(snapshot, draft, "changed fingerprint"), (False, "identity_or_context_changed"))
         state = issue_revision_state(draft, edit_map, **binding, validation_snapshot=snapshot)
 
-        def apply(state, body, *, shared=True):
+        def apply(state, body, *, shared=True, allow_baseline=False):
             def assess(prompt):
                 if "revision_quality as an" not in prompt:
+                    if allow_baseline:
+                        return json.dumps(supported_supplement)
                     return json.dumps({"verdict": "not_supported", "supported_evidence_ids": []})
                 mentions = {"role": body}
                 if shared:
                     mentions["shared"] = body
+                if prompt.startswith("Evaluate patient education support for each item independently."):
+                    return json.dumps({"evidence_assessments": {"KN_001": "supported", "KN_002": "not_supported"},
+                                       "objective_mentions": mentions, "revision_quality": helpers.QUALITY_PASS})
                 return json.dumps({"verdict": "supported", "supported_evidence_ids": ["KN_001"],
                                    "objective_mentions": mentions, "revision_quality": helpers.QUALITY_PASS})
 
@@ -380,9 +411,20 @@ class SharedObjectiveRevisionTests(unittest.TestCase):
                 mode="ai", instruction="Use simpler wording.", llm=writer, semantic_llm=reviewer, trace=trace)
 
         trace = RevisionDiagnostics()
+        with patch.dict("os.environ", {"HEARTLINK_REVISION_REUSE_ENABLED": "0"}):
+            withheld = apply(state, "교육 문장 예시입니다.", allow_baseline=True)
+        self.assertEqual(withheld["reason"], "revision_non_target_content_withheld", withheld)
+        self.assertNotIn("revision_state", withheld)
+        trace = RevisionDiagnostics()
         first = apply(state, "교육 문장 예시입니다.")
         self.assertEqual(first["status"], "accepted", (first, trace.failure_stage))
         state = first["revision_state"]
+        revised_draft = state["payload"]["draft"]
+        self.assertEqual(revised_draft["sections"][0]["components"][1], draft["sections"][0]["components"][1])
+        self.assertEqual(revised_draft["sections"][0]["evidence"], draft["sections"][0]["evidence"])
+        self.assertEqual(revised_draft["confirmed_clinical_plan"], draft["confirmed_clinical_plan"])
+        self.assertEqual(state["payload"]["validation_snapshot"]["semantic_validation"]["sections"][0]
+                         ["objective_mentions"]["shared_supplement"], supplement)
         binding["base_version"] = 2
         trace = RevisionDiagnostics()
         with patch.dict("os.environ", {"HEARTLINK_REVISION_REUSE_ENABLED": "0"}):
