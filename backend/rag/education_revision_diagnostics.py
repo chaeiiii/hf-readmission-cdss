@@ -28,6 +28,7 @@ revision_baseline_rules_or_evidence_failed revision_baseline_semantic_validation
 revision_rule_validation_failed revision_semantic_validation_failed revision_objective_inclusion_not_verified
 revision_source_preservation_not_verified revision_required_objective_regressed revision_objective_ledger_changed
 revision_target_removed revision_review_changed_draft revision_target_not_independently_displayed
+revision_delete_unverified revision_delete_evidence_changed revision_delete_required_objective
 revision_review_or_response_failed non_target_content_withheld
 unbound_medication_mention prohibited_instruction model_supplied_numeric_instruction model_supplied_medication_change
 confirmed_test_binding_mismatch unconfirmed_test_plan unconfirmed_appointment unconfirmed_diagnosis
@@ -103,7 +104,7 @@ class RevisionDiagnostics:
         version, target, edit = (payload.get(key) for key in ("base_version", "target", "edit"))
         if type(version) is int and 0 <= version < 10**12:
             self.metadata["base_version"] = version
-        if isinstance(edit, dict) and edit.get("mode") in ("ai", "direct"):
+        if isinstance(edit, dict) and edit.get("mode") in ("ai", "direct", "delete"):
             self.metadata["mode"] = edit["mode"]
         if isinstance(target, dict):
             category, block, idx = (target.get(key) for key in ("category_id", "block_id", "line_index"))

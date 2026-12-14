@@ -118,7 +118,14 @@ def reusable(snapshot, draft, key):
     stamp = meta.get("verified_at")
     if type(stamp) not in (int, float) or not 0 <= time() - stamp <= MAX_AGE_SECONDS:
         return False, "expired"
-    if meta.get("draft_sha256") != _digest(draft) or snapshot.get("pending_manual_components"):
+    if meta.get("draft_sha256") != _digest(draft):
+        return False, "draft_or_pending_manual"
+    return verified_coverage(snapshot, draft)
+
+
+def verified_coverage(snapshot, draft):
+    """Check signed review coverage after live rule and evidence validation."""
+    if snapshot.get("pending_manual_components"):
         return False, "draft_or_pending_manual"
     semantic = snapshot.get("semantic_validation", {})
     if semantic.get("status") not in {"assisted_support", "not_applicable"}:
@@ -171,3 +178,9 @@ def attach_metadata(review, key, prior=None):
         stamp = prior["verified_at"] if prior else time()
         review["reuse_metadata"] = {"fingerprint": key, "verified_at": stamp,
                                     "draft_sha256": _digest(review["draft"])}
+
+
+def retain_metadata_after_deletion(review, snapshot, baseline):
+    prior = snapshot.get("reuse_metadata", {})
+    if prior.get("draft_sha256") == _digest(baseline) and type(prior.get("verified_at")) in (int, float):
+        attach_metadata(review, prior.get("fingerprint"), prior)

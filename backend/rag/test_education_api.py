@@ -93,6 +93,20 @@ class EducationApiRevisionTests(unittest.TestCase):
         self.assertIsNone(self.revise.call_args.kwargs["semantic_llm"])
         self.assertIsNone(self.revise.call_args.kwargs["llm"])
 
+    def test_delete_uses_existing_route_and_rejects_extra_body(self):
+        state = self.initial_state(guide_id="GUIDE")
+        invalid = ({"mode": "delete", "replacement_body": ""}, {"mode": "direct", "replacement_body": " "})
+        for edit in invalid:
+            with self.subTest(edit=edit):
+                response = self.client.post(self.route, json=self.request_body(state, edit=edit), headers=self.auth)
+                self.assertEqual(response.status_code, 422)
+        self.revise.assert_not_called()
+        response = self.client.post(self.route, json=self.request_body(state, edit={"mode": "delete"}), headers=self.auth)
+        self.assertEqual(response.status_code, 200, response.json())
+        self.assertEqual(response.json()["version"], 2)
+        self.assertEqual(self.revise.call_args.kwargs["mode"], "delete")
+        self.llm.assert_not_called()
+
     def test_editor_fields_return_confirmed_labels_and_body_only_for_editable_lines(self):
         plan = {
             "discharge_medications": [{"name": "example-med", "display_name": "Confirmed medication",
@@ -110,6 +124,7 @@ class EducationApiRevisionTests(unittest.TestCase):
         )
         self.draft["sections"].clear()
         self.review["semantic_validation"]["sections"].clear()
+        self.review["semantic_validation"]["status"] = "assisted_support"
         self.report["education_categories"].clear()
         for category_id, mid, kid, method, label, text_body, bindings in cases:
             display = f"{label} \u2014 {text_body}" if bindings.get("confirmed_medications") else text_body
@@ -147,6 +162,7 @@ class EducationApiRevisionTests(unittest.TestCase):
             else:
                 locked = lines[rendered]
             self.assertNotIn("edit_fields", locked)
+            self.assertEqual("delete_target" in locked, rendered == "General education.")
         state = result["revision_state"]
         binding = api._revision_binding(self.inputs, self.artifacts, 1, None)
         verified = verify_revision_state(state, **binding)

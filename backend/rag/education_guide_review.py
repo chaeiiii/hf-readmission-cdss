@@ -8,7 +8,8 @@ from types import SimpleNamespace
 
 if __package__:
     from .education_guide_generator import (
-        DIRECT_REVISION_ORIGINS, PROHIBITED_INSTRUCTION, _Blocked, _test_binding_matches, _unique_json_object,
+        DIRECT_REVISION_ORIGINS, PROHIBITED_INSTRUCTION, _Blocked, _protected_education_content,
+        _test_binding_matches, _unique_json_object,
     )
     from .education_planner import SHAP_TEST_CODES, _risk_policy, _shap_concept
     from .education_revision_diagnostics import measure
@@ -19,7 +20,8 @@ if __package__:
     from .patient_guide_validator import validate_patient_guide
 else:
     from education_guide_generator import (
-        DIRECT_REVISION_ORIGINS, PROHIBITED_INSTRUCTION, _Blocked, _test_binding_matches, _unique_json_object,
+        DIRECT_REVISION_ORIGINS, PROHIBITED_INSTRUCTION, _Blocked, _protected_education_content,
+        _test_binding_matches, _unique_json_object,
     )
     from education_planner import SHAP_TEST_CODES, _risk_policy, _shap_concept
     from education_revision_diagnostics import measure
@@ -155,6 +157,7 @@ class EducationGuideReview:
         # Set only by the server revision pipeline after verifying the signed state.
         self.revision_request = None
         self.semantic_reuse = {}
+        self.revision_deletions = set()
 
     def generate(self, context, *, prediction=None):
         return self.review(self.generator.generate(context), context, prediction=prediction)
@@ -902,6 +905,8 @@ class EducationGuideReview:
                 raise _Blocked("untrusted_direct_revision_origin")
             blueprints, omitted = (self.generator._hybrid_sections(prepared, clinical, context, report)
                                    if hybrid else (None, None))
+            if self.revision_deletions:
+                self._apply_revision_deletions(blueprints, report)
             args = (draft, prepared, clinical, global_constraints, facts)
             with measure(self.revision_trace, "rule_validation"):
                 issues, views = self._inspect(*args, blueprints, omitted) if hybrid else self._inspect(*args)
@@ -953,3 +958,21 @@ class EducationGuideReview:
             result["status"] = "draft_requires_clinician_review"
         result["draft"] = deepcopy(draft)
         return result
+
+    def _apply_revision_deletions(self, blueprints, report):
+        """Project only server-authorized omissions onto the live evidence plan."""
+        entries = {(mid, entry["record"]["knowledge_id"]): entry
+                   for mid, rows in (blueprints or {}).items() for entry in rows}
+        if not self.revision_deletions <= entries.keys():
+            raise _Blocked("revision_delete_evidence_changed")
+        required = {(row.get("rendered_in"), row.get("knowledge_id")) for row in report
+                    if row["kind"] != "optional" and row["evidence_status"] == "satisfied"}
+        for mid, kid in self.revision_deletions:
+            entry = entries[mid, kid]
+            if entry["required"] or (mid, kid) in required:
+                raise _Blocked("revision_delete_required_objective")
+            if _protected_education_content(mid, entry["record"]["text"]):
+                raise _Blocked("revision_protected_education_content")
+        for mid, rows in blueprints.items():
+            blueprints[mid] = [entry for entry in rows
+                               if (mid, entry["record"]["knowledge_id"]) not in self.revision_deletions]

@@ -111,6 +111,14 @@ def compose_education_guide_with_edit_map(response: dict, *, review=None, prior_
 def add_edit_fields(response, draft, edit_map):
     """Add C's editor fields without changing the signed draft or map."""
     guide = response.get("composed_guide") or {}
+    required = {(row.get("rendered_in"), row.get("knowledge_id"))
+                for row in draft.get("objective_validation", [])
+                if row["kind"] != "optional" and row["evidence_status"] == "satisfied"}
+    semantic = (response.get("validation") or {}).get("semantic_validation", {})
+    deletable = {(row["category_id"], row["block_id"], row["line_index"])
+                 for row in edit_map["lines"] if semantic.get("status") == "assisted_support" and row["origins"] and all(
+                     origin["kind"] == "education" and origin.get("locked_reason") is None
+                     and (origin["module_id"], origin["knowledge_id"]) not in required for origin in row["origins"])}
     editable = {(row["category_id"], row["block_id"], row["line_index"]): row["origins"][0]
                 for row in edit_map["lines"] if row["editable"] is True and len(row["origins"]) == 1
                 and row["origins"][0]["kind"] == "education" and row["origins"][0]["locked_reason"] is None}
@@ -122,7 +130,10 @@ def add_edit_fields(response, draft, edit_map):
     for category in guide.get("categories", []):
         for block in category["blocks"]:
             for index, line in enumerate(block["lines"]):
-                origin = editable.get((category["category_id"], block["block_id"], index))
+                coordinates = (category["category_id"], block["block_id"], index)
+                if coordinates in deletable:
+                    line["delete_target"] = dict(zip(("category_id", "block_id", "line_index"), coordinates))
+                origin = editable.get(coordinates)
                 if origin is None:
                     continue
                 mid, kid, component_index = origin["module_id"], origin["knowledge_id"], origin["component_index"]
@@ -184,7 +195,8 @@ def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=N
             for origin in row["origins"]:
                 if origin.get("kind") == "education":
                     key = (origin["module_id"], origin["knowledge_id"])
-                    prior_visibility[key] = row["editable"], row["reason"]
+                    reason = origin["locked_reason"] if row["reason"] == "multiple_origins" else row["reason"]
+                    prior_visibility[key] = reason is None, reason
     previous_categories = (response.get("composed_guide") or {}).get("categories", [])
     synthetic = response.get("synthetic_test_only") is True or any(
         row.get("category_id") == "EDU_01" and row.get("title", "").endswith(f"({_SYNTHETIC_LABEL})")

@@ -26,7 +26,7 @@ from backend.rag.s5_prediction_adapter import adapt_s5_payload
 from backend.rag.education_input_adapter import adapt_education_input
 from backend.rag.education_response import build_education_response
 from backend.rag.education_guide_composition import add_edit_fields, compose_education_guide_with_edit_map
-from backend.rag.education_revision import _target_origin, apply_education_revision
+from backend.rag.education_revision import _delete_origins, _target_origin, apply_education_revision
 from backend.rag.education_revision_state import (
     SECRET_ENV, issue_revision_state, revision_validation_snapshot, verify_revision_state,
 )
@@ -309,7 +309,10 @@ def revise_patient_education(guide_id: str, payload: dict, request: Request):
         edit = payload["edit"]
         mode = edit.get("mode") if isinstance(edit, dict) else None
         field = {"direct": "replacement_body", "ai": "instruction"}.get(mode) if isinstance(mode, str) else None
-        if field is None or edit.keys() != {"mode", field} or not isinstance(edit[field], str) or not edit[field].strip():
+        valid_edit = (edit.keys() == {"mode"} if mode == "delete" else
+                      field is not None and edit.keys() == {"mode", field}
+                      and isinstance(edit[field], str) and bool(edit[field].strip()))
+        if not valid_edit:
             return fail(422, "invalid_revision_edit", "input_validation")
         try:
             inputs = adapt_education_input(adapt_s5_payload(payload["generation_request"]))
@@ -340,7 +343,8 @@ def revise_patient_education(guide_id: str, payload: dict, request: Request):
         stage = "target_validation"
         with trace.measure(stage):
             try:
-                _target_origin(baseline["edit_map"], payload["target"])
+                resolve_target = _delete_origins if mode == "delete" else _target_origin
+                resolve_target(baseline["edit_map"], payload["target"])
                 if initial_state_id is not None:
                     # C attests that it owns this initial state for this guide.
                     state = issue_revision_state(baseline["draft"], baseline["edit_map"], **binding,
