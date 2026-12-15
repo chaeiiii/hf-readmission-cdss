@@ -969,13 +969,12 @@ class EducationGuideReview:
                    for mid, rows in (blueprints or {}).items() for entry in rows}
         if not self.revision_deletions <= entries.keys():
             raise _Blocked("revision_delete_evidence_changed")
-        required = {(row.get("rendered_in"), row.get("knowledge_id")) for row in report
-                    if row["kind"] != "optional" and row["evidence_status"] == "satisfied"}
+        bound_tests = {(row.get("rendered_in"), row.get("knowledge_id")) for row in report
+                       if row.get("confirmed_test_codes")}
         for mid, kid in self.revision_deletions:
             entry = entries[mid, kid]
-            if entry["required"] or (mid, kid) in required:
-                raise _Blocked("revision_delete_required_objective")
-            if _protected_education_content(mid, entry["record"]["text"]):
+            if (entry["tests"] or (mid, kid) in bound_tests
+                    or _protected_education_content(mid, entry["record"]["text"])):
                 raise _Blocked("revision_protected_education_content")
         for mid, rows in blueprints.items():
             blueprints[mid] = [entry for entry in rows

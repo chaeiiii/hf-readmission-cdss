@@ -11,7 +11,7 @@ if __package__:
         DIRECT_REVISION_ORIGINS, _protected_education_content, _prompt_medication_pattern,
         _redact_prompt_rule, _unique_json_object,
     )
-    from .education_guide_composition import compose_education_guide_with_edit_map
+    from .education_guide_composition import compose_education_guide_with_edit_map, deletable_education_origin
     from .education_guide_review import EducationGuideReview, _same_json, _sentences, _text_key
     from .education_response import build_education_response
     from .education_revision_diagnostics import RevisionModelMetrics, measure
@@ -24,7 +24,7 @@ else:
         DIRECT_REVISION_ORIGINS, _protected_education_content, _prompt_medication_pattern,
         _redact_prompt_rule, _unique_json_object,
     )
-    from education_guide_composition import compose_education_guide_with_edit_map
+    from education_guide_composition import compose_education_guide_with_edit_map, deletable_education_origin
     from education_guide_review import EducationGuideReview, _same_json, _sentences, _text_key
     from education_response import build_education_response
     from education_revision_diagnostics import RevisionModelMetrics, measure
@@ -115,8 +115,7 @@ def _target_origin(edit_map, target):
 
 def _delete_origins(edit_map, target):
     origins = _target_line(edit_map, target).get("origins", [])
-    if not origins or any(origin["kind"] != "education" or origin.get("locked_reason") is not None
-                          or origin.get("method") not in {"direct", "rag"} for origin in origins):
+    if not origins or not all(deletable_education_origin(origin) for origin in origins):
         raise ValueError("revision_target_locked")
     return origins
 
@@ -312,8 +311,8 @@ def _signed_direct_origins(draft):
             if part["method"] == "direct" and "body_origin" in part}
 
 
-def _delete_candidate(draft, origins, snapshot):
-    if draft.get("composition", {}).get("mode") != "hybrid" or not verified_coverage(snapshot, draft)[0]:
+def _delete_candidate(draft, origins):
+    if draft.get("composition", {}).get("mode") != "hybrid":
         raise ValueError("revision_delete_unverified")
     sections = {section["module_id"]: section for section in draft["sections"]}
     removed = set()
@@ -344,12 +343,15 @@ def _delete_candidate(draft, origins, snapshot):
 
 def _apply_delete_validation(review, snapshot, baseline, removed, reviewer):
     draft = review["draft"]
-    semantic = deepcopy(snapshot["semantic_validation"])
+    semantic = deepcopy(snapshot.get("semantic_validation", review["semantic_validation"]))
     remaining = {section["module_id"]: set(section["evidence_ids"]) for section in draft["sections"]}
     ledger = draft["objective_validation"]
     removed_objectives = {row["objective_id"] for row in ledger
                           if (row.get("rendered_in"), row.get("knowledge_id")) in removed}
-    semantic["sections"] = [check for check in semantic["sections"] if check["module_id"] in remaining]
+    semantic["sections"] = [check for check in semantic.get("sections", []) if check["module_id"] in remaining]
+    prior_pending = snapshot.get("pending_manual_components", [])
+    pending = [row for row in prior_pending if (row["module_id"], row["knowledge_id"]) not in removed]
+    cleared_modules = {row["module_id"] for row in prior_pending} - {row["module_id"] for row in pending}
     for check in semantic["sections"]:
         keep = remaining[check["module_id"]]
         for field in ("rag_assessments", "verified_direct", "revised_direct_assessments"):
@@ -361,10 +363,23 @@ def _apply_delete_validation(review, snapshot, baseline, removed, reviewer):
         if "objective_mentions" in check:
             check["objective_mentions"] = {oid: quote for oid, quote in check["objective_mentions"].items()
                                            if oid not in removed_objectives}
-    review.update(semantic_validation=semantic, validation_scope="rules_signed_objectives",
-                  objective_validation=reviewer._objective_findings(ledger, draft, semantic, True),
+        if "invalid_objective_ids" in check:
+            check["invalid_objective_ids"] = [oid for oid in check["invalid_objective_ids"] if oid not in removed_objectives]
+        if check["module_id"] in cleared_modules and keep <= set(check.get("supported_evidence_ids", [])):
+            check["verdict"] = "supported"
+    if prior_pending and not pending and len(semantic["sections"]) == len(remaining):
+        if all(check["verdict"] == "supported" for check in semantic["sections"]):
+            semantic["status"] = "assisted_support" if remaining else "not_applicable"
+    prior = {row["objective_id"]: row for row in snapshot.get("objective_validation", [])}
+    findings = reviewer._objective_findings(ledger, draft, semantic, True)
+    review.update(semantic_validation=semantic, validation_scope="rules_only",
+                  objective_validation=[
+                      row if row["objective_id"] in removed_objectives else deepcopy(prior.get(row["objective_id"], row))
+                      for row in findings],
                   priority_education=[row for row in snapshot.get("priority_education", [])
                                       if row.get("knowledge_id") in remaining.get(row["module_id"], set())])
+    if pending:
+        review["pending_manual_components"] = deepcopy(pending)
     retain_metadata_for_unchanged(review, snapshot, baseline)
 
 
@@ -560,6 +575,7 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
             for row in snapshot["pending_manual_components"]:
                 reviewer.semantic_refresh.setdefault(row["module_id"], set()).add(row["knowledge_id"])
             baseline = review_at("baseline_reviewer", baseline_draft, baseline_origins)
+            baseline["deleted_components"] = snapshot.get("deleted_components", [])
             if not verified_coverage(baseline, baseline_draft)[0]:
                 return rejected("revision_baseline_semantic_validation_failed", "baseline_semantic")
         elif use_reuse:
@@ -586,7 +602,7 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
     try:
         with measure(trace, "candidate_build"):
             if deleting:
-                candidate, removed = _delete_candidate(baseline_draft, delete_origins, snapshot)
+                candidate, removed = _delete_candidate(baseline_draft, delete_origins)
                 reviewer.revision_deletions.update(removed)
             else:
                 candidate = _build_candidate(baseline_draft, origin, generator, context, mode=mode,
@@ -622,8 +638,7 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
                 if not _rule_passed(review):
                     if deleting:
                         code = next((row["code"] for row in review["rule_validation"]["issues"]
-                                     if row["code"] in {"revision_delete_required_objective",
-                                                        "revision_protected_education_content"}), None)
+                                     if row["code"] == "revision_protected_education_content"), None)
                         if code:
                             return rejected(code, "candidate_rules")
                     return rejected("revision_rule_validation_failed", "candidate_rules")
@@ -633,8 +648,6 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
                     return rejected("revision_review_changed_draft", stage)
                 if deleting:
                     _apply_delete_validation(review, snapshot, baseline_draft, removed, reviewer)
-                    if not verified_coverage(review, candidate)[0]:
-                        return rejected("revision_delete_unverified", "candidate_objectives")
                 else:
                     _apply_manual_validation(review, snapshot, origin)
                     retain_metadata_for_unchanged(review, snapshot, baseline_draft)
@@ -679,7 +692,12 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
             response = build_education_response(report, subject_id=payload["subject_id"], hadm_id=payload["hadm_id"])
             response["composed_guide"], edit_map = compose_education_guide_with_edit_map(
                 response, review=review, prior_edit_map=payload["edit_map"] if manual else None)
-            if not deleting and not any(row["editable"] and row["origins"] == [origin] for row in edit_map["lines"]):
+            if deleting:
+                if not any(block["kind"] != "plan_status" and (block["lines"] or block["clinical_refs"])
+                           for category in response["composed_guide"]["categories"] for block in category["blocks"]):
+                    return rejected("revision_delete_empty_guide", stage)
+                response["validation"]["semantic_validation"]["status"] = "not_run"
+            elif not any(row["editable"] and row["origins"] == [origin] for row in edit_map["lines"]):
                 return rejected("revision_target_not_independently_displayed", stage)
             version = payload["base_version"] + 1
             state = issue_revision_state(review["draft"], edit_map, **dict(binding, base_version=version),

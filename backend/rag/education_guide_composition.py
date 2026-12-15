@@ -1,6 +1,5 @@
 """Deterministic presentation of reviewed education and confirmed discharge instructions."""
 
-
 _TITLES = ("심부전 이해", "약물 복용", "체중 관리", "증상 관찰과 연락", "식사", "수분",
            "신체활동", "외래와 추적 검사", "신장 관리", "전해질 관리", "퇴원 후 관리")
 _PLAN_REF = "/confirmed_clinical_plan"
@@ -108,21 +107,27 @@ def compose_education_guide_with_edit_map(response: dict, *, review=None, prior_
     return guide, {"lines": lines, "shared_blocks": shared_blocks}
 
 
+def deletable_education_origin(origin):
+    return (origin.get("kind") == "education" and origin.get("method") in {"direct", "rag"}
+            and origin.get("locked_reason") in {None, "direct_revision_not_verified", "rag_support_not_verified",
+                                                "unverified_component", "display_text_differs_from_source"})
+
+
 def add_edit_fields(response, draft, edit_map):
     """Add C's editor fields without changing the signed draft or map."""
     guide = response.get("composed_guide") or {}
-    required = {(row.get("rendered_in"), row.get("knowledge_id"))
-                for row in draft.get("objective_validation", [])
-                if row["kind"] != "optional" and row["evidence_status"] == "satisfied"}
-    semantic = (response.get("validation") or {}).get("semantic_validation", {})
+    protected_tests = {(row.get("rendered_in"), row.get("knowledge_id"))
+                       for row in draft.get("objective_validation", []) if row.get("confirmed_test_codes")}
+    sections = {section["module_id"]: section.get("components", []) for section in draft.get("sections", [])}
+    protected_tests.update((mid, part["knowledge_id"]) for mid, parts in sections.items() for part in parts
+                           if part.get("confirmed_tests"))
     deletable = {(row["category_id"], row["block_id"], row["line_index"])
-                 for row in edit_map["lines"] if semantic.get("status") == "assisted_support" and row["origins"] and all(
-                     origin["kind"] == "education" and origin.get("locked_reason") is None
-                     and (origin["module_id"], origin["knowledge_id"]) not in required for origin in row["origins"])}
+                 for row in edit_map["lines"] if row["origins"] and all(
+                     deletable_education_origin(origin)
+                     and (origin["module_id"], origin["knowledge_id"]) not in protected_tests for origin in row["origins"])}
     editable = {(row["category_id"], row["block_id"], row["line_index"]): row["origins"][0]
                 for row in edit_map["lines"] if row["editable"] is True and len(row["origins"]) == 1
                 and row["origins"][0]["kind"] == "education" and row["origins"][0]["locked_reason"] is None}
-    sections = {section["module_id"]: section.get("components", []) for section in draft.get("sections", [])}
     plan = draft.get("confirmed_clinical_plan") or {}
     medication_labels = {_key(row["name"]): (row.get("display_name") or row["name"])
                          for row in plan.get("discharge_medications") or [] if _key(row.get("name"))}

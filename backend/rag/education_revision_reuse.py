@@ -163,6 +163,7 @@ def verified_coverage(snapshot, draft, *, allow_pending=False):
     if (len(objectives) != len(draft_objectives) or len(draft_rows) != len(draft_objectives)
             or {r["objective_id"] for r in objectives} != draft_objectives.keys()):
         return False, "objective_coverage_changed"
+    deleted = {(row["module_id"], row["knowledge_id"]) for row in snapshot.get("deleted_components", [])}
     for row in objectives:
         source = draft_objectives[row["objective_id"]]
         if any(row.get(field) != source.get(field) for field in (
@@ -174,6 +175,8 @@ def verified_coverage(snapshot, draft, *, allow_pending=False):
         allowed = {"supported_inclusion", "not_applicable"}
         if row["kind"] == "optional":
             allowed |= {"optional_content_omitted", "optional_content_omitted_context_budget"}
+        if (row.get("rendered_in"), row.get("knowledge_id")) in deleted:
+            allowed.add("required_content_missing")
         if row.get("outcome") not in allowed:
             return False, "objectives_incomplete"
     return True, "pending_manual" if pending else "eligible"
