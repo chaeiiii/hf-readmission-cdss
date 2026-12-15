@@ -85,10 +85,11 @@ def compose_education_guide(response: dict) -> dict:
     return _compose(response)
 
 
-def compose_education_guide_with_edit_map(response: dict, *, review=None, prior_edit_map=None) -> tuple[dict, dict]:
+def compose_education_guide_with_edit_map(response: dict, *, review=None, prior_edit_map=None,
+                                          preserve_block_ids=False) -> tuple[dict, dict]:
     """Compose the guide and map. Direct editability requires the trusted Reviewer result."""
     line_origins = {}
-    guide = _compose(response, line_origins, _verified_direct_bodies(review), prior_edit_map)
+    guide = _compose(response, line_origins, _verified_direct_bodies(review), prior_edit_map, preserve_block_ids)
     lines, shared_blocks = [], []
     block_categories = {block["block_id"]: category["category_id"]
                         for category in guide["categories"] for block in category["blocks"]}
@@ -110,7 +111,8 @@ def compose_education_guide_with_edit_map(response: dict, *, review=None, prior_
 def deletable_education_origin(origin):
     return (origin.get("kind") == "education" and origin.get("method") in {"direct", "rag"}
             and origin.get("locked_reason") in {None, "direct_revision_not_verified", "rag_support_not_verified",
-                                                "unverified_component", "display_text_differs_from_source"})
+                                                "unverified_component", "display_text_differs_from_source",
+                                                "protected_education_content"})
 
 
 def add_edit_fields(response, draft, edit_map):
@@ -126,8 +128,8 @@ def add_edit_fields(response, draft, edit_map):
                      deletable_education_origin(origin)
                      and (origin["module_id"], origin["knowledge_id"]) not in protected_tests for origin in row["origins"])}
     editable = {(row["category_id"], row["block_id"], row["line_index"]): row["origins"][0]
-                for row in edit_map["lines"] if row["editable"] is True and len(row["origins"]) == 1
-                and row["origins"][0]["kind"] == "education" and row["origins"][0]["locked_reason"] is None}
+                for row in edit_map["lines"] if (row["editable"] or row["reason"] == "protected_education_content")
+                and len(row["origins"]) == 1 and row["origins"][0]["kind"] == "education"}
     plan = draft.get("confirmed_clinical_plan") or {}
     medication_labels = {_key(row["name"]): (row.get("display_name") or row["name"])
                          for row in plan.get("discharge_medications") or [] if _key(row.get("name"))}
@@ -192,16 +194,19 @@ def _verified_direct_bodies(review):
     return bodies
 
 
-def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=None):
+def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=None, preserve_block_ids=False):
     # Rules-only revisions reuse the signed display and edit boundary of the baseline.
     prior_visibility = {}
+    previous_blocks = {}
     if prior_edit_map is not None:
         for row in prior_edit_map["lines"]:
             for origin in row["origins"]:
                 if origin.get("kind") == "education":
                     key = (origin["module_id"], origin["knowledge_id"])
                     reason = origin["locked_reason"] if row["reason"] == "multiple_origins" else row["reason"]
-                    prior_visibility[key] = reason is None, reason
+                    if not preserve_block_ids:
+                        prior_visibility[key] = reason is None, reason
+                    previous_blocks[(row["category_id"], *key)] = row["block_id"]
     previous_categories = (response.get("composed_guide") or {}).get("categories", [])
     synthetic = response.get("synthetic_test_only") is True or any(
         row.get("category_id") == "EDU_01" and row.get("title", "").endswith(f"({_SYNTHETIC_LABEL})")
@@ -250,7 +255,7 @@ def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=N
                     kid = part.get("knowledge_id")
                     ids = [kid] if kid is not None else section.get("evidence_ids", [])
                     check = semantic.get(mid, {})
-                    if prior_edit_map is not None:
+                    if prior_edit_map is not None and not preserve_block_ids:
                         if (mid, kid) not in prior_visibility:
                             continue
                     elif kid is None:
@@ -270,7 +275,7 @@ def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=N
                             reason = "unidentified_component"
                         elif _protected_education_content(mid, part["text"]):
                             reason = "protected_education_content"
-                        elif prior_edit_map is not None:
+                        elif prior_edit_map is not None and not preserve_block_ids:
                             editable, locked_reason = prior_visibility[mid, kid]
                             reason = None if editable else locked_reason or "unverified_component"
                         elif method == "direct":
@@ -294,6 +299,8 @@ def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=N
 
     displayed_ids = {(category_id, kid, text)
                      for category_id, _, kid, _, _, (_, _, text, _) in education_lines}
+    reserved = set(previous_blocks.values())
+    allocated = set()
     for category_id, index, kid, meds, lab_codes, (mid, ids, text, origin) in education_lines:
         heading = None
         group_text = " ".join(text.split())
@@ -315,7 +322,16 @@ def _compose(response, line_origins=None, verified_direct=None, prior_edit_map=N
             text = group_text = _BARRIER_ACTION
         group = (category_id, meds, lab_codes, heading, group_text)
         if group not in generic:
-            generic[group] = block(category_id, f"{mid}.{index}", "education", heading)
+            previous = previous_blocks.get((category_id, mid, kid))
+            key = f"{mid}.{index}"
+            if previous and previous not in allocated:
+                key = previous.removeprefix(f"{category_id}.")
+            else:
+                while f"{category_id}.{key}" in reserved | allocated:
+                    index += 1
+                    key = f"{mid}.{index}"
+            generic[group] = block(category_id, key, "education", heading)
+            allocated.add(generic[group]["block_id"])
         add_line(generic[group], text, module_id=mid, evidence_ids=ids, origin=origin)
 
     medication_blocks = {}

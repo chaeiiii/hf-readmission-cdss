@@ -34,7 +34,7 @@ else:
     from experiments.patient_education_retrieval.run_demo001_education_experiment import organize_categories
 
 
-_CHANGE = r"시작|추가|중단|재개|변경|조절|늘리|늘려|줄이|줄여|바꾸|바꿔|끊|멈추|멈춰|건너뛰"
+_CHANGE = r"시작|추가|중단|재개|변경|조절|늘리|늘려|줄이|줄여|바꾸|바꿔|끊|멈추|멈춰|건너뛰|빼|쉬|미루|미뤄|취소|거르|걸러"
 _USE = r"복용|투약|투여|복약"
 _DOSE = r"복용량|투여량|약\s*용량|용량|(?:복용|투약|투여)\s*(?:횟수|빈도|간격|시간|일정)"
 _DOSE_MODIFIER = r"(?:평소보다|기존보다|처방보다|임의로|스스로|갑자기|지금|다시|새로|절반(?:으로)?|[한두세네]\s*(?:번|배)(?:으로|로|씩)?|더|덜)"
@@ -58,6 +58,11 @@ _CLINICIAN_COUNSEL = re.compile(
     r"(?:과|와|에게|에)?\s*(?:먼저\s*)?(?:상의|상담|문의|확인)(?:하세요|하십시오|해\s*주세요)"
 )
 _AMBIGUOUS_USE = re.compile(r"\s*(?:하?는\s*(?:게|것)|할\s*수|해도|하시면|하시거나|하도록|할까요)")
+_CARE_CONTEXT = re.compile(r"복용|복약|투약|투여|처방|약(?:물|을|은|이|도|\s)|검사|진료|외래|치료|병원")
+_CARE_INTERRUPTION = re.compile(
+    rf"(?P<action>{_CHANGE}|받지|먹지|드시지|가지|안\s*(?:가|먹|받)|생략|그만)"
+    r"(?:\s*(?:해|하|으)?\s*(?:세요|십시오|도|면|시|십시오)|\s*(?:말|않|필요|돼|됩|괜찮)|\b)"
+)
 
 
 def _check_manual_medication_actions(original, replacement, module_id):
@@ -69,7 +74,8 @@ def _check_manual_medication_actions(original, replacement, module_id):
             continue
         for match in _MEDICATION_ACTION.finditer(sentence):
             if match.lastgroup == "bare" and (
-                    not module_id.startswith("EDU_02") or _NON_MEDICATION_ACTIVITY.search(sentence[:match.start()])):
+                    (not module_id.startswith("EDU_02") and not _CARE_CONTEXT.search(sentence))
+                    or _NON_MEDICATION_ACTIVITY.search(sentence[:match.start()])):
                 continue
             tail = sentence[match.end():]
             if _NEGATIVE_ACTION.match(tail) or _CLINICIAN_COUNSEL.match(tail):
@@ -77,6 +83,16 @@ def _check_manual_medication_actions(original, replacement, module_id):
             if _ACTION_DIRECTION.match(tail):
                 raise ValueError("manual_medication_instruction_blocked")
             if match.lastgroup != "use" or _AMBIGUOUS_USE.match(tail):
+                unresolved = True
+        if _CARE_CONTEXT.search(sentence):
+            for action in _CARE_INTERRUPTION.finditer(sentence):
+                start, end = action.span("action")
+                tail = sentence[end:]
+                if (_NON_MEDICATION_ACTIVITY.search(sentence[:start]) or _NEGATIVE_ACTION.match(tail)
+                        or _CLINICIAN_COUNSEL.match(tail)):
+                    continue
+                if _ACTION_DIRECTION.match(tail):
+                    raise ValueError("manual_medication_instruction_blocked")
                 unresolved = True
     if unresolved:
         raise ValueError("manual_medication_instruction_needs_review")
@@ -104,9 +120,13 @@ def _target_line(edit_map, target):
     return line
 
 
-def _target_origin(edit_map, target):
+def _target_origin(edit_map, target, *, manual=False):
     line = _target_line(edit_map, target)
     origins = line.get("origins", [])
+    if (manual and len(origins) == 1 and origins[0].get("kind") == "education"
+            and origins[0].get("method") in {"direct", "rag"}
+            and origins[0].get("locked_reason") == "protected_education_content"):
+        return origins[0]
     if (line.get("editable") is not True or len(origins) != 1 or origins[0].get("kind") != "education"
             or origins[0].get("method") not in ("direct", "rag") or origins[0].get("locked_reason") is not None):
         raise ValueError("revision_target_locked")
@@ -199,13 +219,13 @@ def build_revision_candidate(revision_state, target, *, binding, generator, cont
     new clinician-review version. This function never builds a display response.
     """
     payload = verify_revision_state(revision_state, **binding)
-    origin = _target_origin(payload["edit_map"], target)
+    origin = _target_origin(payload["edit_map"], target, manual=mode == "direct")
     return _build_candidate(payload["draft"], origin, generator, context, mode=mode,
                             replacement_body=replacement_body, instruction=instruction, llm=llm,
                             prompt_variant=prompt_variant)
 
 
-def _build_candidate(draft, origin, generator, context, *, mode, replacement_body, instruction, llm, prompt_variant):
+def _build_candidate(draft, origin, generator, context, *, mode, replacement_body, instruction, llm, prompt_variant, manual_components=()):
     if mode not in ("direct", "ai"):
         raise ValueError("invalid_revision_mode")
     if (mode == "direct" and instruction is not None) or (mode == "ai" and replacement_body is not None):
@@ -246,10 +266,12 @@ def _build_candidate(draft, origin, generator, context, *, mode, replacement_bod
         raise ValueError("revision_context_mismatch")
     entry, = entries
     evidence = [row for row in section["evidence"] if row["knowledge_id"] == knowledge_id]
-    if (_protected_education_content(module_id, original["body"])
-            or _protected_education_content(module_id, entry["record"]["text"])):
+    if mode == "ai" and (_protected_education_content(module_id, original["body"])
+                         or _protected_education_content(module_id, entry["record"]["text"])):
         raise ValueError("revision_protected_education_content")
-    if method == "rag":
+    if (module_id, knowledge_id) in manual_components or original.get("body_origin") == DIRECT_REVISION_ORIGINS["direct"]:
+        expected = generator.build_manual_component(trusted, entry, original["body"])
+    elif method == "rag":
         expected = generator._supplement_component(trusted, entry, original["body"])
     elif "body_origin" in original:
         previous_mode = next((key for key, label in DIRECT_REVISION_ORIGINS.items()
@@ -269,22 +291,29 @@ def _build_candidate(draft, origin, generator, context, *, mode, replacement_bod
     body = body.strip()
     if body.split() == original["body"].split():
         raise ValueError("revision_unchanged")
-    component = (generator.build_direct_revision_component(trusted, entry, body, mode=mode)
-                 if method == "direct" else generator._supplement_component(trusted, entry, body))
+    warnings = []
+    if mode == "direct":
+        component = generator.build_manual_component(trusted, entry, body, warnings)
+        try:
+            _check_manual_medication_actions(original["body"], component["body"], module_id)
+        except ValueError as exc:
+            warnings.append({"code": str(exc)})
+        if any(_protected_education_content(module_id, text) for text in (original["body"], component["body"])):
+            warnings.append({"code": "revision_protected_education_content"})
+    else:
+        component = (generator.build_direct_revision_component(trusted, entry, body, mode=mode)
+                     if method == "direct" else generator._supplement_component(trusted, entry, body))
+        if _protected_education_content(module_id, component["body"]):
+            raise ValueError("revision_protected_education_content")
     if component["body"].split() == original["body"].split():
         raise ValueError("revision_unchanged")
-    if _protected_education_content(module_id, component["body"]):
-        raise ValueError("revision_protected_education_content")
-    if mode == "direct":
-        _check_manual_medication_actions(original["body"], component["body"], module_id)
-        # Clinician prose need not match the KN text. Structural/clinical rules
-        # still apply; _apply_manual_validation invalidates prior AI support.
 
     candidate = deepcopy(draft)
     revised = next(row for row in candidate["sections"] if row["module_id"] == module_id)
     revised["components"][index] = deepcopy(component)
     revised["text"] = "\n".join(part["text"] for part in revised["components"])
-    return {"status": "pending_review", "patient_release_enabled": False, "draft": candidate}
+    return {"status": "pending_review", "patient_release_enabled": False, "draft": candidate,
+            "clinician_warnings": warnings}
 
 
 
@@ -324,8 +353,6 @@ def _delete_candidate(draft, origins):
         part = parts[index]
         if (part["knowledge_id"], part["method"]) != (kid, origin["method"]):
             raise ValueError("invalid_revision_component")
-        if any(_protected_education_content(mid, part[field]) for field in ("body", "text")):
-            raise ValueError("revision_protected_education_content")
         removed.add((mid, kid))
 
     candidate = deepcopy(draft)
@@ -372,7 +399,7 @@ def _apply_delete_validation(review, snapshot, baseline, removed, reviewer):
             semantic["status"] = "assisted_support" if remaining else "not_applicable"
     prior = {row["objective_id"]: row for row in snapshot.get("objective_validation", [])}
     findings = reviewer._objective_findings(ledger, draft, semantic, True)
-    review.update(semantic_validation=semantic, validation_scope="rules_only",
+    review.update(semantic_validation=semantic, validation_scope="rules_signed_objectives",
                   objective_validation=[
                       row if row["objective_id"] in removed_objectives else deepcopy(prior.get(row["objective_id"], row))
                       for row in findings],
@@ -516,7 +543,7 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
             if deleting:
                 delete_origins = _delete_origins(payload["edit_map"], target)
             else:
-                origin = _target_origin(payload["edit_map"], target)
+                origin = _target_origin(payload["edit_map"], target, manual=mode == "direct")
     except ValueError as exc:
         return rejected(str(exc))
     except Exception:
@@ -556,6 +583,8 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
         reviewer = EducationGuideReview(generator, semantic_llm=semantic_llm, revision_trace=trace)
         reviewer.revision_deletions = {(row["module_id"], row["knowledge_id"])
                                        for row in snapshot.get("deleted_components", [])}
+        reviewer.manual_components = {(row["module_id"], row["knowledge_id"])
+                                      for row in snapshot.get("pending_manual_components", [])}
         prediction = binding["normalized_inputs"]["prediction"]
         baseline_origins = _signed_direct_origins(baseline_draft)
         target_key = None if deleting else (origin["module_id"], origin["knowledge_id"])
@@ -599,15 +628,26 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
     except Exception:
         return rejected("revision_baseline_review_failed", "baseline_reviewer")
 
+    warnings = []
     try:
         with measure(trace, "candidate_build"):
             if deleting:
                 candidate, removed = _delete_candidate(baseline_draft, delete_origins)
                 reviewer.revision_deletions.update(removed)
+                if any(_protected_education_content(section["module_id"], part["body"])
+                       for section in baseline_draft["sections"] for part in section["components"]
+                       if (section["module_id"], part["knowledge_id"]) in removed):
+                    warnings.append({"code": "revision_protected_education_content"})
             else:
-                candidate = _build_candidate(baseline_draft, origin, generator, context, mode=mode,
+                built = _build_candidate(baseline_draft, origin, generator, context, mode=mode,
                                              replacement_body=replacement_body, instruction=instruction, llm=llm,
-                                             prompt_variant=prompt_variant)["draft"]
+                                             prompt_variant=prompt_variant,
+                                             manual_components=reviewer.manual_components)
+                candidate, warnings = built["draft"], built["clinician_warnings"]
+                if manual:
+                    reviewer.manual_components.add(target_key)
+                else:
+                    reviewer.manual_components.discard(target_key)
     except ValueError as exc:
         return rejected(str(exc), "candidate_build")
     except Exception:
@@ -684,6 +724,10 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
                                             for mid, kid in sorted(reviewer.revision_deletions)]
         stage = "response_build"
         with measure(trace, stage):
+            if warnings:
+                review.setdefault("clinician_warnings", []).extend(warnings)
+            if manual:
+                review.setdefault("clinician_warnings", []).append({"code": "clinician_confirmation_required"})
             withheld = list(withheld_modules)
             report = {"status": review["status"], "subject_id": payload["subject_id"], "hadm_id": payload["hadm_id"],
                       "synthetic_test_only": True,
@@ -691,13 +735,17 @@ def apply_education_revision(revision_state, target, *, binding, generator, cont
                       "education_categories": organize_categories(generator.catalog, context, review["draft"], withheld)}
             response = build_education_response(report, subject_id=payload["subject_id"], hadm_id=payload["hadm_id"])
             response["composed_guide"], edit_map = compose_education_guide_with_edit_map(
-                response, review=review, prior_edit_map=payload["edit_map"] if manual else None)
+                response, review=review, prior_edit_map=payload["edit_map"], preserve_block_ids=not manual)
             if deleting:
                 if not any(block["kind"] != "plan_status" and (block["lines"] or block["clinical_refs"])
                            for category in response["composed_guide"]["categories"] for block in category["blocks"]):
                     return rejected("revision_delete_empty_guide", stage)
                 response["validation"]["semantic_validation"]["status"] = "not_run"
-            elif not any(row["editable"] and row["origins"] == [origin] for row in edit_map["lines"]):
+            elif not any(row["origins"] == [origin] and row["editable"]
+                         or manual and len(row["origins"]) == 1
+                         and (row["editable"] or row["reason"] == "protected_education_content")
+                         and row["origins"][0] | {"locked_reason": origin["locked_reason"]} == origin
+                         for row in edit_map["lines"]):
                 return rejected("revision_target_not_independently_displayed", stage)
             version = payload["base_version"] + 1
             state = issue_revision_state(review["draft"], edit_map, **dict(binding, base_version=version),

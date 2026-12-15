@@ -979,6 +979,25 @@ class EducationGuideGenerator:
         self._validate_edited_body(section, entry, text)
         return self._component(entry, text)
 
+    def build_manual_component(self, section, entry, body, warnings=None):
+        direct = entry["record"]["method"] == "direct"
+        if direct:
+            body = _normalize_revision_medication_class(body, entry)
+        component = self._render_component(entry, body)
+        if entry["tests"]:
+            _validate_direct_test_body(body, entry["tests"])
+        try:
+            self._validate_edited_body(section, entry, body, test_binding_text=component["text"] if entry["tests"] else None)
+        except _Blocked as exc:
+            if str(exc) not in {"unbound_medication_mention", "prohibited_instruction",
+                                "model_supplied_numeric_instruction", "model_supplied_medication_change"}:
+                raise
+            if warnings is not None:
+                warnings.append({"code": str(exc)})
+        if direct:
+            component["body_origin"] = DIRECT_REVISION_ORIGINS["direct"]
+        return component
+
     def _generate_hybrid(self, prepared, clinical, context, report, constraints, diagnostics):
         blueprints, exclusions = self._hybrid_sections(prepared, clinical, context, report)
         sections_by_id = {section["module_id"]: section for section in prepared}

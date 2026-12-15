@@ -365,8 +365,10 @@ def revise_patient_education(guide_id: str, payload: dict, request: Request):
             stage = "target_validation"
             with trace.measure(stage):
                 try:
-                    resolve_target = _delete_origins if mode == "delete" else _target_origin
-                    resolve_target(baseline["edit_map"], payload["target"])
+                    if mode == "delete":
+                        _delete_origins(baseline["edit_map"], payload["target"])
+                    else:
+                        _target_origin(baseline["edit_map"], payload["target"], manual=mode == "direct")
                     if initial_state_id is not None:
                         # C attests that it owns this initial state for this guide.
                         state = issue_revision_state(baseline["draft"], baseline["edit_map"], **binding,

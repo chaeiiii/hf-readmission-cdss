@@ -159,6 +159,7 @@ class EducationGuideReview:
         self.semantic_reuse = {}
         self.semantic_refresh = {}
         self.revision_deletions = set()
+        self.manual_components = set()
 
     def generate(self, context, *, prediction=None):
         return self.review(self.generator.generate(context), context, prediction=prediction)
@@ -331,7 +332,9 @@ class EducationGuideReview:
             body = part.get("body")
             if not isinstance(body, str) or not body.strip():
                 raise _Blocked("invalid_hybrid_components")
-            if "body_origin" in part:
+            if (section["module_id"], kid) in self.manual_components or part.get("body_origin") == DIRECT_REVISION_ORIGINS["direct"]:
+                expected = self.generator.build_manual_component(trusted, entry, body)
+            elif "body_origin" in part:
                 mode = _DIRECT_REVISION_MODES.get(part["body_origin"])
                 expected = self.generator.build_direct_revision_component(trusted, entry, body, mode=mode)
             elif entry["record"]["method"] == "direct":
@@ -914,6 +917,12 @@ class EducationGuideReview:
             args = (draft, prepared, clinical, global_constraints, facts)
             with measure(self.revision_trace, "rule_validation"):
                 issues, views = self._inspect(*args, blueprints, omitted) if hybrid else self._inspect(*args)
+            if rules_only:
+                advisory = {"individual_medication_education_violation", "prohibited_instruction",
+                            "unconfirmed_appointment", "unconfirmed_diagnosis", "legacy_rule_error",
+                            "legacy_rule_warning", "unconfirmed_test_plan"}
+                result["clinician_warnings"] = [row for row in issues if row["code"] in advisory]
+                issues = [row for row in issues if row["code"] not in advisory]
             result["rule_validation"]["issues"] = issues
             if issues:
                 if rules_only or hybrid or not all(issue["repairable"] for issue in issues):
@@ -973,8 +982,7 @@ class EducationGuideReview:
                        if row.get("confirmed_test_codes")}
         for mid, kid in self.revision_deletions:
             entry = entries[mid, kid]
-            if (entry["tests"] or (mid, kid) in bound_tests
-                    or _protected_education_content(mid, entry["record"]["text"])):
+            if entry["tests"] or (mid, kid) in bound_tests:
                 raise _Blocked("revision_protected_education_content")
         for mid, rows in blueprints.items():
             blueprints[mid] = [entry for entry in rows

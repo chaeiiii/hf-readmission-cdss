@@ -50,6 +50,7 @@ def _validation(review):
     rules = review.get("rule_validation") or {}
     semantic = review.get("semantic_validation") or {}
     objectives = [_project(row, _OBJECTIVE) for row in review.get("objective_validation", [])]
+    deleted = {(row["module_id"], row["knowledge_id"]) for row in review.get("deleted_components", [])}
     rule_status = rules.get("status", "not_run")
     if objectives:
         objective_status = ("checks_passed" if rule_status == "checks_passed" and
@@ -59,7 +60,13 @@ def _validation(review):
         objective_status = "not_applicable" if rule_status == "checks_passed" else "not_run"
     return {
         "status": review.get("status", "not_run"),
+        "intentional_deletion_objective_ids": [
+            row["objective_id"] for row in objectives
+            if (row.get("rendered_in"), row.get("knowledge_id")) in deleted
+            and row.get("outcome") in {"required_content_missing", "optional_content_omitted"}
+        ],
         **_project(review, ("validation_scope", "pending_manual_components")),
+        "clinician_warnings": [_project(row, _ISSUE) for row in review.get("clinician_warnings", [])],
         "rule_validation": {
             "status": rule_status,
             "issues": [_project(row, _ISSUE) for row in rules.get("issues", [])],

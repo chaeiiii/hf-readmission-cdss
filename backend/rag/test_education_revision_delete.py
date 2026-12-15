@@ -128,6 +128,7 @@ class EducationDeletionTests(unittest.TestCase):
 
     def test_delete_selected_line_then_edit_without_restoring_it(self):
         self.prepare()
+        surviving_block = self.target("KEEP")["block_id"]
         before = deepcopy(self.state)
         result = self.apply(self.target("SINGLE"), mode="delete")
         self.assertEqual(result["status"], "accepted", result)
@@ -136,6 +137,7 @@ class EducationDeletionTests(unittest.TestCase):
         self.semantic.generate.assert_not_called()
         self.state = result["revision_state"]
         self.binding["base_version"] = 2
+        self.assertEqual(self.target("KEEP")["block_id"], surviving_block)
         deleted = self.state["payload"]["draft"]
         self.assertEqual(deleted["confirmed_clinical_plan"], self.draft["confirmed_clinical_plan"])
         self.assertEqual(deleted["sections"][1], self.draft["sections"][1])
@@ -167,9 +169,9 @@ class EducationDeletionTests(unittest.TestCase):
         edited = self.adopt(first)
         targets = self.delete_targets(first)
         self.assertEqual(edited["semantic_validation"]["status"], "not_run")
-        self.assertEqual(len(targets), 4)
+        self.assertEqual(len(targets), 5)
         self.assertIn(self.target("REQUIRED"), targets)
-        self.assertNotIn(self.target("PROTECTED"), targets)
+        self.assertIn(self.target("PROTECTED"), targets)
         self.assertIn(self.target("SINGLE"), targets)
         self.assertIn(self.target("DUP_A"), targets)
         before, after = (next(row for row in snapshot["semantic_validation"]["sections"]
@@ -266,7 +268,6 @@ class EducationDeletionTests(unittest.TestCase):
     def test_delete_allows_fixed_and_shared_objectives_but_keeps_clinical_lines(self):
         self.prepare(shared_kind="fixed_required")
         before = deepcopy(self.state)
-        self.assertEqual(self.apply(self.target("PROTECTED"), mode="delete")["reason"], "revision_target_locked")
         for line in self.state["payload"]["edit_map"]["lines"]:
             if any(origin["kind"] == "clinical_plan" for origin in line["origins"]):
                 target = {key: line[key] for key in ("category_id", "block_id", "line_index")}
@@ -297,6 +298,25 @@ class EducationDeletionTests(unittest.TestCase):
         snapshot = self.adopt(result)
         finding = next(row for row in snapshot["objective_validation"] if row["objective_id"] == "SINGLE")
         self.assertEqual(finding["outcome"], "required_content_missing")
+        validation = result["guide_content"]["validation"]
+        self.assertEqual(validation["intentional_deletion_objective_ids"], ["SINGLE"])
+        self.assertEqual(validation["validation_scope"], "rules_signed_objectives")
+        self.assertEqual(validation["semantic_validation"]["status"], "not_run")
+        self.semantic.assert_not_called()
+        self.writer.assert_not_called()
+
+    def test_direct_medical_content_is_saved_with_warning_without_model(self):
+        self.prepare(rag=True)
+        for kid, body in (("KEEP", "???? ?? ????."), ("SINGLE", "???? 2? ????.")):
+            result = self.apply(self.target(kid), mode="direct", replacement_body=body)
+            self.adopt(result)
+            validation = result["guide_content"]["validation"]
+            self.assertTrue(validation["clinician_warnings"])
+            self.assertEqual(validation["semantic_validation"]["status"], "not_run")
+            self.assertTrue(result["requires_clinician_review"])
+        result = self.apply(self.target("PROTECTED"), mode="delete")
+        self.adopt(result)
+        self.assertTrue(result["guide_content"]["validation"]["clinician_warnings"])
         self.semantic.assert_not_called()
         self.writer.assert_not_called()
 
