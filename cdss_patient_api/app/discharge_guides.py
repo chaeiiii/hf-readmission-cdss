@@ -6,10 +6,13 @@ from fastapi import HTTPException
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from app.c2_education import current_c2_education_basis, lock_c2_education_basis
+from app.c2_results import MODEL_VERSION as C2_MODEL_VERSION
 from app.education_review import editable_line, review_assessment
 
 
 nonblank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+STALE_EVALUATION_MESSAGE = "현재 C2 평가와 일치하지 않는 안내문입니다. 최신 평가로 안내문을 다시 생성해 주세요."
 
 
 class RevisionTarget(BaseModel):
@@ -77,40 +80,73 @@ def store_generated(conn, subject_id, hadm_id, request, original, *, revision_st
         (hadm_id, generation_no, model_version, prediction_snapshot, generation_request, original_response, upstream_status)
         SELECT %s, COALESCE(MAX(generation_no),0)+1, %s,%s,%s,%s,%s
         FROM cdss_demo.discharge_guides WHERE hadm_id=%s
-        RETURNING guide_id, generation_no, upstream_status, model_version
+        RETURNING guide_id
     """, (hadm_id, prediction["model_version"], Jsonb(prediction), Jsonb(request),
           Jsonb(original if raw_response is None else raw_response), original["status"], hadm_id)).fetchone()
     version = append_version(conn, guide["guide_id"], 1, original, "generated")
     if revision_state is not None:
         append_revision_state(conn, guide["guide_id"], version["version_no"], revision_state)
-    return present({**version, **guide})
+    return read_guide_version(conn, hadm_id, guide["guide_id"], version["version_no"])
 
 _VERSIONS = """
-    SELECT g.generation_no, g.upstream_status, g.model_version, v.*
+    SELECT g.generation_no, g.upstream_status, g.model_version, v.*, c.mode AS revision_mode,
+           g.prediction_snapshot AS _basis_prediction,
+           g.generation_request #>> '{clinical_context,expected_discharge_date}' AS _basis_date
     FROM cdss_demo.discharge_guides g
     JOIN cdss_demo.discharge_guide_versions v USING (guide_id)
+    LEFT JOIN cdss_demo.discharge_guide_revision_candidates c
+      ON c.guide_id = v.guide_id AND c.applied_version_no = v.version_no
     WHERE g.hadm_id=%s
 """
 _NEWEST = " ORDER BY g.generation_no DESC, v.version_no DESC"
 
 
-def present(row):
+def evaluation_basis(row, current):
+    if row["model_version"] != C2_MODEL_VERSION:
+        return None
+    snapshot = row["_basis_prediction"] or {}
+    expected_date = row["_basis_date"]
+    prediction_time = snapshot.get("prediction_time")
+    return {
+        "prediction_time": prediction_time,
+        "expected_discharge": expected_date,
+        "current": bool(prediction_time and current and expected_date == current["expected_discharge"].isoformat()
+                        and snapshot == current["response"]),
+    }
+
+
+def present(row, current=None):
     if row is None:
         return None
-    return {**row, **review_assessment(row["guide_content"], change_type=row.get("change_type"))}
+    public = {key: value for key, value in row.items() if key not in {"_basis_prediction", "_basis_date"}}
+    return {"evaluation_basis": evaluation_basis(row, current), **public,
+            **review_assessment(row["guide_content"], change_type=row.get("change_type"),
+                                clinician_reviewed=row["review_status"] == "confirmed")}
+
+
+def read_guide_version(conn, hadm_id, guide_id, version_no):
+    row = conn.execute(_VERSIONS + " AND g.guide_id = %s AND v.version_no = %s",
+                       (hadm_id, guide_id, version_no)).fetchone()
+    current = current_c2_education_basis(conn, hadm_id) if row and row["model_version"] == C2_MODEL_VERSION else None
+    return present(row, current)
 
 
 def read_guides(conn, hadm_id, *, history=False):
     if history:
-        return {"versions": [present(row) for row in conn.execute(_VERSIONS + _NEWEST, (hadm_id,)).fetchall()]}
-    # One SQL snapshot for both the newest version and latest confirmed version.
-    rows = conn.execute(
-        "(" + _VERSIONS + _NEWEST + " LIMIT 1) UNION ALL (" + _VERSIONS
-        + " AND v.review_status='confirmed'" + _NEWEST + " LIMIT 1)"
-        + " ORDER BY generation_no DESC, version_no DESC",
-        (hadm_id, hadm_id),
-    ).fetchall()
-    return {"latest": present(rows[0]) if rows else None, "confirmed": present(rows[1]) if len(rows) > 1 else None}
+        rows = conn.execute(_VERSIONS + _NEWEST, (hadm_id,)).fetchall()
+    else:
+        # One SQL snapshot for both the newest version and latest confirmed version.
+        rows = conn.execute(
+            "(" + _VERSIONS + _NEWEST + " LIMIT 1) UNION ALL (" + _VERSIONS
+            + " AND v.review_status='confirmed'" + _NEWEST + " LIMIT 1)"
+            + " ORDER BY generation_no DESC, version_no DESC",
+            (hadm_id, hadm_id),
+        ).fetchall()
+    current = current_c2_education_basis(conn, hadm_id) if any(row["model_version"] == C2_MODEL_VERSION for row in rows) else None
+    versions = [present(row, current) for row in rows]
+    if history:
+        return {"versions": versions}
+    return {"latest": versions[0] if versions else None, "confirmed": versions[1] if len(versions) > 1 else None}
 
 def load_revision_base(conn, subject_id, hadm_id, guide_id, expected_version_no):
     check_admission(conn, subject_id, hadm_id)
@@ -165,22 +201,12 @@ def load_revision_base(conn, subject_id, hadm_id, guide_id, expected_version_no)
     }
 
 
-def check_revision_target(base, target: RevisionTarget):
-    edit_map = base["revision_state"]["payload"].get("edit_map")
-    entries = edit_map.get("lines") if isinstance(edit_map, dict) else None
-    if not isinstance(entries, list):
-        raise HTTPException(409, "B 서명 상태에서 수정 가능한 문장 목록을 확인할 수 없습니다.")
+def protected_revision_line(block, line):
+    return bool(line.get("clinical_refs")) or block.get("kind") in {"appointment", "confirmed_instruction", "plan_status"}
 
+
+def check_revision_target(base, target: RevisionTarget, *, delete=False):
     coordinates = target.model_dump()
-    matches = [
-        entry for entry in entries
-        if isinstance(entry, dict)
-        and type(entry.get("line_index")) is int
-        and all(entry.get(key) == value for key, value in coordinates.items())
-    ]
-    if len(matches) != 1 or matches[0].get("editable") is not True:
-        raise HTTPException(409, "B 서명 상태에서 이 문장의 수정이 허용되지 않았습니다.")
-
     blocks = [
         block
         for category in base["guide_content"]["composed_guide"]["categories"]
@@ -191,7 +217,35 @@ def check_revision_target(base, target: RevisionTarget):
     if len(blocks) != 1 or target.line_index >= len(blocks[0]["lines"]):
         raise HTTPException(409, "저장된 안내문에서 수정할 문장의 위치를 확인할 수 없습니다.")
 
-    return blocks[0]["lines"][target.line_index]
+    block = blocks[0]
+    line = block["lines"][target.line_index]
+    if protected_revision_line(block, line):
+        raise HTTPException(409, "확정 임상정보와 그 참조 문구는 수정하거나 삭제할 수 없습니다.")
+    if delete:
+        advertised = line.get("delete_target")
+        if (
+            not isinstance(advertised, dict)
+            or type(advertised.get("line_index")) is not int
+            or advertised != coordinates
+        ):
+            raise HTTPException(409, "현재 안내문에서 이 문장은 삭제할 수 없습니다.")
+        return line
+
+    edit_map = base["revision_state"]["payload"].get("edit_map")
+    entries = edit_map.get("lines") if isinstance(edit_map, dict) else None
+    if not isinstance(entries, list):
+        raise HTTPException(409, "B 서명 상태에서 수정 가능한 문장 목록을 확인할 수 없습니다.")
+
+    matches = [
+        entry for entry in entries
+        if isinstance(entry, dict)
+        and type(entry.get("line_index")) is int
+        and all(entry.get(key) == value for key, value in coordinates.items())
+    ]
+    if len(matches) != 1 or matches[0].get("editable") is not True:
+        raise HTTPException(409, "B 서명 상태에서 이 문장의 수정이 허용되지 않았습니다.")
+
+    return line
 
 def read_editable_targets(conn, subject_id, hadm_id, guide_id, expected_version_no):
     base = load_revision_base(
@@ -259,7 +313,7 @@ def store_revision_candidate(
     if row is None:
         raise HTTPException(409, "이 버전에 이미 반영 또는 취소를 기다리는 수정 후보가 있습니다.")
 
-    return {**row, "guide_content": candidate["guide_content"]}
+    return {**row, "target": target.model_dump(), "guide_content": candidate["guide_content"]}
 
 def get_pending_revision_candidate(conn, hadm_id, guide_id, candidate_id):
     row = conn.execute("""
@@ -298,7 +352,7 @@ def apply_revision_candidate(conn, subject_id, hadm_id, guide_id, candidate_id, 
     new_version_no = current["c_version_no"] + 1
     change = "ai_edit" if candidate["mode"] == "ai" else "manual_edit"
 
-    version = append_version(
+    append_version(
         conn, guide_id, new_version_no, content, change,
         request.reviewer_label, request.review_note or None,
     )
@@ -313,12 +367,7 @@ def apply_revision_candidate(conn, subject_id, hadm_id, guide_id, candidate_id, 
     if applied is None:
         raise HTTPException(409, "수정 후보가 이미 처리됐습니다.")
 
-    return present({
-        **version,
-        "generation_no": candidate["generation_no"],
-        "upstream_status": candidate["upstream_status"],
-        "model_version": candidate["model_version"],
-    })
+    return read_guide_version(conn, hadm_id, guide_id, new_version_no)
 
 def cancel_revision_candidate(conn, subject_id, hadm_id, guide_id, candidate_id):
     check_admission(conn, subject_id, hadm_id)
@@ -383,14 +432,19 @@ def write_review(conn, subject_id, hadm_id, guide_id, request: Review, *, confir
             raise HTTPException(409, "이미 확정된 버전입니다.")
         if not request.reviewed or not request.reviewer_label:
             raise HTTPException(422, "이 버전의 최종 검토를 확인하고 시연용 검토자를 등록해 주세요.")
+        if row["model_version"] == C2_MODEL_VERSION:
+            lock_c2_education_basis(conn, subject_id, hadm_id)
+            if not evaluation_basis(row, current_c2_education_basis(conn, hadm_id))["current"]:
+                raise HTTPException(409, STALE_EVALUATION_MESSAGE)
         if conn.execute("""
             SELECT 1 FROM cdss_demo.discharge_guide_revision_candidates
             WHERE guide_id = %s AND status = 'pending' LIMIT 1
         """, (guide_id,)).fetchone():
             raise HTTPException(409, "반영 또는 취소를 기다리는 수정 후보가 있습니다.")
-        blocked = review_assessment(
-            content, change_type=row.get("change_type"),
-        )["confirmation_blockers"]
+        assessment = review_assessment(
+            content, change_type=row.get("change_type"), clinician_reviewed=request.reviewed,
+        )
+        blocked = assessment["confirmation_blockers"] + assessment["clinician_review_pending"]
         if blocked:
             raise HTTPException(409, "미해결 항목으로 확정할 수 없습니다. " + " / ".join(blocked))
         content = deepcopy(content)
@@ -421,7 +475,4 @@ def write_review(conn, subject_id, hadm_id, guide_id, request: Review, *, confir
         
     version = append_version(conn, guide_id, row["version_no"] + 1, content, change,
                              request.reviewer_label or None, request.review_note or None)
-    return present({
-        **version, "generation_no": row["generation_no"], "upstream_status": row["upstream_status"],
-        "model_version": row["model_version"],
-    })
+    return read_guide_version(conn, hadm_id, guide_id, version["version_no"])

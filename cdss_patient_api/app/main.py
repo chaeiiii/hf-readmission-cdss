@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 import psycopg
 
 from app.c2_input import router as c2_input_router
+from app.c2_evaluate import router as c2_evaluation_router
 from app.outcomes import router as outcomes_router
 from app.c2_results import router as c2_results_router
 from app.clinical_history import router as clinical_history_router
@@ -175,6 +176,13 @@ app.add_middleware(
 router = APIRouter(prefix="/patients", tags=["환자 조회"])
 Connection = Annotated[psycopg.Connection, Depends(get_connection)]
 WriteConnection = Annotated[psycopg.Connection, Depends(get_write_connection)]
+PATIENT_DISPLAY_NAME = """
+    CASE WHEN p.patient_name ~ '^가상환자 [A-J]$'
+              AND p.subject_id = 'D0' || lpad(strpos('ABCDEFGHIJ', right(p.patient_name, 1))::text, 2, '0')
+         THEN '가상환자 ' || right(p.subject_id, 2)
+         ELSE p.patient_name
+    END
+"""
 
 
 @app.get("/health", tags=["실행 확인"])
@@ -213,8 +221,8 @@ def search_patients(
         if not subject_id:
             raise HTTPException(422, "환자 ID를 입력해 주세요.")
         rows = connection.execute(
-            """
-            SELECT p.subject_id, p.patient_name, p.gender, p.age, p.birth_date
+            f"""
+            SELECT p.subject_id, {PATIENT_DISPLAY_NAME} AS patient_name, p.gender, p.age, p.birth_date
             FROM cdss_demo.patients AS p
             WHERE p.subject_id = %s
               AND EXISTS (
@@ -232,23 +240,43 @@ def search_patients(
     # SQL 바인딩과 별개로 LIKE의 특수 문자를 이스케이프하여 전체 목록 오검색을 막습니다.
     literal = term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
     rows = connection.execute(
-        """
-        SELECT p.subject_id, p.patient_name, p.gender, p.age, p.birth_date,
+        f"""
+        SELECT p.subject_id, display.patient_name, p.gender, p.age, p.birth_date,
                COUNT(*) OVER() AS search_total
         FROM cdss_demo.patients AS p
-        WHERE (LOWER(p.subject_id) = LOWER(%s) OR p.patient_name ILIKE %s ESCAPE '!')
+        CROSS JOIN LATERAL (SELECT {PATIENT_DISPLAY_NAME} AS patient_name) AS display
+        WHERE (LOWER(p.subject_id) = LOWER(%s)
+               OR display.patient_name ILIKE %s ESCAPE '!'
+               OR p.patient_name ILIKE %s ESCAPE '!')
           AND EXISTS (
               SELECT 1 FROM cdss_demo.admissions AS a
               WHERE a.subject_id = p.subject_id AND a.dischtime IS NULL
           )
         ORDER BY CASE WHEN LOWER(p.subject_id) = LOWER(%s) THEN 0 ELSE 1 END,
-                 p.patient_name, p.subject_id
+                 display.patient_name, p.subject_id
         LIMIT %s
         """,
-        (term, f"%{literal}%", term, limit),
+        (term, f"%{literal}%", f"%{literal}%", term, limit),
     ).fetchall()
     total = rows[0]["search_total"] if rows else 0
     return {"items": [{key: value for key, value in row.items() if key != "search_total"} for row in rows], "total": total}
+
+
+@router.get("/current", response_model=PatientSearchResponse)
+def list_current_patients(connection: Connection):
+    """현재 입원 환자 목록은 예측·교육 생성 이력에 의존하지 않습니다."""
+    rows = connection.execute(
+        f"""
+        SELECT p.subject_id, {PATIENT_DISPLAY_NAME} AS patient_name, p.gender, p.age, p.birth_date
+        FROM cdss_demo.patients AS p
+        WHERE EXISTS (
+            SELECT 1 FROM cdss_demo.admissions AS a
+            WHERE a.subject_id = p.subject_id AND a.dischtime IS NULL
+        )
+        ORDER BY p.subject_id
+        """
+    ).fetchall()
+    return {"items": rows, "total": len(rows)}
 
 
 @router.get("/s5-live", response_model=PatientSearchResponse)
@@ -258,8 +286,8 @@ def list_s5_live_patients(connection: Connection):
         raise HTTPException(404, "실제 S5 확인 화면에서 사용할 수 있는 목록입니다.")
     subject_ids, admission_ids = zip(*load_live_s5_requests(request_file))
     rows = connection.execute(
-        """
-        SELECT p.subject_id, p.patient_name, p.gender, p.age, p.birth_date
+        f"""
+        SELECT p.subject_id, {PATIENT_DISPLAY_NAME} AS patient_name, p.gender, p.age, p.birth_date
         FROM unnest(%s::text[], %s::text[]) AS demo(subject_id, hadm_id)
         JOIN cdss_demo.patients AS p ON p.subject_id = demo.subject_id
         JOIN cdss_demo.admissions AS a
@@ -279,9 +307,9 @@ def get_patient(
 ):
     """환자 선택 후 현재 입원정보를 함께 반환합니다. 여러 건이면 모두 반환합니다."""
     patient = connection.execute(
-        """
-        SELECT subject_id, patient_name, gender, age, birth_date
-        FROM cdss_demo.patients WHERE subject_id = %s
+        f"""
+        SELECT p.subject_id, {PATIENT_DISPLAY_NAME} AS patient_name, p.gender, p.age, p.birth_date
+        FROM cdss_demo.patients AS p WHERE p.subject_id = %s
         """,
         (subject_id,),
     ).fetchone()
@@ -455,6 +483,7 @@ def update_expected_discharge(
 
 
 app.include_router(c2_results_router)
+app.include_router(c2_evaluation_router)
 app.include_router(router)
 app.include_router(clinical_history_router)
 app.include_router(readmission_prediction_router)

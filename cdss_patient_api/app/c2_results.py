@@ -7,8 +7,9 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from app.c2_input import C2Request, LAB_CODES, is_isolated_c2_database
+from app.c2_input import C2Request, LAB_CODES, align_demo_case, configured_c2_api_url, is_isolated_c2_database, load_demo_cases
 from app.database import get_connection
+from app.readmission_prediction import local_time
 
 
 MODEL_VERSION = "C2_48H_FP32_V1"
@@ -97,20 +98,11 @@ def validate_prediction(payload: C2Request, body: dict) -> C2Response:
     return result
 
 
-@router.get("/c2-results")
-def read_c2_results(request: Request, response: Response):
-    response.headers["Cache-Control"] = "no-store"
-    if os.getenv("HEARTLINK_C2_DEMO") != "1":
-        return {"enabled": False, "admissions": []}
-    with contextmanager(get_connection)() as conn:
-        if (request.client is None or request.client.host not in {"127.0.0.1", "::1"}
-                or not is_isolated_c2_database(conn)):
-            raise HTTPException(403, "C2 시연 결과는 격리 환경에서만 조회할 수 있습니다.")
-        rows = conn.execute("""
-            SELECT a.subject_id, a.hadm_id, newest.error IS NOT NULL AS failed,
+C2_RESULT_ROWS = """
+            SELECT a.subject_id, a.hadm_id, a.admittime, newest.error,
                    saved.model_version, saved.expected_discharge, saved.response
             FROM cdss_demo.admissions a
-            JOIN LATERAL (
+            LEFT JOIN LATERAL (
                 SELECT error FROM cdss_demo.c2_prediction_runs
                 WHERE hadm_id = a.hadm_id ORDER BY run_id DESC LIMIT 1
             ) newest ON TRUE
@@ -119,27 +111,62 @@ def read_c2_results(request: Request, response: Response):
                 WHERE hadm_id = a.hadm_id AND error IS NULL ORDER BY run_id DESC LIMIT 1
             ) saved ON TRUE
             WHERE a.dischtime IS NULL
-            ORDER BY a.subject_id, a.hadm_id
-        """).fetchall()
+"""
+
+
+def evaluation_error(error: str | None) -> str | None:
+    if error is None:
+        return None
+    if error.startswith("C2 HTTP ") and error.removeprefix("C2 HTTP ").isdigit():
+        return f"C2 모델 API가 평가 요청을 처리하지 못했습니다. (HTTP {error.removeprefix('C2 HTTP ')})"
+    if error.startswith("C2 transport failed:"):
+        return "C2 모델 API 연결 또는 응답 시간에 문제가 있어 평가하지 못했습니다."
+    return "C2 모델 응답이 입력 또는 결과 검증 조건을 충족하지 않았습니다."
+
+
+def present_c2_result(row, *, can_evaluate: bool):
+    stored = row["response"]
+    result = None
+    if stored is not None:
+        result = {
+            "subject_id": row["subject_id"], "hadm_id": row["hadm_id"],
+            "model_version": row["model_version"], "prediction_time": stored["prediction_time"],
+            "expected_discharge": row["expected_discharge"],
+            "readmission_probability": stored["risk_probability"], "management_group": stored["management_group"],
+            "top_features": [
+                {"feature": f["feature"], "feature_value": f["value"],
+                 "direction": f["direction"], "shap_value_pp": f["shap_pp"]}
+                for f in stored["explanation"]["risk_increasing_factors"]
+            ] if stored["management_group"] == "집중관리군" else [],
+        }
+    return {
+        "subject_id": row["subject_id"], "hadm_id": row["hadm_id"], "can_evaluate": can_evaluate,
+        "latest_attempt_failed": row["error"] is not None, "latest_attempt_error": evaluation_error(row["error"]),
+        "result": result,
+    }
+
+
+@router.get("/c2-results")
+def read_c2_results(request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    if os.getenv("HEARTLINK_C2_DEMO") != "1":
+        return {"enabled": False, "admissions": []}
+    cases = {}
+    with contextmanager(get_connection)() as conn:
+        if (request.client is None or request.client.host not in {"127.0.0.1", "::1"}
+                or not is_isolated_c2_database(conn)):
+            raise HTTPException(403, "C2 시연 결과는 격리 환경에서만 조회할 수 있습니다.")
+        if configured_c2_api_url():
+            try:
+                cases = {(subject, case.admission_id): case for subject, case in load_demo_cases().items()}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                # Saved results are still available when the interactive input source cannot be loaded.
+                pass
+        rows = conn.execute(C2_RESULT_ROWS + " ORDER BY a.subject_id, a.hadm_id").fetchall()
 
     admissions = []
     for row in rows:
-        stored = row["response"]
-        result = None
-        if stored is not None:
-            result = {
-                "subject_id": row["subject_id"], "hadm_id": row["hadm_id"],
-                "model_version": row["model_version"], "prediction_time": stored["prediction_time"],
-                "expected_discharge": row["expected_discharge"],
-                "readmission_probability": stored["risk_probability"], "management_group": stored["management_group"],
-                "top_features": [
-                    {"feature": f["feature"], "feature_value": f["value"],
-                     "direction": f["direction"], "shap_value_pp": f["shap_pp"]}
-                    for f in stored["explanation"]["risk_increasing_factors"]
-                ] if stored["management_group"] == "집중관리군" else [],
-            }
-        admissions.append({
-            "subject_id": row["subject_id"], "hadm_id": row["hadm_id"],
-            "latest_attempt_failed": row["failed"], "result": result,
-        })
+        case = cases.get((row["subject_id"], row["hadm_id"]))
+        matching_case = case is not None and align_demo_case(row["subject_id"], case, local_time(row["admittime"])) is not None
+        admissions.append(present_c2_result(row, can_evaluate=matching_case))
     return {"enabled": True, "admissions": admissions}

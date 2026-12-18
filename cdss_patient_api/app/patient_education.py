@@ -17,16 +17,19 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.c2_education import generation_identity_matches, load_c2_education_payload
+from app.c2_education import generation_identity_matches, load_c2_education_payload, lock_c2_education_basis
 from app.c2_results import MODEL_VERSION as C2_MODEL_VERSION
 from app.database import get_connection, get_write_connection
 from app.discharge_guides import (
     Confirm, 
     Edit, 
     RevisionTarget, 
+    STALE_EVALUATION_MESSAGE,
     check_admission, 
     check_revision_target, 
+    protected_revision_line,
     read_editable_targets,
+    read_guide_version,
     nonblank, 
     read_guides, 
     store_generated, 
@@ -62,11 +65,16 @@ class DirectRevisionEdit(BaseModel):
     replacement_body: nonblank
 
 
+class DeleteRevisionEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["delete"]
+
+
 class RevisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_version_no: int = Field(gt=0, strict=True)
     target: RevisionTarget
-    edit: Annotated[AIRevisionEdit | DirectRevisionEdit, Field(discriminator="mode")]
+    edit: Annotated[AIRevisionEdit | DirectRevisionEdit | DeleteRevisionEdit, Field(discriminator="mode")]
 
 
 REVISION_REJECTIONS = {
@@ -82,6 +90,7 @@ REVISION_REJECTIONS = {
     "revision_base_version_mismatch": "수정 기준 버전이 변경됐습니다. 최신 안내문을 다시 조회해 주세요.",
     "revision_context_mismatch": "수정 대상과 검증 기준 정보가 일치하지 않습니다. 저장 안내문을 다시 조회해 주세요.",
     "revision_artifact_or_scope_changed": "교육 근거 또는 검증 범위가 변경됐습니다. 저장 안내문을 다시 조회해 주세요.",
+    "revision_artifact_hashes_mismatch": "이 안내문에 사용된 의료 지식이나 근거 자료 버전이 변경되어 수정할 수 없습니다. 기존 안내문은 보존됩니다. 최신 근거가 필요하면 초안을 다시 생성해 주세요.",
     "invalid_revision_signature": "안내문의 검증 서명을 확인할 수 없습니다. 저장 안내문을 다시 조회해 주세요.",
     "revision_rule_validation_failed": "수정 문구가 안전 규칙 검증을 통과하지 못했습니다. 환자 지시와 확정 정보를 확인해 주세요.",
     "revision_semantic_validation_failed": "수정 문구가 기존 의미와 참고 근거를 유지하는지 확인되지 않았습니다.",
@@ -91,6 +100,7 @@ REVISION_REJECTIONS = {
     "revision_baseline_rules_or_evidence_failed": "기존 안내문의 안전 규칙 또는 근거를 확인할 수 없어 수정할 수 없습니다.",
     "revision_baseline_semantic_validation_failed": "기존 안내문의 문구와 근거가 일치하는지 확인할 수 없어 수정할 수 없습니다.",
     "revision_target_removed": "수정 후 선택한 교육 문구가 누락됐습니다. 삭제 없이 내용을 수정해 주세요.",
+    "revision_delete_required_objective": "이 문장을 삭제하면 필수 교육 내용이 빠지므로 삭제할 수 없습니다.",
     "non_target_content_withheld": "수정 대상 외의 교육 내용이 보류됐습니다. 선택한 문구만 변경해 주세요.",
     "confirmed_clinical_plan_changed": "수정 내용이 이미 확정된 퇴원 계획과 일치하지 않습니다.",
     "confirmed_test_binding_mismatch": "검사 안내가 확정된 검사 계획과 일치하지 않습니다.",
@@ -106,7 +116,7 @@ REVISION_REJECTIONS = {
 
 
 def call_b_revision(guide_id: int, base, request: RevisionRequest):
-    check_revision_target(base, request.target)
+    line = check_revision_target(base, request.target, delete=request.edit.mode == "delete")
     state = base["revision_state"]
     signed = state["payload"]
     b_version = base["b_version_no"]
@@ -123,7 +133,7 @@ def call_b_revision(guide_id: int, base, request: RevisionRequest):
         "base_version": b_version,
         "generation_request": base["generation_request"],
         "revision_state": state,
-        "target": request.target.model_dump(),
+        "target": line["delete_target"] if request.edit.mode == "delete" else request.target.model_dump(),
         "edit": request.edit.model_dump(),
     }
 
@@ -200,15 +210,17 @@ def call_b_revision(guide_id: int, base, request: RevisionRequest):
             502: "교육 수정 서비스 응답을 확인할 수 없습니다. 잠시 뒤 다시 시도해 주세요.",
         }
         message = REVISION_REJECTIONS.get(safe_reason)
+        if not message and request.edit.mode == "delete" and client_status in {409, 422}:
+            fallback[client_status] = "이 문장을 삭제할 수 없습니다. 교육 검증 결과와 최신 안내문을 확인해 주세요."
         raise HTTPException(client_status, {
             "reason": safe_reason if message else "revision_reason_unavailable",
             "message": message or fallback[client_status],
         })
 
-    return validate_revision_candidate(guide_id, base, request.edit.mode, result)
+    return validate_revision_candidate(guide_id, base, request.edit.mode, result, request.target)
 
 
-def validate_revision_candidate(guide_id, base, mode, result):
+def validate_revision_candidate(guide_id, base, mode, result, target=None):
     b_version = base["b_version_no"]
     if (
         result.get("status") != "accepted"
@@ -223,7 +235,7 @@ def validate_revision_candidate(guide_id, base, mode, result):
     guide = result.get("guide_content")
     state = result.get("revision_state")
     validation = result.get("validation")
-    expected_scope = "rules_only" if mode == "direct" else "rules_semantic_objectives"
+    expected_scope = {"ai": "rules_semantic_objectives", "direct": "rules_only", "delete": "rules_signed_objectives"}[mode]
     if (
         not isinstance(guide, dict) or not isinstance(state, dict)
         or not isinstance(validation, dict)
@@ -265,8 +277,22 @@ def validate_revision_candidate(guide_id, base, mode, result):
     if (
         (draft.subject_id, draft.hadm_id) != (original["subject_id"], original["hadm_id"])
         or guide["confirmed_clinical_plan"] != original["confirmed_clinical_plan"]
+        or protected_revision_lines(content) != protected_revision_lines(original)
     ):
         raise HTTPException(502, "B 수정 후보의 환자·입원 또는 확정 임상정보가 변경됐습니다.")
+
+    if mode == "delete":
+        before = revision_line_texts(original)
+        after = revision_line_texts(content)
+        key = (target.category_id, target.block_id) if target else None
+        lines = before.get(key, [])
+        if not target or target.line_index >= len(lines):
+            raise HTTPException(502, "B 삭제 후보의 기준 문장을 확인할 수 없습니다.")
+        del lines[target.line_index]
+        if not lines:
+            del before[key]
+        if before != after:
+            raise HTTPException(502, "B 삭제 후보에 요청한 문장 외의 변경이 있습니다.")
 
    
     content.pop("c_final_review", None)
@@ -289,6 +315,25 @@ def validate_revision_candidate(guide_id, base, mode, result):
         "revision_state": state,
         "b_version_no": result["version"],
     }
+
+
+def revision_line_texts(guide):
+    return {
+        (category["category_id"], block["block_id"]): [line["text"] for line in block["lines"]]
+        for category in guide["composed_guide"]["categories"]
+        for block in category["blocks"]
+        if block["lines"]
+    }
+
+
+def protected_revision_lines(guide):
+    return [
+        (category["category_id"], block.get("kind"), block.get("heading"), block.get("clinical_refs"), line)
+        for category in guide["composed_guide"]["categories"]
+        for block in category["blocks"]
+        for line in block["lines"]
+        if protected_revision_line(block, line)
+    ]
 
 
 CATALOG_PATH = (
@@ -548,6 +593,8 @@ def generate_patient_education(subject_id: str, hadm_id: str, response: Response
         revision_state = raw_response.pop("revision_state", None)
         original = {**raw_response, "subject_id": subject_id, "hadm_id": hadm_id} if is_c2 else raw_response
         with contextmanager(get_write_connection)() as connection:
+            if is_c2:
+                lock_c2_education_basis(connection, subject_id, hadm_id)
             if prepare_generation(connection, subject_id, hadm_id) != education_payload:
                 raise HTTPException(409, "생성 중 예측 결과 또는 퇴원 계획이 변경되었습니다. 다시 확인해 주세요.")
             saved = store_generated(
@@ -580,6 +627,23 @@ def get_saved_guide(subject_id: str, hadm_id: str, response: Response):
 @router.get(GUIDE_PATH + "/history")
 def get_guide_history(subject_id: str, hadm_id: str, response: Response):
     return saved_guides(subject_id, hadm_id, response, history=True)
+
+
+@router.get(GUIDE_PATH + "/{guide_id}/versions/{version_no}/print-access")
+def check_guide_print_access(subject_id: str, hadm_id: str, guide_id: int, version_no: int, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    with contextmanager(get_connection)() as connection:
+        check_admission(connection, subject_id, hadm_id)
+        version = read_guide_version(connection, hadm_id, guide_id, version_no)
+    if version is None:
+        raise HTTPException(404, "선택한 안내문 버전을 찾을 수 없습니다.")
+    basis = version["evaluation_basis"]
+    if basis is not None and not basis["current"]:
+        raise HTTPException(409, STALE_EVALUATION_MESSAGE)
+    if (version["review_status"], version["change_type"]) != ("confirmed", "confirmed"):
+        raise HTTPException(409, "최종 검토를 마친 시연용 확정본만 인쇄할 수 있습니다.")
+    return {"allowed": True}
+
 
 @router.post(GUIDE_PATH + "/{guide_id}/revisions", status_code=201)
 def create_revision_candidate(
@@ -651,7 +715,7 @@ def get_pending_guide_revision(
         row = connection.execute("""
             SELECT c.candidate_id, c.guide_id, c.base_c_version_no,
                    c.base_b_version_no, c.b_version_no, c.mode, c.status,
-                   c.guide_content,
+                   c.guide_content, c.target,
                    c.base_c_version_no <> (
                        SELECT max(v.version_no)
                        FROM cdss_demo.discharge_guide_versions AS v
@@ -660,7 +724,7 @@ def get_pending_guide_revision(
             FROM cdss_demo.discharge_guides AS g
             LEFT JOIN LATERAL (
                 SELECT candidate_id, guide_id, base_c_version_no,
-                       base_b_version_no, b_version_no, mode, status, guide_content
+                       base_b_version_no, b_version_no, mode, status, guide_content, target
                 FROM cdss_demo.discharge_guide_revision_candidates
                 WHERE guide_id = g.guide_id AND status = 'pending'
                 ORDER BY base_c_version_no DESC

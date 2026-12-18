@@ -83,3 +83,17 @@ Thumbs.db
 
 /cdss_patient_api/app/demo_001_request.json
 /cdss_patient_api/app/s5_demo_cases.json
+
+# Local deployment and database backups
+/run/
+/heartlink_backups/
+/backups/
+*.password
+*.backup
+*.dump.gz
+*.sql.gz
+*.sql.zip
+
+# Patient data exports
+/data/exports/
+/cdss_patient_api/data/exports/

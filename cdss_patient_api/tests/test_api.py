@@ -14,6 +14,8 @@ ADMISSION = {
     "hadm_id": "ADM-001",
     "admittime": datetime(2026, 11, 4, 10),
     "expected_discharge": None,
+    "attending_physician": None,
+    "department": None,
     "prior_admission_count": 2,
     "prior_admission_count_365d": 1,
     "has_prior_admission": 1,
@@ -59,6 +61,23 @@ class PatientApiTests(unittest.TestCase):
     def test_unknown_search_is_empty(self):
         self.database([])
         result = self.client.get('/patients', params={'subject_id':'DEMO-999'})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json(), {'items':[], 'total':0})
+
+    def test_current_roster_does_not_require_prediction_or_discharge_date(self):
+        fake = self.database([PATIENT])
+        result = self.client.get('/patients/current')
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json(), {'items':[{**PATIENT, 'birth_date': None}], 'total':1})
+        sql, _ = fake.calls[0]
+        self.assertIn('a.dischtime IS NULL', sql)
+        self.assertNotIn('expected_discharge', sql)
+        self.assertNotIn('c2_prediction_runs', sql)
+        self.assertNotIn('discharge_guides', sql)
+
+    def test_current_roster_empty(self):
+        self.database([])
+        result = self.client.get('/patients/current')
         self.assertEqual(result.status_code, 200)
         self.assertEqual(result.json(), {'items':[], 'total':0})
 

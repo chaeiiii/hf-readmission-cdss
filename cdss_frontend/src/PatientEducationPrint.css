@@ -50,7 +50,6 @@
   overflow-wrap: anywhere;
   word-break: keep-all;
 }
-.education-print-compact { font-size: 11pt; line-height: 1.5; }
 .education-print-header {
   border-top: 1.4mm solid #087c70;
   border-bottom: 1px solid #bcd6d0;
@@ -71,8 +70,8 @@
   border-radius: 2mm;
   font-size: 10pt;
   font-weight: 700;
+  background: #eaf5f2;
 }
-.education-print-status[data-confirmed="false"] { background: #eaf5f2; }
 .education-print-header h1 { margin: .8mm 0 1.8mm; color: #08685e; font-size: 23pt; line-height: 1.25; }
 .education-print-header dl {
   display: flex;
@@ -85,7 +84,7 @@
 .education-print-header dt { color: #416668; font-weight: 700; }
 .education-print-header dd { margin: 0; }
 
-.education-print-category { margin: 0 0 4.2mm; }
+.education-print-category { margin: 0 0 5mm; }
 .education-print-category h2 {
   margin: 0 0 1.3mm;
   padding-bottom: .6mm;
@@ -94,48 +93,28 @@
   font-size: 15pt;
   line-height: 1.28;
 }
-.education-print-block { margin: 0 0 1.35mm; }
-.education-print-block h3 { margin: 0 0 .45mm; font-size: 1em; line-height: 1.35; }
+.education-print-block { margin: 0 0 2mm; }
+.education-print-block h3 { margin: 0 0 1.2mm; font-size: 1em; line-height: 1.35; }
 .education-print-block h3 strong { margin-right: 1.8mm; color: #08685e; }
 .education-print-block p { margin: 0; white-space: pre-line; }
-.education-print-medication, .education-print-schedule, .education-print-priority {
-  margin-top: 1.5mm;
-  padding: .8mm 2mm;
+.education-print-block p + p { margin-top: 1.6mm; }
+.education-print-medication, .education-print-key-information, .education-print-priority {
+  margin-block: 2.5mm;
+  padding: 1.6mm 2.6mm;
   border-left: .6mm solid #90b5af;
 }
-.education-print-schedule, .education-print-priority {
+.education-print-key-information, .education-print-priority {
   border-left-color: #087c70;
   background: #f1f8f6;
+  box-decoration-break: clone;
 }
-.education-print-medication h3, .education-print-schedule h3 { color: #08685e; }
+.education-print-medication h3, .education-print-key-information h3 { color: #08685e; }
 .education-print-block .education-print-detail {
-  margin-bottom: .6mm;
+  margin-bottom: 1.6mm;
   font-weight: 700;
   color: #284e51;
 }
 .education-print-block .education-print-detail:last-child { margin-bottom: 0; }
-
-.education-print-compact .education-print-header { margin-bottom: 2.7mm; padding-block: 1.5mm 1.8mm; }
-.education-print-compact .education-print-header h1 { font-size: 21pt; }
-.education-print-compact .education-print-category { margin-bottom: 2.2mm; }
-.education-print-compact .education-print-category h2 { font-size: 13pt; margin-bottom: .9mm; }
-.education-print-compact .education-print-block { margin-bottom: .8mm; }
-.education-print-compact .education-print-medication,
-.education-print-compact .education-print-schedule,
-.education-print-compact .education-print-priority { margin-top: 1mm; }
-@media screen and (min-width: 780px), print {
-  .education-print-compact .education-print-prose,
-  .education-print-compact .education-print-prose .education-print-lines,
-  .education-print-compact .education-print-note .education-print-lines,
-  .education-print-compact .education-print-note h3,
-  .education-print-compact .education-print-lines p { display: inline; }
-  .education-print-compact .education-print-lines p::after { content: ' '; }
-  .education-print-compact .education-print-note .education-print-lines p + p::before { content: ' · '; }
-  .education-print-compact .education-print-note h3 { margin-inline-end: 2mm; }
-  .education-print-compact .education-print-block:has(.education-print-detail) h3 { display: inline; }
-  .education-print-compact .education-print-detail { display: inline; margin-inline-start: 2mm; }
-  .education-print-compact .education-print-detail + .education-print-lines { margin-top: .45mm; }
-}
 
 .education-print-footer {
   margin-top: 3mm;
@@ -174,8 +153,8 @@
   .education-print-output { display: block; page: heartlink-guide; }
   .education-print-sheet { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
   .education-print-footer { display: none; }
-  .education-print-header, .education-print-block { break-inside: avoid; }
+  .education-print-header { break-inside: avoid; }
   .education-print-category h2, .education-print-block h3,
   .education-print-detail:has(+ .education-print-lines) { break-after: avoid; }
-  .education-print-block p { orphans: 2; widows: 2; }
+  .education-print-block p { break-inside: avoid; orphans: 2; widows: 2; }
 }

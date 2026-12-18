@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import PatientEducationPrint, { type PrintPatient } from './PatientEducationPrint'
+import { formatEvaluationTime } from './c2Prediction'
 
-type GuideLine = { edit_fields?: { label: string | null; editable_body: string }; text: string; evidence_ids: string[]; module_ids?: string[]; manually_edited?: boolean; clinical_refs?: unknown[] }
+type GuideLine = { edit_fields?: { label: string | null; editable_body: string }; delete_target?: RevisionTarget; text: string; evidence_ids: string[]; module_ids?: string[]; manually_edited?: boolean; clinical_refs?: unknown[] }
 type GuideBlock = { block_id: string; heading: string | null; lines: GuideLine[]; kind?: string; clinical_refs?: unknown[] }
 type GuideCategory = { category_id: string; title: string; blocks: GuideBlock[] }
 type Evidence = {
@@ -31,7 +32,6 @@ type EducationDraft = {
 
 const RESPONSE_TIMEOUT_MS = 615_000
 const REQUEST_TIMEOUT_MS = 20_000
-const MAX_INSTRUCTION_LENGTH = 4000
 const GENERATION_ENABLED = import.meta.env.VITE_HEARTLINK_EDUCATION_GENERATION_ENABLED === '1'
 const quickInstructions = [
   ['쉬운 표현', '전문 용어를 풀어 환자가 이해하기 쉬운 표현으로 바꿔 주세요.'],
@@ -49,9 +49,10 @@ type Verification = {
   summary: { required?: ObjectiveSummary; optional?: ObjectiveSummary }
 }
 
-const verificationLabels: Record<string, string> = {
+const reviewLabels = new Map(Object.entries({
   // 검증 상태
   checks_passed: '통과',
+  assisted_support: '검토 보조 완료',
   needs_review: '검토 필요',
   not_applicable: '해당 없음',
   not_run: '미검증',
@@ -59,13 +60,14 @@ const verificationLabels: Record<string, string> = {
   // 정상 검증 결과
   supported_inclusion: '근거에 맞게 반영됨',
   optional_content_omitted: '선택 교육 생략',
-  optional_content_omitted_context_budget: '선택 교육 생략',
+  optional_content_omitted_context_budget: '분량 제한으로 선택 교육 생략',
 
   // 추가 검토 필요
   inclusion_not_verified: '교육 내용 반영 미확인',
+  objective_evidence_missing: '교육 목적 충족 근거 확인 필요',
   insufficient_evidence: '근거 부족',
   not_generated: '교육 내용 미생성',
-  required_content_missing: '필수 교육 누락',
+  required_content_missing: '필수 교육 내용 누락',
   unverified: '검증되지 않음',
 
   // 안전성 관련 검증 결과
@@ -74,61 +76,64 @@ const verificationLabels: Record<string, string> = {
   unsafe: '안전하지 않은 내용',
   unsupported: '근거 없는 내용',
   safety_issue: '안전성 문제',
-}
 
-const moduleLabels: Record<string, string> = {
+  // 교육 항목과 보류 사유
+  EDU_01a: '심부전 이해',
+  EDU_01b: '퇴원 후 치료 계획',
   EDU_02a: '약물 공통 교육',
+  EDU_02b: '퇴원 처방',
   EDU_02c: '약물별 복용 교육',
+  EDU_03a: '체중 측정과 기록',
+  EDU_03b: '체중 변화 관찰과 연락',
+  EDU_04a: '증상 관찰',
+  EDU_04b: '증상 변화 시 연락',
+  EDU_05a: '염분 섭취 관리',
+  EDU_06a: '염분·수분 섭취 지침',
+  EDU_06b: '수분 섭취량 관리',
   EDU_08a: '외래·추적검사 안내',
+  EDU_08b: '퇴원 후 자가관리와 외래 상담',
   EDU_08c: '추적 검사 교육',
-}
-
-const withheldReasonLabels: Record<string, string> = {
+  EDU_11b: '복약을 이어가는 방법',
+  confirmed_plan_missing: '확정된 계획 확인 필요',
   education_evidence_withheld: '교육 근거 확인 필요',
-  required_objectives_need_review: '필수 교육 내용 검토 필요',
-  optional_objectives_need_review: '선택 교육 내용 검토 필요',
-  optional_inclusion_not_verified: '선택 교육 반영 미확인',
-  optional_evidence_unverified: '선택 교육 근거 미검증',
-  optional_content_omitted: '선택 교육 생략',
-}
+  semantic_insufficient_evidence: '교육 내용을 뒷받침할 근거 부족',
+  model_omitted_supplement: '보충 교육 생략',
+  required_objectives_need_review: '필수 교육 목적 충족 여부 확인 필요',
+  optional_objectives_need_review: '선택 교육 내용 검토 권장',
+  optional_inclusion_not_verified: '선택 교육 반영 여부 검토 권장',
+  optional_evidence_unverified: '선택 교육 근거 검토 권장',
 
-const reviewReasonLabels: Record<string, string> = {
+  // 의료진 검토 사유
   manual_review_pending: '의료진 검토 대기',
   supported: '근거에 부합',
   confirmed_test_purpose_evidence_missing: '검사 목적을 설명할 근거 부족',
   uncoded_confirmed_test: '코드 미확인 검사',
+}))
+
+function formatReviewMessage(message: string, moduleLabels?: ReadonlyMap<string, string>) {
+  return message.replace(/\b[A-Za-z][A-Za-z0-9_]*\b/g,
+    token => reviewLabels.get(token) ?? moduleLabels?.get(token) ?? token)
 }
 
-function formatReviewMessage(message: string) {
-  const labels = {
-    ...moduleLabels,
-    ...verificationLabels,
-    ...withheldReasonLabels,
-    ...reviewReasonLabels,
+function VerificationResults({ version, clinicianReviewed }: { version: Version; clinicianReviewed: boolean }) {
+  const verification = version.verification
+  const label = (status: string | null, reviewLabel: string) => {
+    if (status == null) return '정보 없음'
+    if (status === 'needs_review') return reviewLabel
+    return reviewLabels.get(status) ?? `상태 확인 필요 (${status})`
   }
 
-  return message.replace(
-    /\b[A-Za-z][A-Za-z0-9_]*\b/g,
-    token => labels[token] ?? token
-  )
-}
-
-function VerificationResults({ version }: { version: Version }) {
-  const verification = version.verification
-  const label = (status: string | null) =>
-    status == null ? '정보 없음' : verificationLabels[status] ?? '상태 확인 필요'
-
   const checks = [
-    { name: '규칙 검증', status: verification.rule_status },
-    { name: '필수 교육', status: verification.required_status },
-    { name: '선택 교육', status: verification.optional_status },
+    { name: '규칙 검증', status: verification.rule_status, reviewLabel: '검토 필요' },
+    { name: '필수 교육', status: verification.required_status, reviewLabel:
+      clinicianReviewed && version.confirmation_blockers.length === 0 ? '의료진 검토 완료' : '충족 여부 확인 필요' },
+    { name: '선택 교육', status: verification.optional_status, reviewLabel: '검토 권장' },
   ]
 
-  const pendingChecks = checks.filter(check => label(check.status) !== '통과')
   const manualEdit = version.change_type === 'manual_edit'
 
   const allPassed =
-    pendingChecks.length === 0 &&
+    checks.every(check => check.status === 'checks_passed' || check.status === 'not_applicable') &&
     !verification.legacy &&
     !manualEdit
 
@@ -136,43 +141,56 @@ function VerificationResults({ version }: { version: Version }) {
     <div className="workbench-verification-summary">
       <strong>자동 검증 결과</strong>
       <strong className={allPassed ? 'verification-pass' : 'verification-review'}>
-        {manualEdit ? '자동 재검증 미실행' : allPassed ? '통과' : '확인 필요'}
+        {manualEdit ? '직접 수정 후 검증' : allPassed ? '통과' : '확인 필요'}
       </strong>
     </div>
 
     {verification.legacy &&
       <p className="field-hint">이전 검증 기준으로 생성된 저장본입니다.</p>}
 
-    {manualEdit &&
-      <p className="field-hint">직접 수정한 내용은 의료진의 최종 검토가 필요합니다.</p>}
+    <ul className="education-confirmation">
+      {checks.map(check => <li key={check.name}>{check.name}: {label(check.status, check.reviewLabel)}</li>)}
+    </ul>
+  </>
+}
 
-    {!manualEdit && pendingChecks.length > 0 &&
-      <ul className="education-confirmation">
-        {pendingChecks.map(check =>
-          <li key={check.name}>
-            {check.name}: {label(check.status)}
-          </li>
-        )}
-      </ul>}
+function ReviewActions({ draft, version, clinicianReviewed }: {
+  draft: EducationDraft; version: Version; clinicianReviewed: boolean
+}) {
+  const moduleLabels = new Map(draft.composed_guide.categories.flatMap(category =>
+    category.blocks.flatMap(block => block.lines.flatMap(line =>
+      (line.module_ids ?? []).map(id => [id, category.title] as const)))))
+  const format = (reason: string) => formatReviewMessage(reason, moduleLabels)
+  const blockers = new Set(version.confirmation_blockers.map(format))
+  const pending = new Set((version.clinician_review_pending ?? []).map(format))
+  const recommendations = new Set(version.review_recommendations.map(format))
+  for (const reason of blockers) recommendations.delete(reason)
+  if (!blockers.size && !pending.size && !recommendations.size) return null
 
-    {version.confirmation_blockers.length > 0 && <>
+  return <section className="workbench-review-actions" aria-label="검토할 사항">
+    {blockers.size > 0 && <>
       <h3 className="verification-review">확정 전 필수 확인 사항</h3>
       <ul className="education-confirmation">
-        {version.confirmation_blockers.map(reason =>
-          <li key={reason}>{formatReviewMessage(reason)}</li>
-        )}
+        {[...blockers].map(reason => <li key={reason}>{reason}</li>)}
       </ul>
     </>}
 
-    {version.review_recommendations.length > 0 && <>
-      <h3>추가 확인 권장 사항</h3>
+    {pending.size > 0 && (clinicianReviewed
+      ? <p role="status">의료진 최종 검토 완료</p>
+      : <>
+        <h3>의료진 최종 검토 대기</h3>
+        <ul className="education-confirmation">
+          {[...pending].map(reason => <li key={reason}>{reason}</li>)}
+        </ul>
+      </>)}
+
+    {recommendations.size > 0 && <>
+      <h3>추가 검토 권장 사항</h3>
       <ul className="education-confirmation">
-        {version.review_recommendations.map(reason =>
-          <li key={reason}>{formatReviewMessage(reason)}</li>
-        )}
+        {[...recommendations].map(reason => <li key={reason}>{reason}</li>)}
       </ul>
     </>}
-  </>
+  </section>
 }
 
 const basicEducationIds = new Set(['EDU_01', 'EDU_03', 'EDU_04', 'EDU_05', 'EDU_06', 'EDU_07'])
@@ -189,9 +207,10 @@ function isEditableLine(block: GuideBlock, line: GuideLine) {
   return (block.kind === 'medication' || block.kind === 'test') && !!line.evidence_ids?.length && !!line.module_ids?.length
 }
 
-function Guide({ draft, activeKey, renderActions }: {
+function Guide({ draft, activeKey, deletedKey, renderActions }: {
   draft: EducationDraft
   activeKey?: string
+  deletedKey?: string
   renderActions: (key: string) => ReactNode
 }) {
   const area = useRef<HTMLDivElement>(null)
@@ -218,15 +237,15 @@ function Guide({ draft, activeKey, renderActions }: {
       return <section className={'workbench-education-group workbench-education-' + group} key={group}>
         {!singleDisclosure && <h3>{title}</h3>}
         {categories.map(category => <details className="workbench-disclosure workbench-education-item" key={category.category_id}>
-          <summary>{singleDisclosure ? title : category.title}</summary>
+          <summary>{(singleDisclosure ? title : category.title).replace(/\s*\(합성 데이터\s*·\s*시연용\)/g, '')}</summary>
           <div className="workbench-education-body">
             {category.blocks.map(block => <div className={priority.has(block.block_id) ? 'education-block education-priority' : 'education-block'} key={block.block_id}>
               {block.heading && <h4>{block.heading}</h4>}
               {block.lines.map((line, index) => {
                 const key = lineKey(category, block, index)
                 return <div className="workbench-education-line" data-revision-active={key === activeKey || undefined} key={key}>
-                  <p>{line.text}</p>
-                  {line.manually_edited && <p className="education-reference">의료진 수정 문구 · 기존 근거 자동 검증 미적용</p>}
+                  <p>{key === deletedKey ? <del>{line.text}</del> : line.text}</p>
+                  {line.manually_edited && <p className="education-reference">의료진 직접 수정</p>}
                   {renderActions(key)}
                 </div>
               })}
@@ -238,27 +257,35 @@ function Guide({ draft, activeKey, renderActions }: {
   </div>
 }
 
-function ClinicianReview({ draft, version }: { draft: EducationDraft; version: Version }) {
+function ClinicianReview({ draft, version, clinicianReviewed }: { draft: EducationDraft; version: Version; clinicianReviewed: boolean }) {
   const cited = new Set(draft.composed_guide.categories.flatMap(category =>
     category.blocks.flatMap(block => block.lines.flatMap(line => line.manually_edited ? [] : line.evidence_ids))))
   const evidence = draft.evidence_sources.filter(source => cited.has(source.knowledge_id))
-  return <aside className="workbench-evidence education-evidence" aria-label="참고 근거 및 검증 결과">
-    <details className="workbench-disclosure workbench-evidence-fold">
-      <summary>참고 근거 보기 ({evidence.length}건)</summary>
-    {evidence.length > 0 ? <ul className="education-sources">
-      {evidence.map((source, index) => <li key={`${source.knowledge_id}/${source.source_id}/${index}`}>
-        <strong>{source.knowledge_id}</strong>{' '}
-        {source.official_url && /^https?:\/\//i.test(source.official_url)
-          ? <a href={source.official_url} target="_blank" rel="noreferrer">{source.document}</a>
-          : source.document}
-        {source.locator?.pdf_pages?.length ? <span>PDF {source.locator.pdf_pages.join(', ')}쪽</span> : null}
-        {source.locator?.section && <span>{source.locator.section}</span>}
-      </li>)}
-    </ul> : <p className="field-hint">본문에 연결된 참고 근거가 없습니다.</p>}
-    </details>
-    <VerificationResults version={version} />
-  </aside>
+  return <details className="workbench-disclosure">
+    <summary>참고 근거·상세 검증 결과</summary>
+    <div className="workbench-evidence education-evidence">
+      <VerificationResults version={version} clinicianReviewed={clinicianReviewed} />
+      <h3>참고 근거 ({evidence.length}건)</h3>
+      {evidence.length ? <ul className="education-sources">
+        {evidence.map((source, index) => <li key={`${source.knowledge_id}/${source.source_id}/${index}`}>
+          {source.official_url && /^https?:\/\//i.test(source.official_url)
+            ? <a href={source.official_url} target="_blank" rel="noreferrer">{source.document}</a>
+            : source.document}
+          {source.locator?.pdf_pages?.length ? <span>PDF {source.locator.pdf_pages.join(', ')}쪽</span> : null}
+          {source.locator?.section && <span>{source.locator.section}</span>}
+        </li>)}
+      </ul> : <p className="field-hint">본문에 연결된 참고 근거가 없습니다.</p>}
+    </div>
+  </details>
 }
+
+export type GuideEvaluationBasis = {
+  prediction_time: string | null
+  expected_discharge: string | null
+  current: boolean
+}
+
+type CurrentEvaluation = { predictionTime?: string; expectedDischarge: string | null; predictionIssue?: string; requiresC2Evaluation?: boolean }
 
 type Version = {
   guide_id: number
@@ -266,23 +293,58 @@ type Version = {
   version_no: number
   generation_no: number
   model_version?: string
+  evaluation_basis?: GuideEvaluationBasis | null
   change_type: 'generated' | 'manual_edit' | 'ai_edit' | 'confirmed'
+  revision_mode?: RevisionEdit['mode'] | null
   review_status: 'pending_review' | 'confirmed'
   reviewer_label: string | null
   review_note: string | null
   created_at: string
   guide_content: EducationDraft
   confirmation_blockers: string[]
+  clinician_review_pending?: string[]
   review_recommendations: string[]
   verification: Verification
 }
 type SavedGuides = { latest: Version | null; confirmed: Version | null }
+
+export type EducationHeaderStatus =
+  | '조회 중' | '미생성' | '생성 중' | '검토 중' | '검토 필요' | '최종 검토 완료' | '시연용 확정' | '재생성 필요' | '확인 불가'
+
+function previousEvaluation(version: { model_version?: string; evaluation_basis?: GuideEvaluationBasis | null } | null | undefined,
+  current?: CurrentEvaluation) {
+  const basis = version?.evaluation_basis
+  if (!basis) return version?.model_version === 'C2_48H_FP32_V1'
+  return !basis.current || !!(current && (current.predictionIssue || current.predictionTime !== basis.prediction_time ||
+    current.expectedDischarge !== basis.expected_discharge))
+}
+
+export function getEducationHeaderStatus(latest: {
+  review_status: string
+  change_type: string
+  confirmation_blockers?: string[]
+  model_version?: string
+  evaluation_basis?: GuideEvaluationBasis | null
+} | null | undefined, current?: CurrentEvaluation): Exclude<EducationHeaderStatus, '조회 중' | '생성 중' | '최종 검토 완료'> {
+  if (latest === null) return '미생성'
+  if (previousEvaluation(latest, current)) return '재생성 필요'
+  if (latest?.review_status === 'confirmed' && latest.change_type === 'confirmed') return '시연용 확정'
+  if (latest?.review_status === 'pending_review') {
+    return latest.confirmation_blockers?.length ? '검토 필요' : '검토 중'
+  }
+  return '확인 불가'
+}
 type RevisionTarget = { category_id: string; block_id: string; line_index: number }
+type RevisionEdit =
+  | { mode: 'ai'; instruction: string }
+  | { mode: 'direct'; replacement_body: string }
+  | { mode: 'delete' }
 type RevisionCandidate = {
   candidate_id: string
   guide_id: number
   base_c_version_no: number
-  mode: 'ai' | 'direct'
+  mode: RevisionEdit['mode']
+  target?: RevisionTarget
   status: 'pending'
   stale?: boolean
   guide_content: EducationDraft
@@ -303,10 +365,36 @@ type RevisionSnapshot = {
 type RevisionEditor = {
   versionId: number
   targetKey: string
-  mode: 'ai' | 'direct'
+  mode: 'ai' | 'direct' | null
   instruction: string
   replacementBody: string
 }
+type TemporaryReview = { note: string; editor: RevisionEditor | null }
+
+function temporaryReviewKey(endpoint: string, versionId: number) {
+  return JSON.stringify(['heartlink:temporary-review', endpoint, versionId])
+}
+
+function readTemporaryReview(endpoint: string, versionId: number): TemporaryReview | null {
+  try {
+    const stored: Partial<TemporaryReview> | null =
+      JSON.parse(sessionStorage.getItem(temporaryReviewKey(endpoint, versionId)) ?? 'null')
+    if (typeof stored?.note !== 'string') return null
+    const editor = stored.editor
+    return { note: stored.note.slice(0, 2000), editor:
+      editor?.versionId === versionId && typeof editor.targetKey === 'string' && typeof editor.replacementBody === 'string'
+        ? { ...editor, mode: null, replacementBody: editor.replacementBody.slice(0, 4000),
+            instruction: quickInstructions.some(([, instruction]) => instruction === editor.instruction) ? editor.instruction : '' }
+        : null }
+  } catch {
+    return null
+  }
+}
+
+function targetKey(target: RevisionTarget) {
+  return JSON.stringify([target.category_id, target.block_id, target.line_index])
+}
+
 const changeLabels = { generated: '생성', manual_edit: '직접 수정', ai_edit: 'AI 수정', confirmed: '확정' }
 const jsonHeaders = { 'Content-Type': 'application/json' }
 
@@ -319,6 +407,8 @@ function guideLines(draft: EducationDraft) {
       text: line.text,
       editFields: line.edit_fields,
       editable: isEditableLine(block, line),
+      deleteTarget: line.delete_target && targetKey(line.delete_target) === lineKey(category, block, index)
+        ? line.delete_target : undefined,
     }))))
 }
 
@@ -329,12 +419,16 @@ function lineKey(category: GuideCategory, block: GuideBlock, index: number) {
 function revisionChanges({ candidate, base }: PendingRevision) {
   if (!base) return []
   const before = new Map(guideLines(base.guide_content).map(line => [line.key, line]))
+  if (candidate.mode === 'delete') {
+    const line = candidate.target && before.get(targetKey(candidate.target))
+    return line ? [{ key: line.key, label: line.label, before: line.text, after: undefined, deleted: true }] : []
+  }
   const after = new Map(guideLines(candidate.guide_content).map(line => [line.key, line]))
   return [...new Set([...before.keys(), ...after.keys()])].flatMap(key => {
     const original = before.get(key)
     const revised = after.get(key)
     if (original?.text === revised?.text) return []
-    return [{ key, label: (original ?? revised)?.label, before: original?.text, after: revised?.text }]
+    return [{ key, label: (original ?? revised)?.label, before: original?.text, after: revised?.text, deleted: false }]
   })
 }
 
@@ -343,8 +437,9 @@ function RevisionComparison({ changes }: { changes: ReturnType<typeof revisionCh
     {changes.map(change => <li key={change.key}>
       <h4>{change.label}</h4>
       <dl className="revision-comparison">
-        <div><dt>수정 전</dt><dd>{change.before ?? '문구 없음'}</dd></div>
-        <div><dt>수정 후</dt><dd>{change.after ?? '문구 없음'}</dd></div>
+        <div><dt>{change.deleted ? '삭제 대상' : '수정 전'}</dt>
+          <dd>{change.deleted ? <del>{change.before}</del> : change.before ?? '문구 없음'}</dd></div>
+        <div><dt>{change.deleted ? '반영 후' : '수정 후'}</dt><dd>{change.deleted ? '문장 삭제' : change.after ?? '문구 없음'}</dd></div>
       </dl>
     </li>)}
   </ul>
@@ -386,7 +481,8 @@ function checkVersion(version: Version, subjectId: string, admissionId: string) 
 }
 
 function checkCandidate(candidate: RevisionCandidate, version: Version) {
-  if (candidate.guide_id !== version.guide_id || candidate.status !== 'pending') {
+  if (candidate.guide_id !== version.guide_id || candidate.status !== 'pending' ||
+      (candidate.mode === 'delete' && !candidate.target)) {
     throw new ApiError(502, '선택한 안내문의 대기 후보인지 확인할 수 없습니다.')
   }
   checkDraft(candidate.guide_content, version.guide_content.subject_id, version.guide_content.hadm_id)
@@ -412,12 +508,15 @@ async function readPendingRevision(endpoint: string, latest: Version, signal: Ab
   return { ...snapshot, pending: { candidate, base } }
 }
 
-export default function PatientEducationDraft({ apiBase, subjectId, admissionId, printPatient, onInteractionChange }: {
+export default function PatientEducationDraft({ apiBase, subjectId, admissionId, printPatient, currentEvaluation,
+  onInteractionChange, onStatusChange }: {
   apiBase: string
   subjectId: string
   admissionId: string
   printPatient: PrintPatient
+  currentEvaluation: CurrentEvaluation
   onInteractionChange: (dirty: boolean, busy: boolean) => void
+  onStatusChange?: (status: EducationHeaderStatus) => void
 }) {
   const endpoint = `${apiBase}/patients/${encodeURIComponent(subjectId)}/admissions/${encodeURIComponent(admissionId)}/patient-education`
   const [saved, setSaved] = useState<SavedGuides | null>(null)
@@ -433,6 +532,8 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
   const [reviewerDraft, setReviewerDraft] = useState(reviewer)
   const [reviewerEditing, setReviewerEditing] = useState(!reviewer.trim())
   const [note, setNote] = useState('')
+  const [noteOpen, setNoteOpen] = useState(false)
+  const [temporaryReview, setTemporaryReview] = useState<TemporaryReview | null>(null)
   const [reviewedVersion, setReviewedVersion] = useState<number | null>(null)
   const [action, setAction] = useState('')
   const [error, setError] = useState('')
@@ -440,6 +541,8 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
   const [message, setMessage] = useState('')
   const [generationApiRestriction, setGenerationApiRestriction] = useState('')
   const generationReasonId = useId()
+  const reviewHelpId = useId()
+  const editPanelId = useId()
   const activeRequest = useRef<AbortController | null>(null)
   const versionStatusRef = useRef<HTMLParagraphElement>(null)
   const focusVersionAfterSelection = useRef(false)
@@ -447,6 +550,9 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
   const reviewed = latest != null && reviewedVersion === latest.version_id
   const displayed = viewed ?? latest
   const draft = displayed?.guide_content
+  const outdated = previousEvaluation(displayed, currentEvaluation)
+  const evaluationKey = JSON.stringify([currentEvaluation.expectedDischarge, currentEvaluation.predictionTime, currentEvaluation.predictionIssue])
+  const observedEvaluation = useRef(evaluationKey)
   const revision = revisionSnapshot?.versionId === latest?.version_id ? revisionSnapshot : null
   const revisionPending = viewed ? null : revision?.pending
   const candidate = revisionPending?.candidate
@@ -454,19 +560,27 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
   const editing = !!latest && !viewed && editingVersionId === latest.version_id && !candidate
   const editor = editing && revisionEditor?.versionId === latest.version_id ? revisionEditor : null
   const revisionOpen = editing || !!candidate
-  const showFinalReview = !!latest && !viewed && !revisionOpen && latest.review_status !== 'confirmed'
+  const showFinalReview = !!latest && !viewed && !revisionOpen && !outdated && latest.review_status !== 'confirmed'
+  const clinicianReviewed = displayed?.review_status === 'confirmed' || (showFinalReview && reviewed)
   const canConfirm = showFinalReview && !action && reviewed && !reviewerEditing && !!reviewer.trim()
     && latest.confirmation_blockers.length === 0
-  const allowedTargetKeys = new Set((revision?.editableTargets ?? []).map(target =>
-    JSON.stringify([target.category_id, target.block_id, target.line_index])))
+  const allowedTargetKeys = new Set(revision?.editableTargets?.map(targetKey))
   const lines = draft ? guideLines(draft) : []
   const editableLines = lines.filter(line => line.editable && allowedTargetKeys.has(line.key))
+  const canEditGuide = editableLines.length > 0 || lines.some(line => line.deleteTarget)
   const selectedTarget = editableLines.find(line => line.key === editor?.targetKey)
-  const dirty = !!editor && (editor.mode === 'ai' ? !!editor.instruction.trim()
-    : !!editor.replacementBody.trim() && editor.replacementBody.trim() !== selectedTarget?.editFields?.editable_body)
+  const savedEditor = temporaryReview?.editor
+  const temporaryEditor = savedEditor && savedEditor.targetKey === editor?.targetKey ? savedEditor : null
+  const originalBody = selectedTarget?.editFields?.editable_body ?? ''
+  const editorDirty = !!editor && (editor.instruction !== (temporaryEditor?.instruction ?? '') ||
+    editor.replacementBody !== (temporaryEditor?.replacementBody ?? originalBody))
+  const dirty = editorDirty || (!!latest && note !== (temporaryReview?.note ?? latest.review_note ?? ''))
+  const canCreateRevision = !!selectedTarget && (editor?.mode === 'ai' ? !!editor.instruction
+    : editor?.mode === 'direct' && !!editor.replacementBody.trim() && editor.replacementBody.trim() !== originalBody.trim())
   const writing = action === '초안 생성' || action === '확정' || action === 'AI 후보 생성' || action === '직접 수정 후보 생성' ||
-    action === '후보 반영' || action === '후보 취소'
+    action === '삭제 후보 생성' || action === '후보 반영' || action === '후보 취소'
   const generationReason = !GENERATION_ENABLED ? 'B 교육 API 연결 설정이 필요합니다. 저장된 안내문은 조회할 수 있습니다.'
+    : currentEvaluation.requiresC2Evaluation && !currentEvaluation.predictionTime ? '최초 위험도 평가가 완료되면 초안을 생성할 수 있습니다.'
     : generationApiRestriction || (!saved ? '저장본 조회 후 초안을 생성할 수 있습니다.'
       : viewed ? '최신 버전으로 돌아가면 초안을 다시 생성할 수 있습니다.'
       : revisionOpen ? '수정을 닫거나 대기 중인 후보를 처리한 뒤 초안을 다시 생성할 수 있습니다.' : '')
@@ -530,10 +644,12 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
         throw new Error('수정 허용 목록의 버전을 확인할 수 없습니다.')
       }
 
-      setRevisionSnapshot({
+      const updated = {
         ...snapshot,
         editableTargets: result.editable_targets,
-      })
+      }
+      setRevisionSnapshot(updated)
+      return updated
     } catch (failure) {
       if (signal.aborted) throw failure
 
@@ -545,6 +661,7 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
             ? failure.message
             : '수정 가능 문장을 확인할 수 없습니다.',
       })
+      return snapshot
     }
   }, [endpoint])
 
@@ -558,7 +675,22 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
     setHistory(null)
     setEditingVersionId(null)
     setRevisionEditor(null)
-    if (response.latest) await refreshPending(response.latest, signal)
+    setReviewedVersion(null)
+    const version = response.latest
+    const temporary = version ? readTemporaryReview(endpoint, version.version_id) : null
+    const savedNote = temporary?.note ?? version?.review_note ?? ''
+    setTemporaryReview(temporary)
+    setNote(savedNote)
+    setNoteOpen(!!savedNote)
+    if (version) {
+      const snapshot: RevisionSnapshot = await refreshPending(version, signal)
+      const savedEditor = temporary?.editor
+      if (savedEditor && !snapshot.pending &&
+          snapshot.editableTargets?.some(target => targetKey(target) === savedEditor.targetKey)) {
+        setEditingVersionId(version.version_id)
+        setRevisionEditor(savedEditor)
+      }
+    }
   }, [endpoint, subjectId, admissionId, refreshPending])
 
   useEffect(() => {
@@ -569,6 +701,38 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
       activeRequest.current = null
     }
   }, [reload, run])
+
+  useEffect(() => {
+    if (observedEvaluation.current === evaluationKey) return
+    observedEvaluation.current = evaluationKey
+    const controller = new AbortController()
+    void requestJson<SavedGuides>(endpoint, { signal: controller.signal }).then(result => {
+      if (controller.signal.aborted) return
+      const refreshBasis = (version: Version | null) => {
+        if (!version) return null
+        const match = [result.latest, result.confirmed].find(item => item?.guide_id === version.guide_id)
+        return match ? { ...version, evaluation_basis: match.evaluation_basis } : version
+      }
+      setSaved(current => current && { latest: refreshBasis(current.latest), confirmed: refreshBasis(current.confirmed) })
+      setViewed(refreshBasis)
+      setPreview(refreshBasis)
+      setHistory(current => current?.map(item => refreshBasis(item) ?? item) ?? null)
+    }).catch(() => { /* The current evaluation and the server print check still guard saved versions. */ })
+    return () => controller.abort()
+  }, [endpoint, evaluationKey])
+
+  const headerStatus: EducationHeaderStatus =
+    action === '초안 생성' ? '생성 중'
+      : action === '조회' ? '조회 중'
+      : previousEvaluation(saved?.latest, currentEvaluation) ? '재생성 필요'
+      : error ? '확인 불가'
+      : saved === null ? '조회 중'
+      : showFinalReview && reviewed && latest.confirmation_blockers.length === 0 ? '최종 검토 완료'
+      : getEducationHeaderStatus(saved.latest, currentEvaluation)
+
+  useEffect(() => {
+    onStatusChange?.(headerStatus)
+  }, [headerStatus, onStatusChange])
 
   useEffect(() => {
     onInteractionChange(dirty, writing)
@@ -612,10 +776,27 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
     setPreview(null)
     setHistory(null)
     setReviewedVersion(null)
-    setNote('')
+    setNote(version.review_note ?? '')
+    setNoteOpen(!!version.review_note)
+    setTemporaryReview(null)
     setEditingVersionId(null)
     setRevisionEditor(null)
     setRevisionSnapshot(null)
+  }
+
+  function saveTemporaryReview() {
+    if (!latest || viewed || action) return
+    const temporary = { note, editor: editor ?? savedEditor ?? null }
+    try {
+      sessionStorage.setItem(temporaryReviewKey(endpoint, latest.version_id), JSON.stringify(temporary))
+      setTemporaryReview(temporary)
+      setError('')
+      setErrorDetails(undefined)
+      setMessage('임시저장했습니다. 이 탭에서 같은 안내문을 다시 열면 이어서 검토할 수 있습니다.')
+    } catch {
+      setMessage('')
+      setError('브라우저 저장소를 사용할 수 없어 임시저장하지 못했습니다.')
+    }
   }
 
   function generateDraft() {
@@ -655,20 +836,17 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
   }
 
   function createRevision() {
-    if (!latest || viewed || !revision || candidate || !selectedTarget || !editor) return
+    if (!selectedTarget || !editor || !canCreateRevision) return
+    submitRevision(selectedTarget.target, editor.mode === 'ai'
+      ? { mode: 'ai', instruction: editor.instruction.trim() }
+      : { mode: 'direct', replacement_body: editor.replacementBody.trim() })
+  }
 
-    const instruction = editor.instruction.trim()
-    const replacementBody = editor.replacementBody.trim()
-
-    if (editor.mode === 'ai' && !instruction) return
-    if (editor.mode === 'direct' && !replacementBody) return
-
-    const edit = editor.mode === 'ai'
-      ? { mode: 'ai', instruction }
-      : { mode: 'direct', replacement_body: replacementBody }
+  function submitRevision(target: RevisionTarget, edit: RevisionEdit) {
+    if (!latest || viewed || !revision || candidate || action) return
 
     void run(
-      editor.mode === 'ai' ? 'AI 후보 생성' : '직접 수정 후보 생성',
+      edit.mode === 'delete' ? '삭제 후보 생성' : edit.mode === 'ai' ? 'AI 후보 생성' : '직접 수정 후보 생성',
       async signal => {
         const result = checkCandidate(
           await requestJson<RevisionCandidate>(
@@ -679,13 +857,14 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
               headers: jsonHeaders,
               body: JSON.stringify({
                 expected_version_no: latest.version_no,
-                target: selectedTarget.target,
+                target,
                 edit,
               }),
             }
           ),
           latest
         )
+        if (result.mode !== edit.mode) throw new ApiError(502, '안내문 변경 후보의 처리 방식을 확인할 수 없습니다.')
 
         setRevisionSnapshot({
           versionId: latest.version_id,
@@ -716,7 +895,9 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
           throw new ApiError(502, '반영된 안내문의 버전을 확인할 수 없습니다.')
         }
         displaySavedVersion(version)
-        setMessage(`수정본을 v${version.version_no}로 반영했습니다. 이 버전의 문구와 필수 항목을 다시 검토해 주세요.`)
+        setMessage(candidate.mode === 'delete'
+          ? `문장 삭제를 v${version.version_no}에 반영했습니다. 남은 교육 문구와 필수 항목을 검토해 주세요.`
+          : `수정본을 v${version.version_no}로 반영했습니다. 이 버전의 문구와 필수 항목을 다시 검토해 주세요.`)
         await refreshPending(version, signal)
       } else {
         const cancelled = await requestJson<{ candidate_id: string; status: 'cancelled' }>(url, { method: 'POST', signal })
@@ -725,7 +906,7 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
         }
         setRevisionEditor(null)
         setRevisionSnapshot(null)
-        setMessage('수정 후보를 취소했습니다.')
+        setMessage(candidate.mode === 'delete' ? '삭제 후보를 취소했습니다.' : '수정 후보를 취소했습니다.')
         await refreshPending(latest, signal)
       }
     }, { recover: reload })
@@ -734,8 +915,8 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
   function reviewFields() {
     return <>
       {reviewerEditing ? <div className="workbench-reviewer-entry">
-        <label htmlFor="reviewer">시연용 검토자 식별값</label>
-        <input id="reviewer" value={reviewerDraft} maxLength={80} disabled={!!action}
+        <input id="reviewer" aria-label="검토 담당자" placeholder="검토 담당자"
+          value={reviewerDraft} maxLength={80} disabled={!!action}
           onChange={event => setReviewerDraft(event.target.value)} />
         <button type="button" className="secondary-button" disabled={!!action || !reviewerDraft.trim()} onClick={() => {
           const value = reviewerDraft.trim()
@@ -743,16 +924,16 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
           setReviewer(value)
           setReviewerEditing(false)
         }}>검토자 등록</button>
-      </div> : <div className="draft-actions">
+      </div> : <div className="workbench-reviewer-entry">
         <span>검토자: {reviewer}</span>
         <button type="button" className="text-button" disabled={!!action} onClick={() => {
           setReviewerDraft(reviewer)
           setReviewerEditing(true)
         }}>변경</button>
       </div>}
-      <details className="review-note-section">
+      <details className="review-note-section" open={noteOpen} onToggle={event => setNoteOpen(event.currentTarget.open)}>
         <summary>검토 메모 추가 (선택)</summary>
-        <textarea id="review-note" aria-label="검토 메모" value={note} maxLength={2000} rows={2}
+        <textarea id="review-note" aria-label="검토 메모" value={note} maxLength={2000} rows={2} disabled={!!action}
           onChange={event => setNote(event.target.value)} />
       </details>
     </>
@@ -760,12 +941,13 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
 
   function candidateControls() {
     return <div className="workbench-inline-editor">
-      <p className="workbench-candidate-label">{candidate?.mode === 'ai' ? 'AI 수정 후보' : '직접 수정 후보'} · 반영 대기</p>
+      <p className="workbench-candidate-label">{candidate?.mode === 'delete' ? '문장 삭제 후보' : candidate?.mode === 'ai' ? 'AI 수정 후보' : '직접 수정 후보'} · 반영 대기</p>
+      {candidate?.mode === 'delete' && !stale && <p className="field-hint">반영하면 이 문장을 복원할 수 없습니다.</p>}
       {stale && <p className="field-hint">기준 버전이 바뀌었습니다. 후보를 취소한 뒤 최신 버전에서 다시 수정해 주세요.</p>}
       {!stale && reviewFields()}
-      <div className="draft-actions">
-        <button type="button" className="secondary-button" disabled={!!action} onClick={() => resolveRevision('cancel')}>후보 취소</button>
-        <button type="button" className="primary-button" disabled={!!action || stale || reviewerEditing || !reviewer.trim()} onClick={() => resolveRevision('apply')}>후보 반영</button>
+      <div className="draft-actions revision-actions">
+        <button type="button" className="secondary-button" disabled={!!action} onClick={() => resolveRevision('cancel')}>취소</button>
+        <button type="button" className="primary-button" disabled={!!action || stale || reviewerEditing || !reviewer.trim()} onClick={() => resolveRevision('apply')}>반영</button>
       </div>
     </div>
   }
@@ -777,48 +959,68 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
       {key === candidateKey && candidateControls()}
     </>
     if (editor && selectedTarget?.key === key) return <div className="workbench-inline-editor">
-      <div className="draft-actions" role="group" aria-label="수정 방법">
-        <button type="button" className="secondary-button" aria-pressed={editor.mode === 'ai'} disabled={!!action}
-          onClick={() => setRevisionEditor({ ...editor, mode: 'ai' })}>AI 수정</button>
-        <button type="button" className="secondary-button" aria-pressed={editor.mode === 'direct'} disabled={!!action}
-          onClick={() => setRevisionEditor({ ...editor, mode: 'direct' })}>직접 수정</button>
-      </div>
       {selectedTarget.editFields?.label && <p className="field-hint">{selectedTarget.editFields.label} · 라벨 수정 불가</p>}
-      {editor.mode === 'ai' ? <>
-        <div className="revision-presets" role="group" aria-label="빠른 수정 지시">
-          {quickInstructions.map(([label, instruction]) =>
-            <button key={label} type="button" className="secondary-button" disabled={!!action}
-              aria-pressed={editor.instruction === instruction}
-              onClick={() => setRevisionEditor({ ...editor, instruction })}>{label}</button>)}
-        </div>
-        <label htmlFor="revision-instruction">수정 지시</label>
-        <textarea id="revision-instruction" rows={3} maxLength={MAX_INSTRUCTION_LENGTH} value={editor.instruction}
-          autoFocus disabled={!!action} onChange={event => setRevisionEditor({ ...editor, instruction: event.target.value })} />
-      </> : <>
-        {!selectedTarget.editFields && <p className="field-hint">원문을 참고하여 라벨을 제외한 교육 본문만 입력해 주세요.</p>}
-        <label htmlFor="revision-replacement">수정할 교육 본문</label>
-        <textarea id="revision-replacement" rows={3} maxLength={4000} value={editor.replacementBody}
-          autoFocus disabled={!!action} onChange={event => setRevisionEditor({ ...editor, replacementBody: event.target.value })} />
-      </>}
-      <div className="draft-actions">
+      <div className="revision-methods" role="group" aria-label="수정 방법">
+        {([['ai', 'AI 수정'], ['direct', '직접 수정']] as const).map(([mode, label]) => {
+          const panelId = `${editPanelId}-${mode}`
+          const open = editor.mode === mode
+          return <div className="revision-method" key={mode}>
+            <button type="button" className="secondary-button" id={panelId + '-heading'} disabled={!!action}
+              aria-expanded={open} aria-controls={panelId}
+              onClick={() => setRevisionEditor({ ...editor, mode: open ? null : mode })}>{label}</button>
+            <div id={panelId} role="region" aria-labelledby={panelId + '-heading'} hidden={!open}>
+              {mode === 'ai' ? <div className="revision-presets" role="group" aria-label="AI 수정 방식">
+                {quickInstructions.map(([preset, instruction]) =>
+                  <button key={preset} type="button" className="secondary-button" disabled={!!action}
+                    aria-pressed={editor.instruction === instruction}
+                    onClick={() => setRevisionEditor({ ...editor, instruction })}>{preset}</button>)}
+              </div> : <>
+                {!selectedTarget.editFields && <p className="field-hint">원문을 참고하여 라벨을 제외한 교육 본문만 입력해 주세요.</p>}
+                <label htmlFor="revision-replacement">수정할 교육 본문</label>
+                <textarea id="revision-replacement" rows={3} maxLength={4000} value={editor.replacementBody}
+                  disabled={!!action} onChange={event => setRevisionEditor({ ...editor, replacementBody: event.target.value })} />
+              </>}
+            </div>
+          </div>
+        })}
+      </div>
+      <div className="draft-actions revision-actions">
         <button type="button" className="secondary-button" disabled={!!action} onClick={() => {
-          if (!dirty || window.confirm('입력 중인 수정 내용을 버리시겠습니까?')) setRevisionEditor(null)
+          if (!editorDirty || window.confirm('임시저장하지 않은 수정 내용을 버리시겠습니까?')) setRevisionEditor(null)
         }}>문구 수정 닫기</button>
-        <button type="button" className="primary-button" disabled={!!action || !dirty} onClick={createRevision}>
+        <button type="button" className="secondary-button" disabled={!!action} onClick={saveTemporaryReview}>임시저장</button>
+        {editor.mode && <button type="button" className="primary-button" disabled={!!action || !canCreateRevision} onClick={createRevision}>
           {writing ? '검증 중…' : editor.mode === 'ai' ? 'AI 후보 생성' : '수정 내용 검증'}
-        </button>
+        </button>}
       </div>
     </div>
     if (!editing || editor || !latest) return null
     const target = editableLines.find(line => line.key === key)
-    return target && <button type="button" className="text-button workbench-edit-line"
-      aria-label={target.label + ' 수정'} disabled={!!action} onClick={() => {
-        setError('')
-        setErrorDetails(undefined)
-        setMessage('')
-        setRevisionEditor({ versionId: latest.version_id, targetKey: key, mode: 'ai', instruction: '',
-          replacementBody: target.editFields?.editable_body ?? '' })
-      }}>수정</button>
+    const line = lines.find(item => item.key === key)
+    const deleteTarget = line?.deleteTarget
+    if (!target && !deleteTarget) return null
+    return <div className="workbench-line-actions">
+      {target && <button type="button" className="text-button workbench-edit-line"
+        aria-label={target.label + ' 수정'} disabled={!!action} onClick={() => {
+          setError('')
+          setErrorDetails(undefined)
+          setMessage('')
+          setRevisionEditor(savedEditor?.targetKey === key ? { ...savedEditor, mode: null }
+            : { versionId: latest.version_id, targetKey: key, mode: null, instruction: '',
+                replacementBody: target.editFields?.editable_body ?? '' })
+        }}>수정</button>}
+      {line && deleteTarget && <button type="button" className="text-button workbench-delete-line"
+        aria-label={line.label + ' 삭제'} title="문장 삭제" disabled={!!action} onClick={() => {
+          const prompt = ['이 문장의 삭제 후보를 만드시겠습니까?', '“' + line.text + '”',
+            '삭제를 반영하면 문장을 복원할 수 없습니다.'].join('\n\n')
+          if (window.confirm(prompt)) submitRevision(deleteTarget, { mode: 'delete' })
+        }}>
+        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none"
+          stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5" />
+        </svg>
+      </button>}
+    </div>
   }
 
   return <section className="workbench-education draft-editor" aria-labelledby="education-draft-title" aria-busy={!!action || (!saved && !error)}>
@@ -826,17 +1028,17 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
       <h2 id="education-draft-title">퇴원 교육</h2>
       <div className="workbench-education-header-actions">
         {latest && !viewed && !candidate && <button type="button" className="secondary-button"
-          aria-pressed={editing} disabled={!!action || (!editing && !editableLines.length)} onClick={() => {
+          aria-pressed={editing} disabled={!!action || (!editing && !canEditGuide)} onClick={() => {
             if (editing) {
-              if (dirty && !window.confirm('입력 중인 수정 내용을 버리시겠습니까?')) return
+              if (editorDirty && !window.confirm('임시저장하지 않은 수정 내용을 버리시겠습니까?')) return
               setEditingVersionId(null)
               setRevisionEditor(null)
             } else {
               setEditingVersionId(latest.version_id)
             }
-          }}>{editing ? '수정 종료' : '수정'}</button>}
+          }}>{editing ? '편집 종료' : '수정/삭제'}</button>}
         <button type="button" className="text-button" disabled={!!action} onClick={() => {
-          if (dirty && !window.confirm('입력 중인 수정 내용을 버리시겠습니까?')) return
+          if (dirty && !window.confirm('임시저장하지 않은 수정 내용이나 메모를 버리시겠습니까?')) return
           setRevisionEditor(null)
           void run('조회', reload)
         }}>저장본 다시 조회</button>
@@ -858,25 +1060,26 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
     {displayed && draft ? <>
       <div className="workbench-version-row">
         <p className="workbench-version" role="status" ref={versionStatusRef} tabIndex={-1}>
-          {viewed ? '이력 보기' : '최신 버전'} · 생성 {displayed.generation_no}회 · v{displayed.version_no} · {displayed.review_status === 'confirmed' ? '시연용 확정본' : '검토 중'}
+          {viewed ? '이력 보기' : outdated ? '이전 평가 기준' : '최신 버전'} · 생성 {displayed.generation_no}회 · v{displayed.version_no} · {displayed.review_status === 'confirmed' ? '확정본' : '검토 중'}
           {displayed.model_version && <span> · 생성 모델 {displayed.model_version}</span>}
+          {displayed.evaluation_basis?.prediction_time && <span> · 기준 평가 {formatEvaluationTime(displayed.evaluation_basis.prediction_time)}</span>}
         </p>
         {viewed && <button type="button" className="text-button" onClick={() => selectVersion(null)}>최신 버전 보기</button>}
       </div>
+      {outdated && <p className="notice" role="status">현재 C2 평가와 일치하지 않는 안내문입니다. 확정하거나 인쇄하려면 최신 평가로 초안을 다시 생성해 주세요.</p>}
       {!viewed && !revisionOpen && revision?.editableTargetsError && <p className="field-hint" role="status">
         이 저장본의 수정 가능 문장을 확인하지 못했습니다. {revision.editableTargetsError}
       </p>}
-      <Guide key={displayed.version_id} draft={draft} activeKey={candidateKey ?? editor?.targetKey} renderActions={renderLineActions} />
+      <Guide key={displayed.version_id} draft={draft} activeKey={candidateKey ?? editor?.targetKey}
+        deletedKey={candidate?.mode === 'delete' && !stale ? candidateKey : undefined} renderActions={renderLineActions} />
       {candidate && !candidateKey && <div className="workbench-inline-editor">
         {!changes.length && <p className="field-hint">{revisionPending?.base ? '비교할 변경 문구가 없습니다.' : '기준 버전을 불러오지 못해 전후 문구를 비교할 수 없습니다.'}</p>}
         {candidateControls()}
       </div>}
       {detachedChanges.length > 0 && <RevisionComparison changes={detachedChanges} />}
+      <ReviewActions draft={draft} version={displayed} clinicianReviewed={clinicianReviewed} />
       <div className="workbench-education-tools">
-        <details className="workbench-disclosure">
-          <summary>참고 근거·검증 결과</summary>
-          <ClinicianReview draft={draft} version={displayed} />
-        </details>
+        <ClinicianReview draft={draft} version={displayed} clinicianReviewed={clinicianReviewed} />
         <button type="button" className="text-button" disabled={!!action} onClick={() => {
           if (history) setHistory(null)
           else void run('이력 조회', async signal => {
@@ -890,7 +1093,7 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
       {history && <ul className="workbench-history education-list">
         {history.map(item => <li key={item.version_id}>
           <button type="button" className="text-button" disabled={!!action || dirty} onClick={() => selectVersion(item)}>
-            생성 {item.generation_no}회 · v{item.version_no} · {changeLabels[item.change_type]}
+            생성 {item.generation_no}회 · v{item.version_no} · {item.revision_mode === 'delete' ? '문장 삭제' : changeLabels[item.change_type]}
           </button> · {new Date(item.created_at).toLocaleString('ko-KR')}
           {item.reviewer_label && <span> · {item.reviewer_label}</span>}
           {item.review_note && <p>{item.review_note}</p>}
@@ -899,26 +1102,37 @@ export default function PatientEducationDraft({ apiBase, subjectId, admissionId,
       <div className="workbench-final-review">
         {showFinalReview && <>
           {reviewFields()}
-          {displayed.confirmation_blockers.length > 0 && <p className="field-hint">안내문 확정 전 필수 확인 사항을 확인해 주세요.</p>}
           <label className="final-review-check">
-            <input type="checkbox" checked={reviewed} disabled={!!action} onChange={event =>
+            <input type="checkbox" checked={reviewed} disabled={!!action} aria-describedby={reviewHelpId} onChange={event =>
               setReviewedVersion(event.target.checked ? displayed.version_id : null)} />
             <span>현재 버전의 문구와 필수 확인 항목을 최종 검토했습니다.</span>
           </label>
+          <p className="field-hint final-review-help" id={reviewHelpId}>
+            {displayed.revision_mode === 'delete' ? '문장 삭제 후 남은 교육 내용과 필수 확인 항목을 검토해 주세요.'
+              : displayed.change_type === 'manual_edit' ? '직접 수정한 문장은 표현과 근거를 의료진이 확인해 주세요.'
+              : displayed.change_type === 'ai_edit' ? 'AI 수정 문장이 기존 의미와 근거를 유지하는지 확인해 주세요.'
+              : '환자 정보와 교육 문구가 확정된 퇴원 계획과 일치하는지 확인해 주세요.'}
+          </p>
         </>}
         {displayed.guide_content.c_final_review && <p className="field-hint">v{displayed.guide_content.c_final_review.reviewed_version_no} 최종 검토 · {displayed.guide_content.c_final_review.reviewer_label}</p>}
         <div className="draft-actions workbench-final-actions">
           <span className="field-hint">실제 환자 제공 차단</span>
+          {!editor && (showFinalReview || candidate) && <button type="button" className="secondary-button"
+            disabled={!!action} onClick={saveTemporaryReview}>임시저장</button>}
           <button type="button" className="secondary-button" disabled={!!action} onClick={() => setPreview(displayed)}>출력 미리보기</button>
           {showFinalReview && <button type="button" className="primary-button"
             disabled={!canConfirm}
-            onClick={confirmGuide}>시연용 확정</button>}
+            onClick={confirmGuide}>확정</button>}
         </div>
       </div>
     </> : saved && action !== '초안 생성' && !error && <p className="field-hint">이 입원에 저장된 안내문이 없습니다.</p>}
     {preview && <PatientEducationPrint patient={printPatient} guide={preview.guide_content.composed_guide}
       confirmed={preview.review_status === 'confirmed' && preview.change_type === 'confirmed'}
-      compact={preview.guide_content.risk_policy.assigned_group !== '집중관리군'}
+      outdated={previousEvaluation(preview, currentEvaluation)}
+      onAuthorize={async signal => {
+        const result = await requestJson<{ allowed: boolean }>(`${endpoint}/${preview.guide_id}/versions/${preview.version_no}/print-access`, { signal })
+        if (result.allowed !== true) throw new Error('인쇄 가능 상태를 확인할 수 없습니다.')
+      }}
       onClose={() => setPreview(null)} />}
   </section>
 }

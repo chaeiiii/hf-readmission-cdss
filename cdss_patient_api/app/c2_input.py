@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -18,6 +19,7 @@ from app.readmission_prediction import KST, local_time
 
 router = APIRouter(prefix="/patients", tags=["C2 입력 미리보기"])
 DEMO_PATH = Path(__file__).resolve().parents[1] / "demo"
+C2_LOCK = "hashtext('heartlink-c2-demo')"
 LAB_CODES = ("creatinine", "bun", "sodium", "potassium", "hemoglobin", "wbc", "bicarbonate", "glucose")
 ECHO_FIELDS = ("echo_lvef", "echo_lvedd", "echo_la_dimen")
 RX_NAMES = {
@@ -132,6 +134,7 @@ class DemoCase(BaseModel):
     admission_id: str
     admittime: AwareDatetime
     prediction_time: AwareDatetime
+    original_expected_discharge_at: AwareDatetime | None = None
     prescription_inventory_available_at: AwareDatetime | None
     prescription_inventory_complete: bool
     labs: list[LabEvent]
@@ -266,14 +269,45 @@ def load_demo_cases() -> dict[str, DemoCase]:
     return cases
 
 
+# Explicit offsets applied to the isolated synthetic admissions on 2026-12-16.
+# Keep archived source files unchanged and never accept arbitrary date mismatches.
+DEMO_DATE_SHIFTS = dict(zip((f"D{i:03}" for i in range(1, 14)),
+                             (6, 5, 2, 3, 2, 0, 0, -1, -2, -4, -12, -13, -15)))
+
+
+def align_demo_case(subject: str, case: DemoCase, admitted: datetime) -> DemoCase | None:
+    if case.admittime == admitted:
+        return case
+    days = DEMO_DATE_SHIFTS.get(subject)
+    if days is None or case.admittime + timedelta(days=days) != admitted:
+        return None
+    delta = timedelta(days=days)
+
+    def shift(value):
+        if isinstance(value, datetime):
+            return value + delta
+        if isinstance(value, list):
+            return [shift(item) for item in value]
+        if isinstance(value, dict):
+            return {key: shift(item) for key, item in value.items()}
+        return value
+
+    return DemoCase.model_validate(shift(case.model_dump()))
+
+
+def evaluation_window(expected_discharge: date, admitted: datetime) -> tuple[datetime, datetime]:
+    discharge_at = datetime.combine(expected_discharge, time(6), tzinfo=KST)
+    return max(admitted, discharge_at - timedelta(hours=48)), discharge_at
+
+
 def verify_window(expected_discharge: date | None, admitted: datetime, cutoff: datetime) -> None:
     if expected_discharge is None:
         raise HTTPException(409, "C2 입력을 조회하려면 퇴원 예정일이 필요합니다.")
-    noon = datetime.combine(expected_discharge, time(12), tzinfo=KST)
-    if cutoff < max(admitted, noon - timedelta(hours=48)):
-        raise HTTPException(409, "입원 이후이며 퇴원 예정일 정오까지 48시간 이내인 시각이 필요합니다.")
-    if cutoff > noon:
-        raise HTTPException(409, "퇴원 예정일 정오 이후 처리 정책은 아직 확정되지 않았습니다.")
+    opens_at, closes_at = evaluation_window(expected_discharge, admitted)
+    if cutoff < opens_at:
+        raise HTTPException(409, f"입원 이후이며 퇴원 예정일 {closes_at:%H:%M} KST까지 48시간 이내인 시각이 필요합니다.")
+    if cutoff > closes_at:
+        raise HTTPException(409, f"퇴원 예정일 {closes_at:%H:%M} KST 이후에는 평가할 수 없습니다.")
 
 
 def is_isolated_c2_database(conn) -> bool:
@@ -283,28 +317,51 @@ def is_isolated_c2_database(conn) -> bool:
     return identity == {"db": "heartlink_history_demo", "port": 56217, "address": "127.0.0.1"}
 
 
-def read_c2_admission(conn, subject_id: str, hadm_id: str) -> dict:
-    admission = conn.execute("""
+def configured_c2_api_url() -> str | None:
+    if os.getenv("HEARTLINK_C2_DEMO") != "1":
+        return None
+    address = os.getenv("HEARTLINK_C2_API_URL", "").strip().rstrip("/")
+    try:
+        url = urlsplit(address)
+        if (url.scheme == "http" and url.hostname == "127.0.0.1" and url.port is not None
+                and not (url.path or url.query or url.fragment or url.username is not None)):
+            return address
+    except ValueError:
+        pass
+    return None
+
+
+def read_c2_admission(conn, subject_id: str, hadm_id: str, *, lock=False) -> dict:
+    query = """
         SELECT a.admittime, a.expected_discharge, p.age, p.gender
         FROM cdss_demo.admissions a
         JOIN cdss_demo.patients p USING (subject_id)
         WHERE a.subject_id = %s AND a.hadm_id = %s AND a.dischtime IS NULL
-    """, (subject_id, hadm_id)).fetchone()
+    """
+    if lock:
+        query += " FOR SHARE OF a"
+    admission = conn.execute(query, (subject_id, hadm_id)).fetchone()
     if admission is None:
         raise HTTPException(404, "선택한 환자의 현재 입원 정보를 찾을 수 없습니다.")
     return admission
 
 
-def build_demo_payload(
-    subject_id: str, hadm_id: str, admission: dict, demo_time: datetime | None = None,
-) -> C2Request:
+def matching_demo_case(subject_id: str, hadm_id: str, admitted: datetime) -> DemoCase:
     try:
         case = load_demo_cases().get(subject_id)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise HTTPException(503, "격리 C2 시연 원천 파일을 확인해 주세요.") from None
-    admitted = local_time(admission["admittime"])
-    if case is None or case.admission_id != hadm_id or case.admittime != admitted:
+    aligned = align_demo_case(subject_id, case, admitted) if case and case.admission_id == hadm_id else None
+    if aligned is None:
         raise HTTPException(409, "선택한 현재 입원과 C2 시연 원천 기록이 일치하지 않습니다.")
+    return aligned
+
+
+def build_demo_payload(
+    subject_id: str, hadm_id: str, admission: dict, demo_time: datetime | None = None,
+) -> C2Request:
+    admitted = local_time(admission["admittime"])
+    case = matching_demo_case(subject_id, hadm_id, admitted)
     cutoff = local_time(demo_time or case.prediction_time)
     verify_window(admission["expected_discharge"], admitted, cutoff)
     try:

@@ -1,10 +1,10 @@
 import ShapPrediction from './ShapPrediction'
-import { getAdmissionPrediction, getManagementGroup, type C2Results } from './c2Prediction'
+import { formatEvaluationTime, getAdmissionPrediction, getManagementGroup, type C2AdmissionResult, type C2Results } from './c2Prediction'
 import ExamResults, { type ExamData } from './ExamResults'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 import './App.css'
-import PatientEducationDraft from './PatientEducationDraft'
+import PatientEducationDraft, { getEducationHeaderStatus, type EducationHeaderStatus, type GuideEvaluationBasis } from './PatientEducationDraft'
 import PatientEvaluationList, { PatientSearch, type EvaluationFilter, type PatientEvaluation } from './PatientEvaluationList'
 import { getDischargeSchedule } from './dischargeSchedule'
 import OutcomesDashboard from './OutcomesDashboard'
@@ -139,9 +139,10 @@ function formatAdmissionDate(value: string) {
   return value.replace('T', ' ').slice(0, 16)
 }
 
-function DischargeScheduleFields({ schedule, saving, feedback, onChange, onReset, onSave }: {
+function DischargeScheduleFields({ schedule, saving, evaluationBusy, feedback, onChange, onReset, onSave }: {
   schedule: ReturnType<typeof getDischargeSchedule>
   saving: boolean
+  evaluationBusy: boolean
   feedback?: { message: string; failed: boolean }
   onChange: (date: string) => void
   onReset: () => void
@@ -154,14 +155,14 @@ function DischargeScheduleFields({ schedule, saving, feedback, onChange, onReset
     onSave()
   }}>
     <div className="discharge-schedule-fields">
-      <label>퇴원 예정 날짜<input type="date" value={date} max="9999-12-31" disabled={saving}
+      <label>퇴원 예정 날짜<input type="date" value={date} max="9999-12-31" disabled={saving || evaluationBusy}
         onChange={event => onChange(event.target.value)} /></label>
-      <button type="submit" className="secondary-button" disabled={!edited || saving}>
+      <button type="submit" className="secondary-button" disabled={!edited || saving || evaluationBusy}>
         {saving ? '저장 중…' : '예정일 저장'}
       </button>
-      {edited && <button type="button" className="text-button" onClick={onReset} disabled={saving}>입력 초기화</button>}
+      {edited && <button type="button" className="text-button" onClick={onReset} disabled={saving || evaluationBusy}>입력 초기화</button>}
     </div>
-    <p className="discharge-schedule-hint">퇴원 예정 48시간 이내 재입원 위험도 예측</p>
+    <p className="discharge-schedule-hint">※ 평가 가능 시점: 퇴원 예정 48시간 이내</p>
     {feedback && <p className={feedback.failed ? 'error-message' : 'field-hint'}
       role={feedback.failed ? 'alert' : 'status'}>{feedback.message}</p>}
   </form>
@@ -206,19 +207,12 @@ async function readPatient(subjectId: string, signal: AbortSignal, includeHistor
   return patient
 }
 
-async function loadScreeningRoster(c2: C2Results, signal: AbortSignal): Promise<SearchResponse> {
-  const candidateIds = [...new Set(c2.admissions.map(admission => admission.subject_id))].sort()
-  const patients = await Promise.allSettled(candidateIds.map(id => readPatient(id, signal)))
-  const active = patients.flatMap(result =>
-    result.status === 'fulfilled' && result.value.current_admissions.length ? [result.value] : [])
-  return { items: active, total: active.length }
-}
-
 function getDefaultAdmission(patient: PatientDetail, c2: C2Results | undefined) {
   const admissions = patient.current_admissions
   if (admissions.length === 1) return admissions[0]
   const matched = admissions.filter(admission => c2?.admissions.some(result =>
-    result.subject_id === patient.subject_id && result.hadm_id === admission.hadm_id))
+    result.subject_id === patient.subject_id && result.hadm_id === admission.hadm_id &&
+    (result.can_evaluate || result.result || result.latest_attempt_failed)))
   return matched.length === 1 ? matched[0] : undefined
 }
 
@@ -226,8 +220,51 @@ type GuideStatusResponse = {
   latest: {
     change_type: string
     review_status: string
+    model_version?: string
+    evaluation_basis?: GuideEvaluationBasis | null
+    confirmation_blockers?: string[]
     guide_content: { subject_id: string; hadm_id: string }
   } | null
+}
+
+type EvaluationWindow = { server_time: string; expected_discharge: string; opens_at: string; closes_at: string }
+
+function useEvaluationWindow(path: string | null, expectedDate?: string | null) {
+  const [reading, setReading] = useState<{ key: string; value: EvaluationWindow | null; receivedAt: number; now: number }>()
+  const key = path && expectedDate ? `${path}/${expectedDate}` : null
+  useEffect(() => {
+    if (!key || !path) return
+    const controller = new AbortController()
+    void getJson<EvaluationWindow>(path, controller.signal).then(value => {
+      if (!controller.signal.aborted) setReading({ key, value, receivedAt: performance.now(), now: Date.parse(value.server_time) })
+    }).catch(() => {
+      if (!controller.signal.aborted) setReading({ key, value: null, receivedAt: performance.now(), now: NaN })
+    })
+    return () => controller.abort()
+  }, [key, path])
+
+  const current = reading?.key === key ? reading?.value : null
+  const serverAtRead = current ? Date.parse(current.server_time) : NaN
+  const opens = current ? Date.parse(current.opens_at) : NaN
+  const closes = current ? Date.parse(current.closes_at) : NaN
+  const now = reading?.now ?? NaN
+  const validWindow = !!current && current.expected_discharge === expectedDate && [serverAtRead, opens, closes].every(Number.isFinite)
+  const next = validWindow && opens <= closes ? now < opens ? opens : now <= closes ? closes + 1 : null : null
+  useEffect(() => {
+    if (next === null || !reading) return
+    const remaining = next - (serverAtRead + performance.now() - reading.receivedAt)
+    const timer = window.setTimeout(() => {
+      const estimate = serverAtRead + performance.now() - reading.receivedAt
+      setReading(value => value === reading ? { ...reading, now: estimate } : value)
+    }, Math.min(Math.max(1, Math.ceil(remaining)), 2_147_000_000))
+    return () => window.clearTimeout(timer)
+  }, [next, reading, serverAtRead])
+
+  if (!key) return undefined
+  if (reading?.key !== key) return '서버의 평가 가능 시간을 확인 중입니다.'
+  if (!validWindow) return '서버의 평가 가능 시간을 확인할 수 없습니다. 환자 정보를 다시 조회해 주세요.'
+  if (opens > closes || now > closes) return '퇴원 예정일 기준 평가 가능 시간이 지났습니다.'
+  return now < opens ? `${formatEvaluationTime(current.opens_at)}부터 평가할 수 있습니다.` : undefined
 }
 
 async function readEvaluation(subjectId: string, c2: C2Results | undefined, signal: AbortSignal): Promise<PatientEvaluation> {
@@ -249,8 +286,8 @@ async function readEvaluation(subjectId: string, c2: C2Results | undefined, sign
     const latest = response.latest
     if (latest === null) result.guideStatus = '미생성'
     else if (latest?.guide_content?.subject_id === subjectId && latest.guide_content.hadm_id === admissionId) {
-      if (latest.review_status === 'confirmed' && latest.change_type === 'confirmed') result.guideStatus = '시연용 확정'
-      else if (latest.review_status === 'pending_review') result.guideStatus = '검토 중'
+      const status = getEducationHeaderStatus(latest)
+      result.guideStatus = status === '검토 필요' ? '검토 중' : status
     }
   } catch {
     // A failed lookup leaves the status unknown while the saved evaluation remains available.
@@ -258,14 +295,56 @@ async function readEvaluation(subjectId: string, c2: C2Results | undefined, sign
   return result
 }
 
-function PatientSupport({ patient, admission, predictionTime, intensive, onInteractionChange }: {
+function PatientSupport({ patient, admission, predictionTime, predictionIssue, requiresC2Evaluation, intensive, onInteractionChange }: {
   patient: Patient
   admission: Admission
   predictionTime?: string
+  predictionIssue?: string
+  requiresC2Evaluation: boolean
   intensive: boolean
   onInteractionChange: (dirty: boolean, busy: boolean) => void
 }) {
   const [educationActivated, setEducationActivated] = useState(false)
+  const [educationStatus, setEducationStatus] = useState<EducationHeaderStatus>('조회 중')
+  const expectedDischarge = admission.expected_discharge
+
+  useEffect(() => {
+    if (educationActivated) return
+    const controller = new AbortController()
+    const subjectId = patient.subject_id
+    const admissionId = admission.hadm_id
+    const path = '/patients/' + encodeURIComponent(subjectId) +
+      '/admissions/' + encodeURIComponent(admissionId) + '/patient-education'
+
+    async function readEducationStatus() {
+      try {
+        const response = await getJson<GuideStatusResponse>(path, controller.signal)
+        if (controller.signal.aborted) return
+        const latest = response.latest
+        if (latest === null) setEducationStatus('미생성')
+        else if (latest?.guide_content?.subject_id === subjectId && latest.guide_content.hadm_id === admissionId) {
+          setEducationStatus(getEducationHeaderStatus(latest, { predictionTime, predictionIssue, expectedDischarge }))
+        } else setEducationStatus('확인 불가')
+      } catch {
+        if (!controller.signal.aborted) setEducationStatus('확인 불가')
+      }
+    }
+    void readEducationStatus()
+    return () => controller.abort()
+  }, [educationActivated, patient.subject_id, admission.hadm_id, predictionTime, predictionIssue, expectedDischarge])
+
+  const statusColors: Record<EducationHeaderStatus, { color: string; backgroundColor: string }> = {
+    '조회 중': { color: '#475569', backgroundColor: '#e2e8f0' },
+    '미생성': { color: '#475569', backgroundColor: '#e2e8f0' },
+    '생성 중': { color: '#1d4ed8', backgroundColor: '#dbeafe' },
+    '검토 중': { color: '#92400e', backgroundColor: '#fef3c7' },
+    '검토 필요': { color: '#991b1b', backgroundColor: '#fee2e2' },
+    '최종 검토 완료': { color: '#166534', backgroundColor: '#dcfce7' },
+    '재생성 필요': { color: '#991b1b', backgroundColor: '#fee2e2' },
+    '시연용 확정': { color: '#166534', backgroundColor: '#dcfce7' },
+    '확인 불가': { color: '#475569', backgroundColor: '#e2e8f0' },
+  }
+
   return <aside className="workbench-support" aria-label="퇴원 관리 지원">
     <details className="workbench-checks workbench-disclosure clinical-history-reference" open={intensive}>
       <summary>주요 동반질환 | 과거 입원력</summary>
@@ -274,10 +353,22 @@ function PatientSupport({ patient, admission, predictionTime, intensive, onInter
     <details className="workbench-disclosure workbench-education-fold" onToggle={event => {
       if (event.currentTarget.open) setEducationActivated(true)
     }}>
-      <summary>퇴원 교육</summary>
+      <summary>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          퇴원 교육
+          <span role="status" style={{ ...statusColors[educationStatus], display: 'inline-block',
+            fontSize: '0.78em', fontWeight: 600, padding: '2px 8px', borderRadius: 999, whiteSpace: 'nowrap' }}>
+            {educationStatus === '검토 중' ? '검토 대기'
+              : educationStatus === '검토 필요' ? '필수 확인 필요'
+              : educationStatus === '시연용 확정' ? '확정'
+              : educationStatus}
+          </span>
+        </span>
+      </summary>
       {educationActivated && <PatientEducationDraft apiBase={API_BASE} subjectId={patient.subject_id} admissionId={admission.hadm_id}
         printPatient={{ name: patient.patient_name, subjectId: patient.subject_id, admissionId: admission.hadm_id, age: patient.age, sex: genderLabels[patient.gender] }}
-        onInteractionChange={onInteractionChange} />}
+        currentEvaluation={{ predictionTime, predictionIssue, expectedDischarge, requiresC2Evaluation }}
+        onInteractionChange={onInteractionChange} onStatusChange={setEducationStatus} />}
     </details>
   </aside>
 }
@@ -300,14 +391,17 @@ export default function App() {
   const [dischargeDrafts, setDischargeDrafts] = useState<Record<string, string>>({})
   const [dischargeSaving, setDischargeSaving] = useState(false)
   const [dischargeFeedback, setDischargeFeedback] = useState<{ context: string; message: string; failed: boolean }>()
+  const [evaluationBusy, setEvaluationBusy] = useState(false)
+  const [evaluationFeedback, setEvaluationFeedback] = useState<{ context: string; message: string; failed: boolean }>()
   const [guideBusy, setGuideBusy] = useState(false)
   const searchRequest = useRef<AbortController | null>(null)
   const detailRequest = useRef<AbortController | null>(null)
   const guideDirty = useRef(false)
+  const evaluationInFlight = useRef(false)
   const overviewTitle = useRef<HTMLHeadingElement>(null)
   const focusOverview = useRef(false)
   const overview = selectedId === null
-  const contextBusy = guideBusy || dischargeSaving
+  const contextBusy = guideBusy || dischargeSaving || evaluationBusy
 
   const loadPatients = useCallback(async (term: string) => {
     searchRequest.current?.abort()
@@ -319,7 +413,7 @@ export default function App() {
       const predictionResults = getJson<C2Results>('/patients/c2-results', controller.signal)
       const [data, results] = await Promise.all([
         term ? getJson<SearchResponse>('/patients?q=' + encodeURIComponent(term), controller.signal)
-          : predictionResults.then(results => loadScreeningRoster(results, controller.signal)),
+            : getJson<SearchResponse>('/patients/current', controller.signal),
         predictionResults.catch(() => undefined),
       ])
       if (searchRequest.current !== controller) return
@@ -407,7 +501,7 @@ export default function App() {
   }, [])
 
   function canChangeContext() {
-    return !contextBusy && (!guideDirty.current || window.confirm('입력 중인 수정 내용을 버리고 이동하시겠습니까?'))
+    return !contextBusy && !evaluationInFlight.current && (!guideDirty.current || window.confirm('입력 중인 수정 내용을 버리고 이동하시겠습니까?'))
   }
 
   function selectPatient(id: string, preferredAdmission?: string) {
@@ -435,10 +529,11 @@ export default function App() {
   const search = {
     query,
     onChange: (value: string) => {
+      if (evaluationInFlight.current) return
       setQuery(value)
       if (!value) void loadPatients('')
     },
-    onSearch: () => void loadPatients(query.trim()),
+    onSearch: () => { if (!evaluationInFlight.current) void loadPatients(query.trim()) },
   }
   const admission = detail?.current_admissions.find(item => item.hadm_id === admissionId)
   const context = detail && admission ? detail.subject_id + '/' + admission.hadm_id : null
@@ -447,6 +542,54 @@ export default function App() {
   const schedule = context && admission
     ? getDischargeSchedule(admission.expected_discharge, dischargeDrafts[context], selectedEvaluation?.prediction)
     : null
+  const windowPath = selectedEvaluation?.canEvaluate && detail && admission
+    ? `/patients/${encodeURIComponent(detail.subject_id)}/admissions/${encodeURIComponent(admission.hadm_id)}/c2-evaluation-window` : null
+  const windowHint = useEvaluationWindow(windowPath, admission?.expected_discharge)
+  const evaluationHint = schedule?.edited ? '변경한 퇴원 예정일을 먼저 저장해 주세요.'
+    : !schedule?.date ? '퇴원 예정일을 먼저 입력하고 저장해 주세요.' : windowHint
+
+  async function runEvaluation() {
+    if (!detail || !admission?.expected_discharge || !context || !selectedEvaluation?.canEvaluate ||
+        evaluationHint || contextBusy || searchLoading || evaluationInFlight.current) return
+    const subjectId = detail.subject_id
+    const hadmId = admission.hadm_id
+    const expectedDate = admission.expected_discharge
+    evaluationInFlight.current = true
+    setEvaluationBusy(true)
+    setEvaluationFeedback(undefined)
+    try {
+      const path = '/patients/' + encodeURIComponent(subjectId) + '/admissions/' + encodeURIComponent(hadmId) + '/c2-evaluations'
+      const response = await fetch(API_BASE + path, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expected_discharge: expectedDate }), signal: AbortSignal.timeout(310000),
+      })
+      const outcome = await response.json().catch(() => null) as (C2AdmissionResult & { detail?: string }) | null
+      const prediction = outcome?.result
+      const savedSuccess = response.ok && outcome?.latest_attempt_failed === false &&
+        prediction?.subject_id === subjectId && prediction.hadm_id === hadmId && prediction.expected_discharge === expectedDate
+      const savedFailure = response.status === 502 && outcome?.latest_attempt_failed === true
+      if (!outcome || outcome.subject_id !== subjectId || outcome.hadm_id !== hadmId || (!savedSuccess && !savedFailure)) {
+        throw new Error(typeof outcome?.detail === 'string' ? outcome.detail : 'C2 평가 결과를 확인할 수 없습니다. 환자 정보를 다시 조회해 주세요.')
+      }
+      setC2Results(current => ({
+        enabled: true,
+        admissions: [...(current?.admissions.filter(row => row.subject_id !== subjectId || row.hadm_id !== hadmId) ?? []), outcome],
+      }))
+      setEvaluations(current => current[subjectId]?.admissionId === hadmId ? {
+        ...current,
+        [subjectId]: { ...current[subjectId], ...getAdmissionPrediction({ enabled: true, admissions: [outcome] }, subjectId, hadmId) },
+      } : current)
+      if (savedSuccess) setEvaluationFeedback({ context, message: '위험도 평가를 완료했습니다.', failed: false })
+    } catch (error) {
+      const message = error instanceof TypeError || (error instanceof DOMException && error.name === 'TimeoutError')
+        ? '평가 응답을 받지 못했습니다. 환자 정보를 다시 조회해 주세요.'
+        : error instanceof Error ? error.message : '위험도 평가에 실패했습니다.'
+      setEvaluationFeedback({ context, message, failed: true })
+    } finally {
+      evaluationInFlight.current = false
+      setEvaluationBusy(false)
+    }
+  }
 
   function clearDischargeDraft(key: string) {
     setDischargeDrafts(current => {
@@ -457,7 +600,7 @@ export default function App() {
   }
 
   async function saveDischargeDate() {
-    if (!detail || !admission || !context || !schedule?.edited || dischargeSaving) return
+    if (!detail || !admission || !context || !schedule?.edited || dischargeSaving || evaluationInFlight.current) return
     const subjectId = detail.subject_id
     const hadmId = admission.hadm_id
     const expectedDate = schedule.date || null
@@ -488,6 +631,7 @@ export default function App() {
         [subjectId]: { ...current[subjectId], expectedDischargeDate: expectedDate },
       } : current)
       setDischargeFeedback({ context, message: '퇴원 예정일을 저장했습니다.', failed: false })
+      setEvaluationFeedback(undefined)
     } catch (error) {
       const message = error instanceof TypeError || (error instanceof DOMException && error.name === 'TimeoutError')
         ? '예정일 저장 응답을 받지 못했습니다. 환자 정보를 다시 조회해 주세요.'
@@ -509,7 +653,14 @@ export default function App() {
       <nav className="outcomes-nav" aria-label="HEARTLINK 메뉴">
         <button type="button" className="text-button" aria-pressed={!showOutcomes} onClick={() => setShowOutcomes(false)}>환자 관리</button>
         <button type="button" className="text-button" aria-pressed={showOutcomes} disabled={contextBusy}
-          onClick={() => setShowOutcomes(true)}>성과 분석</button>
+          onClick={() => setShowOutcomes(true)}>퇴원 후 모니터링</button>
+        <a href="http://127.0.0.1:18766" target="_blank" rel="noopener noreferrer" title="새 탭에서 열기">
+          의료 지식 관리
+          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M13 5h6v6M19 5l-8 8M19 13v6H5V5h6" />
+          </svg>
+        </a>
       </nav>
       <span className="workbench-demo">심부전 퇴원 관리 지원 · 가상 환자 시연용</span>
     </header>
@@ -519,7 +670,7 @@ export default function App() {
     {overview ? <main className="evaluation-workspace">
       <div className="evaluation-heading">
         <h1 ref={overviewTitle} tabIndex={-1}>퇴원 전 재입원 위험 평가</h1>
-        <p>퇴원 예정 48시간 전 예측 기준</p>
+        <p>퇴원 예정 48시간 이내 예측</p>
       </div>
       <PatientEvaluationList patients={items} evaluations={evaluations} dischargeDrafts={dischargeDrafts} total={total} searchLoading={searchLoading}
         searchError={searchError} search={search} filter={filter} onFilter={setFilter} onSelect={selectPatient} />
@@ -562,43 +713,26 @@ export default function App() {
         <section className="workbench-patient-heading" aria-busy={detailLoading} aria-label="선택한 환자">
           {detail ? <>
             <div className="workbench-patient-identity">
-              <h2>
-                {detail.patient_name}{' '}
-                <span style={{ fontSize: '0.75em', fontWeight: 400 }}>
-                  ({detail.subject_id} / {genderLabels[detail.gender]} / {detail.age}세)
-                </span>
-              </h2>
-              {admission && (
-                <p>
-                  주치의 {admission.attending_physician ?? '미등록'}
-                  {' / '}
-                  입원과 {admission.department ?? '미등록'}
-                </p>
-              )}
-              {admission && (
-                <p>
-                  입원 {admission.hadm_id}
-                  {' / '}
-                  입원일시 {formatAdmissionDate(admission.admittime)}
-                </p>
-              )}
+              <h2>{detail.patient_name}</h2>
+              <span>등록번호 {detail.subject_id}</span>
+              <span>{genderLabels[detail.gender]}</span>
+              <span>{detail.age}세</span>
+              {admission && <>
+                <span>주치의 {admission.attending_physician ?? '미등록'}</span>
+                <span>입원과 {admission.department ?? '미등록'}</span>
+                <span>입원일시 <time dateTime={admission.admittime}>{formatAdmissionDate(admission.admittime)}</time></span>
+              </>}
             </div>
             {detail.current_admissions.length > 1 ? <label className="workbench-admission">
               입원 <select value={admissionId} disabled={contextBusy} onChange={event => {
                 if (canChangeContext()) setAdmissionId(event.target.value)
               }}>
                 <option value="">입원 선택</option>
-                {detail.current_admissions.map(item => <option key={item.hadm_id} value={item.hadm_id}>{item.hadm_id} · {item.admittime.slice(0, 10)}</option>)}
+                {detail.current_admissions.map((item, index) => <option key={item.hadm_id} value={item.hadm_id}>
+                  입원 {index + 1} · {formatAdmissionDate(item.admittime)}
+                </option>)}
               </select>
             </label> : null}
-            {context && schedule && <DischargeScheduleFields schedule={schedule} saving={dischargeSaving}
-              feedback={dischargeFeedback?.context === context ? dischargeFeedback : undefined}
-              onChange={draft => {
-                setDischargeFeedback(undefined)
-                setDischargeDrafts(current => ({ ...current, [context]: draft }))
-              }}
-              onReset={() => clearDischargeDraft(context)}
-              onSave={() => void saveDischargeDate()} />}
           </> : detailLoading ? <p role="status">환자 정보를 불러오는 중입니다.</p> : detailError &&
             <div><p className="error-message" role="alert">{detailError}</p><button className="secondary-button" type="button"
               onClick={() => { if (selectedId) void loadPatient(selectedId) }}>다시 조회</button></div>}
@@ -607,14 +741,32 @@ export default function App() {
         {detail && admission && context ? <div className="workbench-columns" key={context}>
           <section className="workbench-clinical" aria-label="재입원 위험도 및 임상정보">
             <ShapPrediction admission={admission}
+              dischargeSchedule={schedule && <DischargeScheduleFields schedule={schedule} saving={dischargeSaving}
+                evaluationBusy={evaluationBusy}
+                feedback={dischargeFeedback?.context === context ? dischargeFeedback : undefined}
+                onChange={draft => {
+                  setDischargeFeedback(undefined)
+                  setEvaluationFeedback(undefined)
+                  setDischargeDrafts(current => ({ ...current, [context]: draft }))
+                }}
+                onReset={() => clearDischargeDraft(context)}
+                onSave={() => void saveDischargeDate()} />}
               result={selectedEvaluation?.prediction} predictionIssue={selectedEvaluation?.predictionIssue}
-              needsReevaluation={schedule?.needsReevaluation ?? false} />
+              predictionError={selectedEvaluation?.predictionError}
+              needsReevaluation={schedule?.needsReevaluation ?? false}
+              evaluation={selectedEvaluation?.canEvaluate ? { busy: evaluationBusy,
+                disabled: contextBusy || searchLoading || !!evaluationHint, hint: evaluationHint,
+                onRun: () => void runEvaluation() } : undefined} />
+            {evaluationFeedback?.context === context && <p className={evaluationFeedback.failed ? 'error-message' : 'field-hint'}
+              role={evaluationFeedback.failed ? 'alert' : 'status'}>{evaluationFeedback.message}</p>}
             <details className="workbench-disclosure workbench-full-clinical">
               <summary>검사 결과 | 약물 처방 정보</summary>
               <PatientDetailTabs admission={admission} />
             </details>
           </section>
           <PatientSupport patient={detail} admission={admission} predictionTime={selectedEvaluation?.prediction?.prediction_time}
+            predictionIssue={selectedEvaluation?.predictionIssue}
+            requiresC2Evaluation={c2Results?.enabled === true}
             intensive={getManagementGroup(selectedEvaluation?.prediction?.management_group) === '집중관리군'}
             onInteractionChange={updateGuideInteraction} />
         </div> : detail && <p className="workbench-placeholder">{detail.current_admissions.length ? '확인할 입원을 선택해 주세요.' : '현재 입원 기록이 없습니다.'}</p>}

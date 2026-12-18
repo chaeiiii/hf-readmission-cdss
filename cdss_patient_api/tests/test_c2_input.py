@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from app.c2_input import (
     KST, LAB_CODES, RX_NAMES, EcgStudy, EchoMeasurement, LabEvent, Prescription,
-    assemble_request, echo_features, ecg_features, lab_features, load_demo_cases,
+    align_demo_case, assemble_request, echo_features, ecg_features, lab_features, load_demo_cases,
     prescription_features, verify_window,
 )
 from app.main import app
@@ -23,6 +23,21 @@ PATH = "/patients/D001/admissions/A001/c2-prediction-request"
 
 
 class C2InputTests(unittest.TestCase):
+    def test_rebased_cases_match_december_16_roster_and_preserve_values(self):
+        dates = (11, 11, 8, 12, 11, 10, 12, 11, 12, 10, 9, 10, 9)
+        for index, day in enumerate(dates, 1):
+            subject = f"D{index:03}"
+            case = load_demo_cases()[subject]
+            admitted = datetime(2026, 12, day, 10, tzinfo=KST)
+            aligned = align_demo_case(subject, case, admitted)
+            self.assertIsNotNone(aligned)
+            self.assertEqual(aligned.admittime, admitted)
+            before = assemble_request(case, case.admittime, case.prediction_time, age=70, gender="F")
+            after = assemble_request(aligned, aligned.admittime, aligned.prediction_time, age=70, gender="F")
+            self.assertEqual(before.model_dump(exclude={"admittime", "prediction_time"}),
+                             after.model_dump(exclude={"admittime", "prediction_time"}))
+            self.assertIsNone(align_demo_case(subject, case, admitted + timedelta(hours=1)))
+
     def test_archived_values_and_demo_exceptions(self):
         workspace = Path(__file__).resolve().parents[2]
         archive = json.loads(

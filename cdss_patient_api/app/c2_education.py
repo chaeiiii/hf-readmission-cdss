@@ -1,15 +1,53 @@
 """Build a signed-B generation request from a saved, validated local C2 run."""
-from datetime import datetime
+from datetime import date, datetime
 import json
 from pathlib import Path
 
 from fastapi import HTTPException
 
-from app.c2_input import build_demo_payload, is_isolated_c2_database, load_demo_cases, read_c2_admission
+from app.c2_input import C2_LOCK, build_demo_payload, is_isolated_c2_database, load_demo_cases, local_time, read_c2_admission
 from app.c2_results import MODEL_VERSION, validate_prediction
 
 
 CATALOG = Path(__file__).resolve().parents[2] / "outputs/heartlink-b-s5-live/HEARTLINK_B_13patients_draft.json"
+
+
+def align_synthetic_plan(plan: dict, delta, cutoff: datetime, expected: date) -> dict:
+    """Shift only synthetic dates and exclude plans not yet confirmed at the cutoff."""
+    def shift(value, key):
+        if isinstance(value, dict):
+            return {k: shift(v, k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [shift(v, key) for v in value]
+        if isinstance(value, str):
+            if key.endswith("_at") or key == "education_as_of":
+                return (datetime.fromisoformat(value) + delta).isoformat()
+            if key in {"appointment_date", "scheduled_date"}:
+                return (date.fromisoformat(value) + delta).isoformat()
+        return value
+
+    plan = shift(plan, "")
+    plan["education_as_of"] = cutoff.isoformat()
+    confirmations = plan.get("confirmations", {})
+    for key, value in confirmations.items():
+        if value and datetime.fromisoformat(value) > cutoff:
+            confirmations[key] = None
+
+    def available(item):
+        confirmed = item.get("confirmed_at")
+        if "confirmed_at" in item and (not confirmed or datetime.fromisoformat(confirmed) > cutoff):
+            return False
+        return all(not item.get(key) or date.fromisoformat(item[key]) >= expected
+                   for key in ("appointment_date", "scheduled_date"))
+
+    for key in ("medications", "appointments", "followup_tests"):
+        if isinstance(plan.get(key), list):
+            eligible = [item for item in plan[key] if available(item)]
+            plan[key] = eligible if eligible or confirmations.get(f"{key}_confirmed_at") else None
+    for key in ("diet", "fluid", "activity", "weight", "contact"):
+        if isinstance(plan.get(key), dict) and not available(plan[key]):
+            plan[key] = None
+    return plan
 
 
 def generation_identity_matches(generation: dict, subject_id: str, hadm_id: str) -> bool:
@@ -22,6 +60,28 @@ def generation_identity_matches(generation: dict, subject_id: str, hadm_id: str)
     case = load_demo_cases().get(subject_id)
     return (case is not None and case.admission_id == hadm_id
             and ids == (case.subject_id, case.hadm_id) == (model.get("subject_id"), model.get("hadm_id")))
+
+
+def lock_c2_education_basis(conn, subject_id: str, hadm_id: str):
+    if not conn.execute(f"SELECT pg_try_advisory_xact_lock({C2_LOCK}) AS acquired").fetchone()["acquired"]:
+        raise HTTPException(409, "C2 평가가 진행 중입니다. 평가가 끝난 뒤 다시 시도해 주세요.")
+    read_c2_admission(conn, subject_id, hadm_id, lock=True)
+
+
+def current_c2_education_basis(conn, hadm_id: str):
+    if not conn.execute("SELECT to_regclass('cdss_demo.c2_prediction_runs') AS runs").fetchone()["runs"]:
+        return None
+    return conn.execute("""
+        SELECT a.expected_discharge, latest.response
+        FROM cdss_demo.admissions a
+        JOIN LATERAL (
+            SELECT expected_discharge, response, error
+            FROM cdss_demo.c2_prediction_runs
+            WHERE hadm_id = a.hadm_id AND model_version = %s
+            ORDER BY run_id DESC LIMIT 1
+        ) latest ON latest.error IS NULL AND latest.expected_discharge = a.expected_discharge
+        WHERE a.hadm_id = %s AND a.dischtime IS NULL
+    """, (MODEL_VERSION, hadm_id)).fetchone()
 
 
 def load_c2_education_payload(conn, subject_id: str, hadm_id: str) -> dict:
@@ -55,10 +115,12 @@ def load_c2_education_payload(conn, subject_id: str, hadm_id: str) -> dict:
             raise ValueError
         template = matches[0]
         context, plan = template["clinical_context"], template["discharge_plan"]
-        expected = run["expected_discharge"].isoformat()
-        if (datetime.fromisoformat(context["admitted_at"]) != stored.admittime
+        original_case = load_demo_cases()[subject_id]
+        original_discharge = original_case.original_expected_discharge_at
+        if (datetime.fromisoformat(context["admitted_at"]) != original_case.admittime
                 or (context["age"], context["gender"]) != (stored.age, stored.gender)
-                or context["expected_discharge_date"] != expected
+                or original_discharge is None
+                or context["expected_discharge_date"] != local_time(original_discharge).date().isoformat()
                 or context["discharged_at"] is not None
                 or context["prior_admissions"] != {
                     "count": history["prior_admission_count"], "count_365d": history["prior_admission_count_365d"],
@@ -66,10 +128,19 @@ def load_c2_education_payload(conn, subject_id: str, hadm_id: str) -> dict:
                 or any(history["flags"][key] != value for key, value in context["comorbidities"].items())):
             raise ValueError
 
+        # The catalog date identifies the synthetic source. The request uses the admission's
+        # saved date after it has been matched to the validated C2 run above.
+        delta = stored.admittime - original_case.admittime
+        context["admitted_at"] = stored.admittime.isoformat()
+        context["expected_discharge_date"] = admission["expected_discharge"].isoformat()
+        plan = align_synthetic_plan(plan, delta, stored.prediction_time, admission["expected_discharge"])
+
         # Use the same observations as C2. Older/context-only observations cannot be recast as current ones.
         cutoff = stored.prediction_time.isoformat()
         labs = context["labs"]
         medications = context["inpatient_medication_snapshot"]
+        for source in (labs, medications):
+            source["as_of"] = (datetime.fromisoformat(source["as_of"]) + delta).isoformat()
         for item in labs["items"]:
             for phase in ("first", "last"):
                 key = f"{item['lab_code']}_{phase}"
@@ -82,10 +153,6 @@ def load_c2_education_payload(conn, subject_id: str, hadm_id: str) -> dict:
             elif datetime.fromisoformat(medications["as_of"]) != stored.prediction_time:
                 medications["flags"][group] = None
         labs["as_of"] = medications["as_of"] = cutoff
-        education_time = datetime.fromisoformat(plan["education_as_of"])
-        if education_time < stored.prediction_time:
-            # The demo draft can be prepared at evaluation time; the confirmation timestamps stay intact.
-            plan["education_as_of"] = cutoff
         return {
             "is_synthetic": True, "subject_id": result.subject_id, "hadm_id": result.hadm_id,
             "model_result": run["response"], "clinical_context": context, "discharge_plan": plan,

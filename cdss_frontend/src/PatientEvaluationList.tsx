@@ -12,7 +12,7 @@ export type PatientEvaluation = {
   clinicalHistory?: { conditions: string[] | null; admissions: number | null }
   prediction?: C2Prediction
   predictionIssue?: PredictionIssue
-  guideStatus: '조회 중' | '미생성' | '검토 중' | '시연용 확정' | '확인 불가' | '입원 선택 필요' | '입원 정보 없음'
+  guideStatus: '조회 중' | '미생성' | '검토 중' | '시연용 확정' | '재생성 필요' | '확인 불가' | '입원 선택 필요' | '입원 정보 없음'
 }
 export type EvaluationFilter = '전체' | ManagementGroup | '미평가'
 type PatientRow = {
@@ -147,14 +147,14 @@ export default function PatientEvaluationList({
               {assessment?.admissionDate?.slice(0, 10) ?? ''}
             </td>
             <td className="evaluation-date">
-              {assessment?.expectedDischargeDate?.slice(0, 10) ?? ''}
+              {assessment?.expectedDischargeDate?.slice(0, 10) ?? (assessment?.admissionId ? '미정' : '')}
             </td>
 
             <td>{factors.length ? <ul className="evaluation-factors">{factors.map(factor =>
               <li key={factor.feature}>{describeFactor(factor)[0]}</li>)}</ul> : <span className="evaluation-muted">—</span>}</td>
 
             <td><span className={'evaluation-guide-status' + (assessment?.guideStatus === '시연용 확정' ? ' is-confirmed' : '')}>
-              {assessment?.guideStatus ?? '조회 중'}
+              {assessment?.guideStatus === '시연용 확정' ? '확정' : (assessment?.guideStatus ?? '조회 중')}
             </span></td>
           </tr>
         })}</tbody>

@@ -96,7 +96,7 @@ export default function OutcomesDashboard({ apiBase }: { apiBase: string }) {
         })
         if (!response.ok) {
           const body = await response.json().catch(() => null)
-          throw new Error(typeof body?.detail === 'string' ? body.detail : '성과 분석 데이터를 조회하지 못했습니다.')
+          throw new Error(typeof body?.detail === 'string' ? body.detail : '퇴원 후 관리 데이터를 조회하지 못했습니다.')
         }
         const data: Report = await response.json()
         if (!request.signal.aborted) {
@@ -107,7 +107,7 @@ export default function OutcomesDashboard({ apiBase }: { apiBase: string }) {
         if (request.signal.aborted) return
         if (!detailQuery) setReport(undefined)
         setError(failure instanceof TypeError || failure instanceof DOMException
-          ? '성과 분석 서버에 연결하지 못했습니다.' : failure instanceof Error ? failure.message : '성과 분석 조회에 실패했습니다.')
+          ? '퇴원 후 관리 데이터 서버에 연결하지 못했습니다.' : failure instanceof Error ? failure.message : '퇴원 후 관리 현황 조회에 실패했습니다.')
       } finally {
         if (!request.signal.aborted) setLoading(false)
       }
@@ -123,7 +123,7 @@ export default function OutcomesDashboard({ apiBase }: { apiBase: string }) {
   const pageCount = Math.max(1, Math.ceil((report?.detail_total ?? 0) / (report?.detail_page_size ?? 1)))
   return <main className="evaluation-workspace outcomes-workspace" aria-busy={loading && !detailQuery}>
     <div className="evaluation-heading">
-      <h1>퇴원 환자 관리 성과</h1>
+      <h1>퇴원 후 관리 현황</h1>
       <p>가상 운영 데이터 기반 시연 화면{report ? ' · 통계 기준 ' + report.as_of.slice(0, 16).replace('T', ' ') + ' KST' : ''}</p>
     </div>
     <form className="evaluation-panel outcomes-filters" onSubmit={event => {
@@ -138,7 +138,7 @@ export default function OutcomesDashboard({ apiBase }: { apiBase: string }) {
       <button type="reset" className="text-button" onClick={() => { setDetailQuery(null); setPeriod(range) }}>전체 기간</button>
     </form>
     {!detailQuery && error && <p role="alert" className="error-message">{error}</p>}
-    {!detailQuery && loading && <p className="notice" role="status">성과 분석 조회 중…</p>}
+    {!detailQuery && loading && <p className="notice" role="status">퇴원 후 관리 조회 중…</p>}
     {summary && <>
       <dl className="outcomes-metrics" aria-label="퇴원 환자 지표">
         <div><dt>전체 퇴원</dt><dd>{summary.discharged}건</dd></div>

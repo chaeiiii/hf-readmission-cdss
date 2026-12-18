@@ -1,4 +1,5 @@
-import { getManagementGroup, type C2Prediction, type PredictionIssue } from './c2Prediction'
+import type { ReactNode } from 'react'
+import { formatEvaluationTime, getManagementGroup, type C2Prediction, type PredictionIssue } from './c2Prediction'
 import type { Admission } from './App'
 
 import { describeFactor, riskIncreasingFactors, withUnit, type Factor } from './predictionFactors'
@@ -64,27 +65,44 @@ function FactorDetails({ factor, admission, value }: { factor: Factor; admission
   </dl>
 }
 
-export default function ShapPrediction({ admission, result, predictionIssue, needsReevaluation }: {
+export default function ShapPrediction({ admission, dischargeSchedule, result, predictionIssue, predictionError, needsReevaluation, evaluation }: {
   admission: Admission
+  dischargeSchedule: ReactNode
   result?: C2Prediction
   predictionIssue?: PredictionIssue
+  predictionError?: string
   needsReevaluation: boolean
+  evaluation?: { busy: boolean; disabled: boolean; hint?: string; onRun: () => void }
 }) {
   const group = getManagementGroup(result?.management_group)
   const intensive = group === '집중관리군'
   const factors = riskIncreasingFactors(result?.top_features ?? [])
   const previous = needsReevaluation || !!predictionIssue
   return <>
-    <section className={'workbench-risk' + (intensive && !previous ? ' workbench-risk-intensive' : '')} aria-labelledby="workbench-risk-title">
-      <h2 id="workbench-risk-title">30일 재입원 위험도</h2>
-      {needsReevaluation && <p role="status"><strong className="reevaluation-status">재평가 필요</strong><br />
-        퇴원 예정일 변경 후 아직 재평가되지 않았습니다.</p>}
-      {predictionIssue && <p role="status">{predictionIssue}</p>}
-      {result ? <>
-        {previous && <p className="previous-risk-label">이전 예측 결과</p>}
-        <div className="workbench-risk-score"><strong>{(result.readmission_probability * 100).toFixed(1)}%</strong><span>{group ?? '관리군 미확인'}</span></div>
-        <p>{result.model_version} · {clinicalDate(result.prediction_time)} KST</p>
-      </> : !predictionIssue && <div className="workbench-risk-score"><span>미평가</span></div>}
+    <section className="workbench-risk" aria-labelledby="workbench-risk-title">
+      {dischargeSchedule}
+      <div className="workbench-risk-result" data-group={group ?? undefined}>
+        <h2 id="workbench-risk-title">30일 재입원 위험도</h2>
+        {needsReevaluation && <p role="status"><strong className="reevaluation-status">재평가 필요</strong><br />
+          퇴원 예정일 변경 후 아직 재평가되지 않았습니다.</p>}
+        {predictionIssue && <p role="status">{predictionIssue}</p>}
+        {predictionError && <p className="error-message" role="alert">{predictionError}</p>}
+        {result ? <>
+          {previous && <p className="previous-risk-label">이전 예측 결과</p>}
+          <div className="workbench-risk-score">
+            <strong>{(result.readmission_probability * 100).toFixed(1)}%</strong>
+            {group ? <span className="workbench-risk-badge">{group}</span> : <span>관리군 미확인</span>}
+          </div>
+          <p>{result.model_version} · <time dateTime={result.prediction_time}>{formatEvaluationTime(result.prediction_time)}</time></p>
+        </> : !predictionIssue && <div className="workbench-risk-score"><span>미평가</span></div>}
+      </div>
+      {evaluation && <div className="workbench-risk-action">
+        <button type="button" className="primary-button" disabled={evaluation.disabled} aria-busy={evaluation.busy}
+          onClick={evaluation.onRun}>
+          {evaluation.busy ? '평가 중…' : result ? '재평가' : '위험도 평가'}
+        </button>
+        {evaluation.hint && <p className="field-hint">{evaluation.hint}</p>}
+      </div>}
     </section>
     {intensive &&
       <section className="workbench-clinical-section" aria-labelledby="workbench-factors-title">

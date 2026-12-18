@@ -12,6 +12,6 @@ export function getDischargeSchedule(savedDate: string | null | undefined, draft
   const edited = date !== (savedDate ?? '')
   const dateChangedSincePrediction = savedDate !== undefined && evaluatedDate !== undefined && date !== evaluatedDate
 
-  return { date, edited, needsReevaluation: edited || dateChangedSincePrediction }
+  return { date, edited, needsReevaluation: !!prediction && (edited || dateChangedSincePrediction) }
 }
 

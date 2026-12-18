@@ -81,7 +81,7 @@ def summary_valid(summary):
     )
 
 
-def review_assessment(content, *, change_type=None):
+def review_assessment(content, *, change_type=None, clinician_reviewed=False):
     validation = object_or_empty(content.get("validation"))
     objective = object_or_empty(validation.get("objective_validation"))
     summaries = object_or_empty(objective.get("summary"))
@@ -92,10 +92,38 @@ def review_assessment(content, *, change_type=None):
     legacy = "required_status" not in objective and "optional_status" not in objective
     blockers = []
     warnings = []
+    clinician_review = []
+    rules_passed = rule.get("status") == "checks_passed" and not rule.get("issues_after_repair", rule.get("issues"))
+    semantic_status = word(semantic.get("status"))
+    manual_revision = change_type in {"manual_edit", "confirmed"} and rules_passed and semantic_status == "not_run"
+    deletion_review = manual_revision and validation.get("validation_scope") == "rules_signed_objectives"
+    direct_review = manual_revision and validation.get("validation_scope") == "rules_only"
+    deleted = validation.get("intentional_deletion_objective_ids")
+    deleted_ids = (
+        {item for item in deleted if word(item)}
+        if deletion_review and isinstance(deleted, list) else set()
+    )
+    pending = validation.get("pending_manual_components")
+    manual_components = [
+        item for item in pending
+        if isinstance(item, dict) and word(item.get("module_id"))
+        and item.get("requires_clinician_review") is True and item.get("semantic_status") == "not_run"
+    ] if direct_review and isinstance(pending, list) else []
+    manual_modules = {item["module_id"] for item in manual_components}
+    sections = [object_or_empty(item) for item in semantic.get("sections") or []]
+    not_run_modules = {
+        word(item.get("module_id")) for item in sections if item.get("verdict") == "not_run"
+    }
+    expected_manual_review = bool(manual_modules) and manual_modules <= not_run_modules
+    manual_objectives = {
+        (item["module_id"], item["knowledge_id"])
+        for item in manual_components
+        if word(item.get("knowledge_id")) and item.get("objective_status") == "inclusion_not_verified"
+    } if expected_manual_review else set()
 
     if legacy:
         blockers.append("이전 검증 기준으로 생성된 저장본입니다. 신규 검증이 포함된 새 초안이 필요합니다.")
-    if rule.get("status") != "checks_passed" or rule.get("issues_after_repair", rule.get("issues")):
+    if not rules_passed:
         blockers.append("규칙 검증 결과 확인 필요")
 
     optional_modules = set()
@@ -105,6 +133,18 @@ def review_assessment(content, *, change_type=None):
     optional_issues = set()
     omitted_optional_evidence = set()
     required_evidence = set()
+    displayed_lines = [
+        line
+        for category in object_or_empty(content.get("composed_guide")).get("categories") or []
+        for block in category.get("blocks") or []
+        for line in block.get("lines") or []
+    ]
+    displayed_objective_evidence = {
+        (module, knowledge_id)
+        for line in displayed_lines if word(line.get("text")).strip()
+        for module in line.get("module_ids") or []
+        for knowledge_id in line.get("evidence_ids") or []
+    }
     for item in objective.get("objectives") or []:
         if not isinstance(item, dict):
             continue
@@ -115,8 +155,14 @@ def review_assessment(content, *, change_type=None):
             (optional_modules if optional_item else required_modules).add(module)
         reason = item.get("reason")
         knowledge_id = word(item.get("knowledge_id"))
+        evidence_key = (word(item.get("rendered_in")) or module, knowledge_id)
+        if reason == "manual_review_pending":
+            reviewable_inclusion = (item.get("evidence_status") == "satisfied"
+                                    and item.get("content_status") == "not_verified"
+                                    and evidence_key in displayed_objective_evidence)
+        else:
+            reviewable_inclusion = (module, knowledge_id) in manual_objectives
         if knowledge_id:
-            evidence_key = (word(item.get("rendered_in")) or module, knowledge_id)
             if not optional_item:
                 required_evidence.add(evidence_key)
             elif outcome in SAFE_OMISSIONS and not item.get("medical_review_required") and not safety_reason(reason):
@@ -125,6 +171,14 @@ def review_assessment(content, *, change_type=None):
         label = " · ".join(str(v) for v in (module, reason or outcome, ", ".join(map(str, codes))) if v)
         if safety_reason(reason) or outcome in SAFETY_OUTCOMES:
             blockers.append("교육 안전성 확인 · " + label)
+        elif word(item.get("objective_id")) in deleted_ids and outcome in REQUIRED_MISSING | SAFE_OMISSIONS:
+            warnings.append("의도적으로 삭제한 교육 문구 확인 · " + (module or item["objective_id"]))
+            if not optional_item and module:
+                required_issues.setdefault(module, set()).update(map(str, codes))
+        elif outcome == "inclusion_not_verified" and not optional_item and reviewable_inclusion:
+            clinician_review.append("필수 교육 확인 · " + label)
+            if module:
+                required_issues.setdefault(module, set()).update(map(str, codes))
         elif outcome in REQUIRED_MISSING or (outcome in SAFE_OMISSIONS and not optional_item):
             blockers.append("필수 교육 누락 · " + label)
             if module and not optional_item:
@@ -163,36 +217,7 @@ def review_assessment(content, *, change_type=None):
         if any(summary["by_outcome"][outcome] > explained[key][outcome] for outcome in unresolved):
             blockers.append(label + "에 상세 사유를 확인할 수 없는 검증 항목이 있습니다.")
 
-    sections = [object_or_empty(item) for item in semantic.get("sections") or []]
-    pending = validation.get("pending_manual_components")
-    manual_modules = set()
-    if (
-        change_type in {"manual_edit", "confirmed"}
-        and validation.get("validation_scope") == "rules_only"
-        and rule.get("status") == "checks_passed"
-        and not rule.get("issues_after_repair", rule.get("issues"))
-        and isinstance(pending, list)
-    ):
-        manual_modules = {
-            item["module_id"]
-            for item in pending
-            if isinstance(item, dict)
-            and item.get("requires_clinician_review") is True
-            and item.get("semantic_status") == "not_run"
-            and word(item.get("module_id"))
-        }
-
-    not_run_modules = {
-        word(item.get("module_id")) for item in sections
-        if item.get("verdict") == "not_run"
-    }
-    semantic_status = word(semantic.get("status"))
-    expected_manual_review = (
-        semantic_status == "not_run"
-        and bool(manual_modules)
-        and manual_modules <= not_run_modules
-    )
-    if semantic_status not in {"assisted_support", "checks_passed"} and not expected_manual_review:
+    if semantic_status not in {"assisted_support", "checks_passed"} and not (deletion_review or expected_manual_review):
         blockers.append("의미·안전성 검증 결과 확인 필요")
 
     for item in sections:
@@ -204,7 +229,7 @@ def review_assessment(content, *, change_type=None):
         if verdict in {"supported", "not_applicable"}:
             continue
         if verdict == "not_run" and module in manual_modules:
-            warnings.append(f"직접 수정 문구 의료진 검토 필요 · {module}")
+            clinician_review.append(f"직접 수정 문구 의료진 검토 필요 · {module}")
         elif verdict == "needs_review" and module in optional_modules - required_modules:
             warnings.append(f"선택 교육 검토 권고 · {module}")
         else:
@@ -212,12 +237,9 @@ def review_assessment(content, *, change_type=None):
 
     followup_reported = False
     medications_reported = False
-    additional_followup = object_or_empty(content.get("risk_policy")).get("additional_followup_required")
     displayed_evidence = {
         knowledge_id
-        for category in object_or_empty(content.get("composed_guide")).get("categories") or []
-        for block in category.get("blocks") or []
-        for line in block.get("lines") or []
+        for line in displayed_lines
         for knowledge_id in line.get("evidence_ids") or []
     }
     for item in content.get("withheld_modules") or []:
@@ -244,25 +266,46 @@ def review_assessment(content, *, change_type=None):
               and not item.get("missing_evidence_ids") and not item.get("withheld_evidence")):
             # The individual required objective already reports this hold.
             continue
-        elif (module == "EDU_08a" and reason == "confirmed_plan_missing" and not codes
+        elif (module in {"EDU_02b", "EDU_08a"} and reason == "confirmed_plan_missing" and not codes
               and not item.get("missing_evidence_ids") and not item.get("withheld_evidence")):
-            followup_reported = True
-            if additional_followup is False and item.get("required") is not True:
+            if module == "EDU_08a":
+                followup_reported = True
                 warnings.append("외래·추적검사 계획 미확정으로 관련 안내 보류")
             else:
-                blockers.append("필수 추적 관리 계획 확인 · 외래·추적검사 일정 미확정으로 관련 안내 보류")
+                medications_reported = True
+                warnings.append("퇴원 처방 미확정으로 관련 안내 보류")
         else:
-            medications_reported |= module == "EDU_02b" and reason == "confirmed_plan_missing"
             blockers.append("확인 필요한 보류 · " + label)
 
-    if content.get("status") != "internal_draft" and not blockers and not warnings:
+    clinician_warnings = validation.get("clinician_warnings")
+    if isinstance(clinician_warnings, list):
+        for warning in clinician_warnings:
+            fields = object_or_empty(warning)
+            code = word(fields.get("code"))
+            message = word(fields.get("message")) or word(fields.get("reason")) or word(warning)
+            if not message and code == "clinician_confirmation_required":
+                message = "변경된 교육 내용을 의료진이 확인해 주세요."
+            label = " · ".join(filter(None, (word(fields.get("module_id")), message or code)))
+            if code in SAFETY_OUTCOMES or word(fields.get("reason")) in SAFETY_OUTCOMES:
+                blockers.append("교육 안전성 확인 · " + label)
+            elif label:
+                target = clinician_review if code == "clinician_confirmation_required" else warnings
+                target.append("B 의료진 검토 · " + label)
+
+    if content.get("status") != "internal_draft" and not blockers and not warnings and not clinician_review:
         if (
             content.get("status") == "clinician_confirmation_required"
             and change_type in {"ai_edit", "confirmed"}
             and validation.get("validation_scope") == "rules_semantic_objectives"
         ):
-            if change_type == "ai_edit":
-                warnings.append("AI 수정 문구를 의료진이 최종 검토해 주세요.")
+            clinician_review.append("AI 수정 문구를 의료진이 최종 검토해 주세요.")
+        elif (
+            content.get("status") == "clinician_confirmation_required"
+            and change_type in {"manual_edit", "confirmed"}
+            and validation.get("validation_scope") == "rules_signed_objectives"
+            and rule.get("status") == "checks_passed"
+        ):
+            clinician_review.append("문장 삭제 후 남은 교육 내용을 의료진이 최종 검토해 주세요.")
         else:
             blockers.append("B 응답의 추가 확인 사유를 확인할 수 없습니다.")
     missing_plan = clinical_plan_recommendations(
@@ -272,6 +315,7 @@ def review_assessment(content, *, change_type=None):
         warnings.append("미확정 퇴원 계획 검토 · " + ", ".join(missing_plan))
     return {
         "confirmation_blockers": list(dict.fromkeys(blockers)),
+        "clinician_review_pending": [] if clinician_reviewed else list(dict.fromkeys(clinician_review)),
         "review_recommendations": list(dict.fromkeys(warnings)),
         "verification": {
             "legacy": legacy, "rule_status": word(rule.get("status")) or None, "required_status": required or None,
