@@ -99,3 +99,22 @@ Lab 시계열 파일의 직접적인 생성 이력은 미확인이다. ECG·Echo
 확정적인 재입원 판단이나 치료 권고로 사용하지 않음.
 
 모델과 SHAP Background는 접근 권한이 있는 환경에서만 사용.
+
+
+## 비공개 입력을 이용한 로컬 회귀 검증
+
+승인된 환경에서 HF_API_KEY를 임시 주입하고 HF_ALLOWED_IPS에 루프백 주소를 허용한다.
+HF_C2_MODEL_DIR에 동결 모델·보정기·설정 및 validation_raw_predictions.csv와 validation_reference_predictions.csv를 둔다.
+HF_C2_XAI_DIR은 승인된 shap_background.joblib이 있는 디렉터리다.
+TabPFN 기반 체크포인트와 PyArrow도 필요하다.
+
+HF_VALIDATION_ROOT에 기존 검증 자료 루트를 지정한다. 생략하면 저장소 루트를 사용한다.
+검증 시 다음 하위 경로를 읽는다.
+
+- data/processed 아래 hf_clinical_master_48h.parquet, hf_multimodal_structured_48h.parquet
+- results/final_s5_48h_fp32 아래 final_config.json, validation_reference_predictions.csv
+- results/s5_history_48h_01/C2 아래 complete.json, feature_order.csv, validation_predictions.csv
+
+저장소 루트에서 python -B -m model_api_c2.verify_api --in-process 명령으로 외부 포트를 열지 않고 실행한다.
+기존 로컬 HTTP 서버를 시험할 때는 --in-process를 생략한다. 검증은 assert를 사용하므로 Python 최적화 옵션을 끈다.
+결측과 결측 지표는 표시에서 제외하며, 표시되지 않은 기여도는 기타 기여도에 합산한다.

@@ -24,12 +24,14 @@ def quantiles(values):
     return dict(zip(["q1", "median", "q3"], p.quantile([.25,.5,.75]).to_numpy()))
 
 
-def load():
-    config = json.loads((s5.FINAL / "final_config.json").read_text())
+def load(validation_root=ROOT):
+    final = validation_root / "results/final_s5_48h_fp32"
+    data = validation_root / "data/processed"
+    config = json.loads((final / "final_config.json").read_text())
     features = config["feature_order"]
     extra = s5.ECG + s5.ECHO
     def read(name, cols):
-        panel = pd.read_parquet(s5.DATA / name, engine="pyarrow",
+        panel = pd.read_parquet(data / name, engine="pyarrow",
             columns=s5.KEYS + ["split", "prediction_time"] + cols, filters=[("split","=","validation")])
         assert len(panel) == 926 and panel.split.eq("validation").all()
         assert panel.hadm_id.is_unique and panel[s5.KEYS].notna().all().all()
@@ -42,10 +44,10 @@ def load():
     raw = clinical.merge(imaging, on=s5.KEYS + ["split","prediction_time"], validate="one_to_one")
     assert len(raw) == 926 and raw.subject_id.nunique() == 631
     assert raw[s5.TARGET].isin([0,1]).all() and raw[s5.TARGET].sum() == 248
-    c2_dir = ROOT / "results/s5_history_48h_01/C2"
+    c2_dir = validation_root / "results/s5_history_48h_01/C2"
     c2_path = c2_dir / "validation_predictions.csv"
     assert s5.sha(c2_path) == json.loads((c2_dir / "complete.json").read_text())["predictions_sha256"]
-    a, ref = s5.probability(s5.FINAL / "validation_reference_predictions.csv", raw)
+    a, ref = s5.probability(final / "validation_reference_predictions.csv", raw)
     b, _ = s5.probability(c2_path, raw)
     ids = raw.hadm_id.to_numpy()
     assert np.array_equal(s5.rank_mask(a,ids,.25), ref.selected_top25.to_numpy(dtype=bool))

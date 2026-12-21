@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -9,7 +10,7 @@ from model_api_c2.config import (
     FEATURES, REQUEST_FEATURES, CATEGORY_VALUES,
     THRESHOLD, MODEL_VERSION, MODEL_DIR
 )
-from model_api_c2.schemas import PredictionRequest
+from model_api_c2.schemas import PredictionRequest, PredictionResponse, PredictionWithExplanation
 from model_api_c2.preprocessing import preprocess
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,7 +19,7 @@ sys.path.insert(0, str(ROOT/"experiments"))
 import run_s5_history_48h as s5
 import analyze_s5_c2_repeat_misses_48h as repeat
 
-val, _ = repeat.load()
+val, _ = repeat.load(Path(os.environ.get("HF_VALIDATION_ROOT", ROOT)))
 
 assert len(val) == 926
 
@@ -165,10 +166,18 @@ indices = sorted(set(
 raw_errors = []
 cal_errors = []
 
-with httpx.Client(
-    base_url="http://127.0.0.1:8010",
-    timeout=180.0
-) as client:
+def verification_client():
+    from model_api_c2.auth import API_KEY
+    headers = {"X-API-Key": API_KEY}
+    if "--in-process" in sys.argv:
+        from fastapi.testclient import TestClient
+        from model_api_c2.main import app
+        return TestClient(app, headers=headers, client=("127.0.0.1", 50000))
+    return httpx.Client(base_url="http://127.0.0.1:8010", headers=headers,
+                        timeout=180.0, trust_env=False)
+
+
+with verification_client() as client:
 
     health = client.get("/health")
     health.raise_for_status()
@@ -188,6 +197,7 @@ with httpx.Client(
         response.raise_for_status()
         result = response.json()
 
+        PredictionResponse.model_validate(result)
         raw_error = abs(
             result["raw_probability"] - ref.iloc[idx].raw_probability
         )
@@ -230,6 +240,7 @@ with httpx.Client(
         response.raise_for_status()
 
         result = response.json()
+        PredictionWithExplanation.model_validate(result)
         exp = result["explanation"]
 
         assert abs(result["risk_probability"] - p[idx]) <= 1e-5
@@ -251,6 +262,11 @@ with httpx.Client(
         assert len(exp["risk_increasing_factors"]) <= 5
         assert len(exp["risk_decreasing_factors"]) <= 5
         assert all(f["feature"] in FEATURES for f in factors)
+
+        assert all(f["value"] is not None and not f["feature"].endswith("_missing")
+                   for f in factors)
+        assert all(f["shap_pp"] > 0 for f in exp["risk_increasing_factors"])
+        assert all(f["shap_pp"] < 0 for f in exp["risk_decreasing_factors"])
 
         reconstructed = exp["base_probability"] + (
             sum(f["shap_pp"] for f in factors)
