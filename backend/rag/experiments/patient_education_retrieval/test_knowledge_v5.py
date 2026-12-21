@@ -1,6 +1,7 @@
 """Offline tests for the revised internal education bundle."""
 
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -16,7 +17,7 @@ from run_demo001_education_experiment import (
 from patient_education_retriever import _citations
 
 
-BUNDLE = Path(__file__).resolve().parent / "knowledge_v5"
+BUNDLE = Path(os.environ.get("HEARTLINK_V5_BUNDLE") or Path(__file__).resolve().parent / "knowledge_v5")
 
 
 class KnowledgeV5Tests(unittest.TestCase):

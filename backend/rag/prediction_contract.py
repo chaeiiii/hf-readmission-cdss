@@ -1,6 +1,6 @@
 """C2 feature meanings and additive, non-authoritative SHAP context for B.
 
-Definitions follow docs/c2_reference/PREPROCESSING_SPEC.md. Units and extraction
+Definitions follow docs/C2_VARIABLE_DICTIONARY.md. Units and extraction
 details not supplied there are deliberately unspecified. This module selects no
 education, establishes no diagnosis and creates no prescriptions or schedules.
 """

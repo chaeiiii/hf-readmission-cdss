@@ -101,7 +101,7 @@ class KnowledgeCandidateRetriever:
                 linkage.get("rag_detail_candidate_knowledge_ids", ()))
             content = [row["content"] for row in knowledge if (row["module_id"] == mid or row["id"] in linked_ids)
                        and not _unmet_groups(confirmed, (*_requirements(row["applicability"]),
-                                                          *_module_knowledge_requirements(module, row["id"])))]
+                                                          *_module_knowledge_requirements(module, row["id"], row)))]
             if references_allowed(module.get("sources"), granted_sources):
                 content = [module.get("draft_education_text"), *content]
             if not any(nonempty(text) for text in content):
