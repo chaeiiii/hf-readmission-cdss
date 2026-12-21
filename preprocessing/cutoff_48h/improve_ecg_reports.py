@@ -1,9 +1,10 @@
 
 from pathlib import Path
+import os
 import re
 import pandas as pd
 
-BASE = Path(r"C:\Users\301-5\Desktop\team\hf_cohort")
+BASE = Path(os.environ.get("HF_COHORT", "hf_cohort")).expanduser()
 ECG = BASE / "ecg"
 FEATURES = ECG / "features"
 OUT = ECG / "quality_results" / "report_v3"

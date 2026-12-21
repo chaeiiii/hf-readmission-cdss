@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import numpy as np
 import pandas as pd
@@ -10,10 +11,9 @@ import pyarrow as pa
 import pyarrow.csv as acsv
 import pyarrow.compute as pc
 
-C=Path(os.environ.get('HF_COHORT',str(Path.home()/'Desktop/team/hf_cohort')))
-RAW=Path(os.environ.get('MIMIC_ROOT','C:/workspace/mimic_iv'))
+C = Path(os.environ.get("HF_COHORT", "hf_cohort")).expanduser()
+RAW = Path(os.environ.get("MIMIC_ROOT", "mimic_iv")).expanduser()
 OUT=Path(os.environ.get('HF_AUDIT_OUT','data_quality_audit_20261126_01'))
-ROOT='/home/team30103/hf-readmission-cdss'
 Y='readmission_30d_unplanned'
 K=['subject_id','hadm_id']
 LAB=dict(zip([50912,51006,50983,50971,51222,51301,51265,50882,50931],['creatinine','bun','sodium','potassium','hemoglobin','wbc','platelet','bicarbonate','glucose']))
@@ -34,8 +34,16 @@ def availability_frame():
     x['split']='all_admissions'
     return x.set_index('hadm_id',drop=False)
 def load():
-    cmd=f'cd {ROOT} && PYTHONDONTWRITEBYTECODE=1 /home/team30103/miniconda3/envs/torch210-cu128/bin/python experiments/data_quality_audit/server_reference.py'
-    result=subprocess.run(['ssh','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','192.168.0.47',cmd],check=True,capture_output=True)
+    # The audit helper runs only on the approved reference host.
+    host = os.environ["HF_REFERENCE_HOST"]
+    root = os.environ["HF_REFERENCE_ROOT"]
+    python = os.environ.get("HF_REFERENCE_PYTHON", "python3")
+    cmd = (f"cd {shlex.quote(root)} && {shlex.quote(python)} -B "
+           "experiments/data_quality_audit/server_reference.py")
+    result = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "--", host, cmd],
+        check=True, capture_output=True,
+    )
     meta=json.loads(result.stdout)
     split=pd.read_csv(C/'hf_split_index.csv')
     assert split.hadm_id.is_unique and not split[K].isna().any().any() and split.groupby('subject_id').split.nunique().eq(1).all()
