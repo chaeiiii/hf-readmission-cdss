@@ -14,7 +14,7 @@ from prediction_contract import C2_FEATURE_DEFINITIONS, C2_MODEL_VERSION, SHAP_A
 from s5_prediction_adapter import adapt_prediction_payload, adapt_s5_payload
 
 
-REFERENCES = Path(__file__).resolve().parents[2] / "docs" / "c2_reference" / "examples"
+REFERENCES = Path(__file__).resolve().parents[2] / "model_api_c2" / "examples"
 
 
 def load_reference(name):
@@ -60,6 +60,8 @@ def set_factors(request, factors):
 class C2PredictionAdapterTests(unittest.TestCase):
     def test_definitions_match_all_49_frozen_features_in_order(self):
         info = load_reference("model_info.json")
+        self.assertEqual(info["model_version"], C2_MODEL_VERSION)
+        self.assertEqual(info["threshold"], 0.33)
         self.assertEqual(list(C2_FEATURE_DEFINITIONS), info["feature_order"])
         self.assertEqual(len(C2_FEATURE_DEFINITIONS), 49)
         for definition in C2_FEATURE_DEFINITIONS.values():
@@ -79,24 +81,36 @@ class C2PredictionAdapterTests(unittest.TestCase):
         self.assertEqual(prediction["subject_id"], str(request["subject_id"]))
         self.assertEqual(request, original)
 
-    def test_reference_ten_factors_keep_nine_without_mutating_raw_lists(self):
+    def test_reference_retains_all_ten_factors_without_mutating_raw_lists(self):
         prediction = adapt_s5_payload(payload())["model_result"]
         context = prediction["shap_context"]
         self.assertEqual(len(prediction["top_features"]), 10)
         self.assertEqual(len(context["features"]), 10)
-        self.assertEqual(len(context["education_management_features"]), 9)
-        self.assertEqual(context["excluded_features"], [{"feature": "echo_la_dimen",
-            "original_feature": "echo_la_dimen", "reason": "null_value"}])
+        self.assertEqual(len(context["education_management_features"]), 10)
+        self.assertEqual(context["excluded_features"], [])
         context["education_management_features"][0]["value"] = 999
         self.assertEqual(context["features"][0]["value"], 72.0)
         self.assertEqual(prediction["raw_shap"]["explanation"]["risk_increasing_factors"][0]["value"], 72.0)
 
     def test_additivity_checks_original_ten_with_residual_before_filtering(self):
-        prediction = adapt_s5_payload(payload())["model_result"]
-        validation = prediction["shap_context"]["additivity_validation"]
+        request = payload()
+        explanation = request["model_result"]["explanation"]
+        # Simulate an imputed feature with an absent input value and a nonzero SHAP contribution.
+        missing = next(row for row in explanation["risk_decreasing_factors"] if row["feature"] == "echo_lvedd")
+        missing["value"] = None
+        original = deepcopy(request)
+        prediction = adapt_s5_payload(request)["model_result"]
+        context = prediction["shap_context"]
+        self.assertEqual(len(context["features"]), 10)
+        self.assertEqual(len(context["education_management_features"]), 9)
+        self.assertEqual(context["excluded_features"], [{"feature": "echo_lvedd",
+            "original_feature": "echo_lvedd", "reason": "null_value"}])
+        self.assertEqual(prediction["raw_shap"]["explanation"], original["model_result"]["explanation"])
+        self.assertEqual(request, original)
+        validation = context["additivity_validation"]
         self.assertEqual(validation["status"], "verified")
-        self.assertAlmostEqual(validation["calculated_probability"], 0.18192072176862187)
-        self.assertAlmostEqual(validation["calculated_error"], 2.203498830621875e-08)
+        self.assertAlmostEqual(validation["calculated_probability"], 0.18192109636356, places=12)
+        self.assertAlmostEqual(validation["calculated_error"], 6.610501565584848e-08, places=12)
         self.assertEqual(prediction["shap_reconstruction_error"], validation["additivity_error"])
         self.assertEqual(validation["basis"], "all_unfiltered_factors_plus_other_contribution_pp")
         filtered_sum = sum(r["shap_value_pp"] for r in prediction["shap_context"]["education_management_features"])
@@ -271,7 +285,7 @@ class C2ApiCompatibilityTests(unittest.TestCase):
         self.assertEqual(self.api.adapt_s5_payload.call_count, 2)
         prediction = fixture.generate.call_args.args[1]
         self.assertEqual(prediction["threshold"], 0.33)
-        self.assertEqual(len(prediction["shap_context"]["education_management_features"]), 9)
+        self.assertEqual(len(prediction["shap_context"]["education_management_features"]), 10)
         self.assertEqual(fixture.inputs[1]["shap_context"]["additivity_validation"]["status"], "verified")
         fixture.llm.return_value.generate.assert_not_called()
         fixture.llm.return_value.generate_with_metrics.assert_not_called()

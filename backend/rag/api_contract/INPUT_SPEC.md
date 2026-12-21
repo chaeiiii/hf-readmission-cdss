@@ -114,7 +114,7 @@ A의 explanation 내부 위험 증가·감소 요인을 B의 top_features 형식
 
 education_management_features에서는 값이 null, Unknown, no_ecg인 요인과 변수명이 *_missing인 요인만 제외합니다. 약물 0/1, 성별, 나이, los_days, 허용된 ECG 상태, 교육 목표 미매핑 변수도 보존합니다. 별도의 기여도 임계값이나 추가 개수 제한을 적용하지 않습니다. 원본 설명과 호환용 top_features는 이 필터로 줄이지 않습니다.
 
-C2의 49개 변수 의미는 docs/c2_reference/PREPROCESSING_SPEC.md를 따릅니다. first/last 및 기간별 원래 이름을 유지하며, 기존 S5 Planner 별칭은 planner_feature로 함께 보존합니다. 미정의 변수는 이름과 값을 보존하고 정의 미확인으로 표시합니다. 미확인 단위와 원천 계산 규칙은 추가하지 않습니다. 약물 플래그는 확정 퇴원 처방·실제 복용이 아니며, ECG 상태는 확정 진단으로 승격하지 않습니다.
+C2의 49개 변수 의미는 [C2 변수 사전](../../../docs/C2_VARIABLE_DICTIONARY.md)을 따릅니다. first/last 및 기간별 원래 이름을 유지하며, 기존 S5 Planner 별칭은 planner_feature로 함께 보존합니다. 미정의 변수는 이름과 값을 보존하고 정의 미확인으로 표시합니다. 미확인 단위와 원천 계산 규칙은 추가하지 않습니다. 약물 플래그는 확정 퇴원 처방·실제 복용이 아니며, ECG 상태는 확정 진단으로 승격하지 않습니다.
 
 C2 explanation이 있으면 other_contribution_pp, reconstructed_probability, additivity_error가 필요합니다. base_probability + (필터 전 증가·감소 기여도 합 + other_contribution_pp) / 100을 재계산하고 보고된 재구성값·오차와 비교합니다. B의 확률 단위 수치 검증 허용오차는 1e-6이며, SHAP 기여도 필터가 아닙니다. A의 공식 허용오차를 가정한 값도 아닙니다. 가산성 불일치는 입력 오류로 거부합니다. 기존 S5 설명에서 검증 메타데이터가 없으면 not_provided로 기록합니다. 원본 explanation은 그대로 보존하고 additivity_error를 기존 shap_reconstruction_error에도 연결합니다.
 
