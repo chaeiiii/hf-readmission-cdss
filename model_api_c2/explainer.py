@@ -209,12 +209,14 @@ class Explainer:
             if contribution == 0:
                 continue
 
+            value = self.json_value(frame.iloc[0][col])
+            if value is None or col.endswith("_missing"):
+                continue
+
             factors.append(
                 RiskFactor(
                     feature=col,
-                    value=self.json_value(
-                        frame.iloc[0][col]
-                    ),
+                    value=value,
                     shap_pp=contribution * 100,
                     direction=(
                         "increase"

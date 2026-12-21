@@ -83,6 +83,10 @@ Creatinine(itemid 50912)의 0값은 원본 추출에서 제외한다. ECG는 필
 - shap_pp: 예측 확률 기여도(%p)
 - direction: increase 또는 decrease
 
+값이 null인 변수와 이름이 _missing으로 끝나는 결측 지표는 순위를 매기기 전에 제외한다.
+실제 입력값 0은 유효하다. 각 방향에서 최대 5개를 표시하고, 표시하지 않은 기여도는
+other_contribution_pp에 포함한다. 49개 변수 전체에 대해 495회 평가 예산을 사용한다.
+
 재구성 공식:
 
 예측 확률 =
