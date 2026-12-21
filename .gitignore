@@ -31,7 +31,6 @@ __pycache__/
 /ecg/features/
 /ecg/quality_results/
 *.csv
-*.pyc
 .venv/
 venv/
 data/
@@ -40,7 +39,6 @@ results/
 *.pdf
 *.faiss
 *.json
-*.tar.gz
 guideline_chunks_20.md
 .vscode/
 /outputs/
@@ -78,15 +76,12 @@ id_ed25519_sk
 *.sqlite
 *.sqlite3
 *.dump
-*.bak
 *.onnx
 logs/
 .cache/
 .idea/
 .DS_Store
 Thumbs.db
-*.bak_*
-*.bak.*
 /cdss_patient_api/app/demo_001_request.json
 /cdss_patient_api/app/s5_demo_cases.json
 /run/
@@ -94,11 +89,10 @@ Thumbs.db
 /backups/
 *.password
 *.backup
-*.dump.gz
-*.sql.gz
-*.sql.zip
 /data/exports/
 /cdss_patient_api/data/exports/
+
+# Internal evaluation artifacts
 /evaluation/ground_truth/
 /evaluation/requests/
 /evaluation/results/
