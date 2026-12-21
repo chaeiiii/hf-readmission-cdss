@@ -74,3 +74,12 @@ FROM public.hf_cohort;
 `public.hf_lab_features`는 기준 입원당 한 행이며, `subject_id`, `hadm_id`와 혈액검사 10종의 첫값·마지막값 20개로 구성된다.
 
 **검사 시점 기준:** 이 SQL은 입원 중 측정되고 실제 퇴원 시각까지 기록된 검사 결과를 사용한다. 퇴원 48시간 전 예측 모델의 검사값은 해당 예측 시각까지 이용 가능했던 결과만으로 별도 집계한다.
+
+## C 서비스
+
+C 서비스는 가상 입원 조회, A의 C2 48시간 예측과 SHAP 결과 표시, B의 퇴원 안내문 생성·검토·수정·확정·인쇄 흐름을 연결합니다.
+
+- [FastAPI 실행, 격리 DB 준비 및 A/B 연동](cdss_patient_api/README.md)
+- [React 화면 실행 및 빌드](cdss_frontend/README.md)
+
+C 시연용 입력은 팀에서 사용을 승인한 합성 자료를 로컬에서 설정합니다.
