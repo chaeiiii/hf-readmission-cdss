@@ -100,6 +100,15 @@ Thumbs.db
 
 # Existing team exceptions
 !/cdss_patient_api/sql/add_synthetic_outcomes.sql
+
+# C service configuration and local-only fixtures
+!/cdss_frontend/package.json
+!/cdss_frontend/package-lock.json
+!/cdss_frontend/tsconfig.json
+!/cdss_frontend/tsconfig.app.json
+!/cdss_frontend/tsconfig.node.json
+!/cdss_frontend/.oxlintrc.json
+/cdss_patient_api/.local/
 !.env.example
 !backend/rag/fixtures/d001_revision_minimal.json
 
