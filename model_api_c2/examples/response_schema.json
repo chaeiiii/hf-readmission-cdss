@@ -1,0 +1,177 @@
+{
+  "$defs": {
+    "Explanation": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "const": "Permutation SHAP",
+          "title": "Method",
+          "type": "string"
+        },
+        "probability_type": {
+          "const": "platt_calibrated",
+          "title": "Probability Type",
+          "type": "string"
+        },
+        "base_probability": {
+          "title": "Base Probability",
+          "type": "number"
+        },
+        "unit": {
+          "const": "percentage_point",
+          "title": "Unit",
+          "type": "string"
+        },
+        "risk_increasing_factors": {
+          "items": {
+            "$ref": "#/$defs/RiskFactor"
+          },
+          "maxItems": 5,
+          "title": "Risk Increasing Factors",
+          "type": "array"
+        },
+        "risk_decreasing_factors": {
+          "items": {
+            "$ref": "#/$defs/RiskFactor"
+          },
+          "maxItems": 5,
+          "title": "Risk Decreasing Factors",
+          "type": "array"
+        },
+        "other_contribution_pp": {
+          "title": "Other Contribution Pp",
+          "type": "number"
+        },
+        "reconstructed_probability": {
+          "title": "Reconstructed Probability",
+          "type": "number"
+        },
+        "additivity_error": {
+          "title": "Additivity Error",
+          "type": "number"
+        }
+      },
+      "required": [
+        "method",
+        "probability_type",
+        "base_probability",
+        "unit",
+        "risk_increasing_factors",
+        "risk_decreasing_factors",
+        "other_contribution_pp",
+        "reconstructed_probability",
+        "additivity_error"
+      ],
+      "title": "Explanation",
+      "type": "object"
+    },
+    "RiskFactor": {
+      "additionalProperties": false,
+      "properties": {
+        "feature": {
+          "title": "Feature",
+          "type": "string"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Value"
+        },
+        "shap_pp": {
+          "title": "Shap Pp",
+          "type": "number"
+        },
+        "direction": {
+          "enum": [
+            "increase",
+            "decrease"
+          ],
+          "title": "Direction",
+          "type": "string"
+        }
+      },
+      "required": [
+        "feature",
+        "value",
+        "shap_pp",
+        "direction"
+      ],
+      "title": "RiskFactor",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "subject_id": {
+      "title": "Subject Id",
+      "type": "integer"
+    },
+    "hadm_id": {
+      "title": "Hadm Id",
+      "type": "integer"
+    },
+    "prediction_time": {
+      "format": "date-time",
+      "title": "Prediction Time",
+      "type": "string"
+    },
+    "model_version": {
+      "title": "Model Version",
+      "type": "string"
+    },
+    "raw_probability": {
+      "maximum": 1,
+      "minimum": 0,
+      "title": "Raw Probability",
+      "type": "number"
+    },
+    "risk_probability": {
+      "maximum": 1,
+      "minimum": 0,
+      "title": "Risk Probability",
+      "type": "number"
+    },
+    "threshold": {
+      "maximum": 1,
+      "minimum": 0,
+      "title": "Threshold",
+      "type": "number"
+    },
+    "management_group": {
+      "enum": [
+        "집중관리군",
+        "표준관리군"
+      ],
+      "title": "Management Group",
+      "type": "string"
+    },
+    "explanation": {
+      "$ref": "#/$defs/Explanation"
+    }
+  },
+  "required": [
+    "subject_id",
+    "hadm_id",
+    "prediction_time",
+    "model_version",
+    "raw_probability",
+    "risk_probability",
+    "threshold",
+    "management_group",
+    "explanation"
+  ],
+  "title": "PredictionWithExplanation",
+  "type": "object"
+}
