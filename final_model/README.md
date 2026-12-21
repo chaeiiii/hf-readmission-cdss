@@ -7,10 +7,10 @@
 ## 설정과 재현 경로
 
 - [동결 모델 설정](configs/final_config.json), [학습 설정](configs/training_config.json), [피처 순서](configs/feature_order.csv), [아티팩트 해시](configs/sha256_manifest.json)
-- 입원 이력 제거와 현재 입원 영상 제한, C2 학습은 [run_s5_history_48h.py](../experiments/run_s5_history_48h.py)의 C2 실험에 있다. [train_structured_48h.py](../experiments/train_structured_48h.py)는 당시 C2 코드가 해시를 확인하는 전처리 원본이다. 이전 S5는 [별도 사본](../experiments/model_48h/train_structured_48h.py)을 참조한다.
-- 동반질환 ablation, 최소 이력, 멀티시드, 가중 앙상블, 임계값 민감도는 `experiments/`에 보존했다. [재현 검증](../experiments/verify_s5_c2_final_48h.py), [결측 스트레스](../experiments/verify_c2_missingness_48h.py), [시간창 민감도](../results/c2_cutoff_validation_48h_01/evaluate.py)를 함께 참조한다. 시간창 검증은 후향 자료를 사용했다. 별도 기관 데이터 이식성은 미검증이다.
+- 입원 이력 제거와 현재 입원 영상 제한, C2 학습은 [run_s5_history_48h.py](../experiments/run_s5_history_48h.py)의 C2 실험에 있다. [train_structured_48h.py](../experiments/train_structured_48h.py)는 당시 C2 코드가 해시를 확인하는 전처리 원본이다. 이전 S5 사본은 모델 브랜치 이력에서 관리한다.
+- 추가 비교 실험은 모델 브랜치 이력에서 관리한다. [재현 검증](../experiments/verify_s5_c2_final_48h.py), [결측 스트레스](../experiments/verify_c2_missingness_48h.py), [시간창 민감도](../results/c2_cutoff_validation_48h_01/evaluate.py)를 함께 참조한다. 시간창 검증은 후향 자료를 사용했다. 별도 기관 데이터 이식성은 미검증이다.
 - [Platt 비교·적합](../experiments/compare_s5_c2_calibration_48h.py)의 연구 설정과 [기존 Test 평가](../results/final_c2_test_48h_01/evaluate.py)는 당시 0.30 기준을 보존한다. 운영 0.33의 [Test 집계](../results/final_c2_test_threshold033_48h_01/policy_metrics.csv)는 기존 Test 확률 990건을 고정 임계값으로 재집계한 결과다. 집중관리군 304건 중 실제 재입원은 112건이었다. 동결 설정의 `independent_test_completed`는 모델 동결 당시의 값을 보존한다.
-- [운영 SHAP](../model_api_c2/explainer.py)과 [API 검증 스크립트](../model_api_c2/verify_api.py)는 최종 C2용이다. [이전 오프라인 SHAP 구현](../results/final_c2_xai_48h_01/c2_shap.py)과 [당시 집계 검증](verification/historical_xai_report.json)은 0.30 연구 정책의 기록이다.
+- [운영 SHAP](../model_api_c2/explainer.py)과 [API 검증 스크립트](../model_api_c2/verify_api.py)는 최종 C2용이다. 기존 오프라인 SHAP 결과는 연구 당시의 0.30 정책을 사용했다. 운영 배경은 49개 변수에 대해 5 × (2 × 49 + 1) = 495회 평가 예산을 요구한다. 이전 72변수용 생성 설정은 호환되지 않는다.
 
 ## 외부 의존성
 
