@@ -1,0 +1,26 @@
+
+# Authentication
+.api_key
+.env
+.env.*
+*.pem
+*.key
+
+# Cache and backups
+__pycache__/
+*.pyc
+*.bak
+*.bak_*
+*.log
+
+# Patient data and model artifacts
+*.csv
+*.parquet
+*.joblib
+*.pkl
+*.pickle
+*.tabpfn_fit
+*.pt
+*.pth
+*.npy
+*.npz

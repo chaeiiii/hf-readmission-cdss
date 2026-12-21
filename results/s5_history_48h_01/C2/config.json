@@ -1,0 +1,83 @@
+{
+  "model": "C2",
+  "model_config": {
+    "device": "cuda:0",
+    "n_estimators": 4,
+    "random_state": 42,
+    "fit_mode": "low_memory",
+    "memory_saving_mode": "auto",
+    "inference_precision": "float32"
+  },
+  "features": [
+    "age",
+    "los_days",
+    "creatinine_first",
+    "creatinine_last",
+    "bun_first",
+    "bun_last",
+    "sodium_first",
+    "sodium_last",
+    "potassium_first",
+    "potassium_last",
+    "hemoglobin_first",
+    "hemoglobin_last",
+    "wbc_first",
+    "wbc_last",
+    "bicarbonate_first",
+    "bicarbonate_last",
+    "glucose_first",
+    "glucose_last",
+    "gender",
+    "rx_loop_diuretic_pre24h_enteral",
+    "rx_beta_blocker_pre24h_enteral",
+    "rx_acei_pre24h_enteral",
+    "rx_arb_pre24h_enteral",
+    "rx_mra_pre24h_enteral",
+    "creatinine_first_missing",
+    "creatinine_last_missing",
+    "bun_first_missing",
+    "bun_last_missing",
+    "sodium_first_missing",
+    "sodium_last_missing",
+    "potassium_first_missing",
+    "potassium_last_missing",
+    "hemoglobin_first_missing",
+    "hemoglobin_last_missing",
+    "wbc_first_missing",
+    "wbc_last_missing",
+    "bicarbonate_first_missing",
+    "bicarbonate_last_missing",
+    "glucose_first_missing",
+    "glucose_last_missing",
+    "heart_rate",
+    "qrs_duration",
+    "qtc_bazett",
+    "ecg_af_status",
+    "ecg_lbbb_status",
+    "ecg_lvh_status",
+    "echo_lvef",
+    "echo_lvedd",
+    "echo_la_dimen"
+  ],
+  "categorical_indices": null,
+  "provenance": {
+    "inputs": {
+      "hf_clinical_master_48h.parquet": {
+        "bytes": 1992280,
+        "mtime_ns": 1796182403537234314
+      },
+      "hf_multimodal_structured_48h.parquet": {
+        "bytes": 618046,
+        "mtime_ns": 1796187494411858776
+      }
+    },
+    "reference_sha256": "a6628052f52dcc6b9af523d03c888d28d570d68fcaf2cd5fa92e99c17b2be39f",
+    "design_sha256": "9ec18b5349ea0187aedf108c72a8bd63c42ec326937f71b80934211c36ad3220",
+    "experiment_sha256": "ef40a6593daf0d7589b40a77a73739edc5f1ed552e8747d5af2231b9e031fda2",
+    "splits": [
+      "train",
+      "validation"
+    ],
+    "physical_gpu": 1
+  }
+}
