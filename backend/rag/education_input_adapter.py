@@ -121,6 +121,8 @@ def adapt_education_input(payload: dict) -> tuple[dict, dict, dict]:
     ckd = clinical.get("has_ckd_confirmed")
     if ckd is not None and type(ckd) is not bool:
         raise ValueError("has_ckd_confirmed must be true, false or null")
+    comorbidities = clinical.get("comorbidities")
+    ckd_prior = comorbidities.get("has_ckd_prior") if isinstance(comorbidities, dict) else None
     prior = clinical.get("prior_admissions")
     count = _object(prior, "prior_admissions").get("count") if prior is not None else None
     if count is not None and (type(count) is not int or count < 0):
@@ -143,6 +145,7 @@ def adapt_education_input(payload: dict) -> tuple[dict, dict, dict]:
     facts = {
         "confirmed_heart_failure": True,
         "confirmed_ckd": ckd,
+        "ckd_history_counseling": ckd is not False and (ckd_prior is True or type(ckd_prior) is int and ckd_prior == 1),
         "confirmed_prior_admission_history": count > 0 if count is not None else None,
         "confirmed_discharge_medications": True if meds is not None else None,
         "confirmed_followup_appointments": True if appointments is not None else None,

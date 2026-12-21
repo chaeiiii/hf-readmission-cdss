@@ -205,6 +205,8 @@ def _conditions(confirmed_facts, data, slots):
     if any(value is not None and type(value) is not bool for value in confirmed_facts.values()):
         raise ValueError("Confirmed facts must be True, False or None")
     facts = dict(confirmed_facts)
+    if facts.get("confirmed_ckd") is False and facts.get("ckd_history_counseling") is True:
+        facts["ckd_history_counseling"] = False
 
     def record(name, value=True):
         if facts.get(name) is None:
@@ -380,16 +382,25 @@ def _apply_lifestyle_policy(document):
 
 
 def _module_confirmation_groups(module):
+    if module["id"] == "EDU_09b" and _allows_ckd_history(module["applicability"]):
+        return (("confirmed_ckd", "ckd_history_counseling"),)
     specialized = module.get("specialized_knowledge_confirmation", {})
     return tuple(group for group in MODULE_CONFIRMATIONS.get(module["id"], ())
                  if group != (specialized.get("condition"),))
 
 
-def _module_knowledge_requirements(module, kid):
+def _allows_ckd_history(applicability):
+    return any("ckd_history_counseling" in group for group in _requirements(applicability))
+
+
+def _module_knowledge_requirements(module, kid, item):
+    requirements = []
+    if module["id"] == "EDU_09b" and not _allows_ckd_history(item["applicability"]):
+        requirements.append(("confirmed_ckd",))
     scope = module.get("specialized_knowledge_confirmation", {})
     if scope and kid not in scope["general_counseling_knowledge_ids"]:
-        return [(scope["condition"],)]
-    return []
+        requirements.append((scope["condition"],))
+    return requirements
 
 
 def _education_module_allowed(module_id):
@@ -431,7 +442,7 @@ def _objective_plan(module, knowledge, facts, data):
                 continue
             groups = [*_requirements(item["applicability"]),
                       *_requirements(link.get("additional_applicability", {})),
-                      *_module_knowledge_requirements(module, kid)]
+                      *_module_knowledge_requirements(module, kid, item)]
             for group in groups:
                 for key in group:
                     if _medication_condition(key):
@@ -626,7 +637,8 @@ class EducationPlanner:
             linkage = module["v4_knowledge_linkage"]
             entry["goal_evidence_ids"] = [kid for kid in linkage.get("goal_candidate_knowledge_ids", [])
                 if _education_knowledge_allowed(self.knowledge[kid])
-                and not _unmet_groups(facts, _requirements(self.knowledge[kid]["applicability"]))]
+                and not _unmet_groups(facts, (*_requirements(self.knowledge[kid]["applicability"]),
+                                             *_module_knowledge_requirements(module, kid, self.knowledge[kid])))]
             if "evidence_objectives" in linkage:
                 entry["evidence_objectives"] = _objective_plan(module, self.knowledge, facts, data)
             for kind, field in (("direct", "direct_lookup_candidate_knowledge_ids"),
@@ -643,7 +655,7 @@ class EducationPlanner:
                         entry["excluded_candidates"].append({"id": kid, "reason": "review_only"})
                         continue
                     missing = _unmet_groups(facts, (*_requirements(item["applicability"]),
-                        *_module_knowledge_requirements(module, kid)))
+                        *_module_knowledge_requirements(module, kid, item)))
                     if missing:
                         entry["excluded_candidates"].append(
                             {"id": kid, "reason": "conditions_unmet", "condition_groups": missing})

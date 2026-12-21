@@ -134,7 +134,7 @@ class EducationContextBuilder:
             return None, "unknown_or_wrong_evidence_type"
         if not self._knowledge_allowed(item, mode):
             return None, "knowledge_not_approved"
-        if _unmet_groups(facts, _module_knowledge_requirements(module, kid)):
+        if _unmet_groups(facts, _module_knowledge_requirements(module, kid, item)):
             return None, "conditions_unmet"
         mid = module["id"]
         row = dict(item, module_ids=item["related_module_ids"],

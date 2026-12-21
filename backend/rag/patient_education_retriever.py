@@ -9,12 +9,12 @@ if __package__:
     from .build_patient_education_index import (
         BGE_CONFIG, BGE_OUTPUT, DEFAULT_OUTPUT, DenseEncoder, _approved_sources, _permits_ingestion,
     )
-    from .education_planner import EXECUTION_BARRIERS, MODULE_CONFIRMATIONS, _requirements, _unmet_groups
+    from .education_planner import EXECUTION_BARRIERS, MODULE_CONFIRMATIONS, _allows_ckd_history, _requirements, _unmet_groups
 else:
     from build_patient_education_index import (
         BGE_CONFIG, BGE_OUTPUT, DEFAULT_OUTPUT, DenseEncoder, _approved_sources, _permits_ingestion,
     )
-    from education_planner import EXECUTION_BARRIERS, MODULE_CONFIRMATIONS, _requirements, _unmet_groups
+    from education_planner import EXECUTION_BARRIERS, MODULE_CONFIRMATIONS, _allows_ckd_history, _requirements, _unmet_groups
 
 
 def _result(status, reason, hits=()):
@@ -60,6 +60,12 @@ def _applicable(row, module_id, facts, *, confirmation_groups=None, conditional_
         return facts.get("confirmed_heart_failure") is True and any(
             facts.get(key) is True for key in ("confirmed_diet_plan", "confirmed_diet_instructions"))
     groups = MODULE_CONFIRMATIONS.get(module_id, ()) if confirmation_groups is None else confirmation_groups
+    if module_id == "EDU_09b" and facts.get("confirmed_ckd") is not True:
+        if (facts.get("confirmed_ckd") is False or not _allows_ckd_history(row["module_applicability"][module_id])
+                or not _allows_ckd_history(row["applicability"])):
+            return False
+        if confirmation_groups is None:
+            groups = (("ckd_history_counseling",),)
     return not _unmet_groups(facts, groups)
 
 

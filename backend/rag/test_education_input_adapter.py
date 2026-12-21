@@ -10,7 +10,8 @@ from backend.rag.experiments.patient_education_retrieval.run_demo001_education_e
 )
 from education_guide_review import EducationGuideReview
 from education_input_adapter import adapt_education_input
-from education_planner import S5_RISK_THRESHOLD
+from education_planner import S5_RISK_THRESHOLD, _conditions, _objective_plan
+from patient_education_retriever import _applicable
 import test_education_guide_generator as fixtures
 
 
@@ -39,6 +40,43 @@ def _example():
 
 
 class EducationInputAdapterTests(unittest.TestCase):
+    def test_ckd_history_only_allows_explicitly_scoped_counseling(self):
+        mid = "EDU_09b"
+        history_scope = {"any_of": ["confirmed_ckd", "ckd_history_counseling"]}
+        module = {"id": mid, "applicability": history_scope, "v4_knowledge_linkage": {
+            "evidence_objectives": [{"objective_id": "counseling", "candidates": [
+                {"knowledge_id": kid} for kid in ("GENERAL", "CONFIRMED", "UNSCOPED")]}]}}
+        knowledge = {kid: {"id": kid, "applicability": scope, "intended_use_after_approval": "direct_lookup",
+                           "module_ids": [mid], "module_applicability": {mid: history_scope}}
+                     for kid, scope in (("GENERAL", history_scope), ("CONFIRMED", {"all_of": ["confirmed_ckd"]}),
+                                        ("UNSCOPED", {}))}
+        for confirmed, prior, expected in (
+            (None, 1, {"GENERAL"}), (False, 1, set()), (None, 0, set()),
+            (None, "1", set()), (None, None, set()), (True, 0, set(knowledge)),
+        ):
+            with self.subTest(confirmed=confirmed, prior=prior):
+                payload = _example()
+                payload["clinical_context"].update(has_ckd_confirmed=confirmed, comorbidities={"has_ckd_prior": prior},
+                    labs={"items": [
+                        {"lab_code": "serum_creatinine", "first_value": 2.8, "last_value": 2.5},
+                        {"lab_code": "bun", "first_value": 65, "last_value": 58}]})
+                payload["model_result"]["top_features"] = [{"feature": name, "direction": "increase", "shap_value_pp": 1}
+                                                           for name in ("creatinine_last", "bun_last")]
+                _, _, discharge = adapt_education_input(payload)
+                facts = _conditions(discharge["confirmed_facts"], discharge["confirmed_data"], set())
+                self.assertIs(facts["confirmed_ckd"], confirmed)
+                self.assertIsNot(facts.get("confirmed_renal_followup_plan"), True)
+                objective, = _objective_plan(module, knowledge, facts, discharge["confirmed_data"])
+                self.assertEqual({row["knowledge_id"] for row in objective["candidates"] if row["applicable"]}, expected)
+                self.assertEqual({kid for kid, item in knowledge.items() if _applicable(item, mid, facts)}, expected)
+                if confirmed is None and prior == 1:
+                    current_ckd_only = dict(module, applicability={"all_of": ["confirmed_ckd"]})
+                    objective, = _objective_plan(current_ckd_only, knowledge, facts, {})
+                    self.assertFalse(any(row["applicable"] for row in objective["candidates"]))
+                    followup = _conditions(facts, {"confirmed_followup_tests": [{"code": "bun"}]},
+                                           {"confirmed_followup_tests"})
+                    self.assertIs(followup["confirmed_renal_followup_plan"], True)
+
     def test_confirmed_fields_preserve_null_empty_and_diagnostic_distinctions(self):
         payload = _example()
         snapshot = deepcopy(payload)
