@@ -332,7 +332,8 @@ class EducationContextBuilder:
         self._build_objectives(plan, objective_entries, facts, clean_data, conflicts, queries,
                                direct_enabled, rag_enabled, evidence, owners, acquired)
         confirmed = {"facts": {key: value for key, value in clean_facts.items()
-                               if key.startswith(("confirmed_", "clinician_confirmed_", "patient_reported_"))
+                               if (key == "ckd_history_counseling" or
+                                   key.startswith(("confirmed_", "clinician_confirmed_", "patient_reported_")))
                                and type(value) is bool},
                      "heart_failure_type": clean_data.get("confirmed_hf_type")
                      if facts.get("confirmed_supported_hf_type") is True else None,

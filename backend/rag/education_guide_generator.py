@@ -1,6 +1,7 @@
 """Generate a clinician-review draft from a trusted EducationContextBuilder result."""
 
 from copy import deepcopy
+from datetime import date
 import json
 import re
 from time import perf_counter
@@ -101,6 +102,75 @@ _NEW_TEST_PLAN = re.compile(
     r"|(?:검사|채혈)[^.!?。！？]{0,24}(?:다음\s*(?:주|달|방문|외래)|오늘|내일|모레|매주|매달)"
     r"|(?:추가\s*검사|검사\s*일정)(?:이|가|은|는)?\s*(?:필요|잡혔|정해졌)"
 )
+
+
+_TEST_WEEKDAY = (
+    r"[월화수목금토일]\s*요일"
+    r"|(?<![a-z])(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?"
+    r"|fri(?:day)?|sat(?:urday)?|sun(?:day)?)(?![a-z])"
+)
+_TEST_WEEKDAY_LABEL = rf"{_TEST_WEEKDAY}|\(\s*(?:[월화수목금토일]|{_TEST_WEEKDAY})\s*\)"
+_TEST_DATE = re.compile(
+    r"(?<!\d)(?:(\d{4})\s*(?:년|[-./])\s*)?(\d{1,2})\s*(?:월|[-./])\s*(\d{1,2})(?!\d)"
+    r"(?:\s*일(?!\s*요일))?"
+    rf"(?:\s*,?\s*({_TEST_WEEKDAY_LABEL}))?",
+    re.I,
+)
+_RELATIVE_TEST_DATE = re.compile(
+    rf"{_TEST_WEEKDAY_LABEL}|오늘|내일|모레|글피|주말|평일|차주|익일|당일|전날"
+    r"|(?:이번|지난|다음)\s*(?:주|달|월|날|방문|외래)|(?:매|격)\s*(?:일|주|달|월)"
+    r"|(?:\d+\s*(?:일|주|개월|달)|며칠|하루|이틀|사흘|나흘|닷새|엿새|이레|열흘"
+    r"|(?:한|두|세|네|몇)\s*(?:주|달))\s*(?:전|후|뒤|이내|안에|간격)"
+    r"|(?:퇴원|외래|방문)\s*(?:직후|직전|당일|다음\s*날"
+    r"|(?:전|후)\s*(?:\d+\s*(?:일|주|개월|달)|며칠|[일이삼사오육칠팔구십]+\s*일|입니다))"
+    r"|\b(?:today|tomorrow|yesterday|weekends?|weekdays?|(?:next|this|last|every)\s+(?:week|month|day))\b"
+    r"|\b(?:in\s+(?:\d+|one|two|three|a|an|few|several)\s+(?:days?|weeks?|months?)"
+    r"|(?:days?|weeks?|months?)\s+(?:before|after|later|from\s+now))\b",
+    re.I,
+)
+_TEST_TIME = re.compile(
+    r"\d{1,2}\s*[:：]\s*\d{1,2}|\d+\s*(?:시(?!간)|분|[ap]\.?m\.?)"
+    r"|(?<=\d)T\d{2}(?!\d)|오전|오후|정오|자정|(?:한|두|세|네|다섯|여섯|일곱|여덟|아홉|열)\s*시(?!간)", re.I
+)
+
+
+def _validate_manual_test_schedule(body, entry):
+    # Only a date is confirmed by the test contract, never a time of day.
+    if _TEST_TIME.search(body):
+        raise _Blocked("unconfirmed_test_plan")
+    scheduled = entry.get("test_date")
+
+    def validate_date(match):
+        year, month, day, weekday = match.groups()
+        if not scheduled or (year and int(year) != scheduled.year) or (
+                int(month), int(day)) != (scheduled.month, scheduled.day):
+            raise _Blocked("model_supplied_numeric_instruction")
+        if weekday:
+            day_index = scheduled.weekday()
+            day_name = weekday.strip("()").strip().casefold()
+            if not day_name.startswith(("월화수목금토일"[day_index],
+                                        ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[day_index])):
+                raise _Blocked("unconfirmed_test_plan")
+        return " "
+
+    remaining = _TEST_DATE.sub(validate_date, body)
+    # A weekday needs an explicit date, and relative dates have no confirmed anchor.
+    if _RELATIVE_TEST_DATE.search(remaining) or re.search(
+            r"\d+\s*(?:년|월|일)|(?<!\d)\d{8}(?!\d)", remaining):
+        raise _Blocked("unconfirmed_test_plan")
+
+
+def _bound_test_date(tests, followup):
+    # A shared explanation may repeat a date only if all bound tests agree.
+    codes = {test["code"] for test in tests}
+    rows = [row for row in followup or [] if row.get("code") in codes]
+    if not rows or {row["code"] for row in rows} != codes:
+        return None
+    try:
+        dates = {date.fromisoformat(row.get("scheduled_date")) for row in rows}
+    except (TypeError, ValueError):
+        return None
+    return dates.pop() if len(dates) == 1 else None
 
 
 def _validate_direct_test_body(body, tests):
@@ -885,6 +955,8 @@ class EducationGuideGenerator:
                                                    and not _protected_education_content(mid, record["text"])),
                          "prescribed_names": prescribed_names,
                          "medication_display_names": {name: display_names[name] for name in drugs if name in display_names}}
+                if tests:
+                    entry["test_date"] = _bound_test_date(tests, clinical["followup_tests"])
                 if record["method"] == "direct" and drugs:
                     names = {_normalized(name) for name in drugs}
                     classes = {_normalized(row.get("drug_class")) for row in medications
@@ -986,6 +1058,7 @@ class EducationGuideGenerator:
         component = self._render_component(entry, body)
         if entry["tests"]:
             _validate_direct_test_body(body, entry["tests"])
+            _validate_manual_test_schedule(body, entry)
         try:
             self._validate_edited_body(section, entry, body, test_binding_text=component["text"] if entry["tests"] else None)
         except _Blocked as exc:
