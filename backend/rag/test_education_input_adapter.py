@@ -40,6 +40,32 @@ def _example():
 
 
 class EducationInputAdapterTests(unittest.TestCase):
+    def test_ckd_history_survives_context_for_required_direct_objective(self):
+        fixture = fixtures.EducationGuideGeneratorTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        builder = fixtures.EducationContextBuilder(fixture.path)
+        module = {"id": "EDU_08b", "applicability": {"all_of": ["confirmed_heart_failure"]},
+                  "v4_knowledge_linkage": {"evidence_objectives": [{
+                      "objective_id": "EDU_08b.KN_004", "kind": "fixed_required",
+                      "candidates": [{"knowledge_id": "KN_004"}]}]}}
+        knowledge = {"KN_004": {"id": "KN_004", "intended_use_after_approval": "direct_lookup",
+                                "applicability": {"any_of": ["confirmed_ckd", "ckd_history_counseling"]}}}
+        for confirmed, prior, expected in ((None, 1, True), (False, 1, False), (None, 0, False),
+                                           (None, "1", False), (True, 0, True)):
+            with self.subTest(confirmed=confirmed, prior=prior):
+                payload = _example()
+                payload["clinical_context"].update(has_ckd_confirmed=confirmed, comorbidities={"has_ckd_prior": prior})
+                _, _, discharge = adapt_education_input(payload)
+                facts = discharge["confirmed_facts"]
+                context = builder.build({"selected": []}, dict(facts, ckd_other_flag=True), {})
+                forwarded = context["confirmed_patient_data"]["facts"]
+                self.assertNotIn("ckd_other_flag", forwarded)
+                self.assertIs(forwarded.get("confirmed_ckd"), confirmed)
+                self.assertIs(forwarded["ckd_history_counseling"], facts["ckd_history_counseling"])
+                objective, = _objective_plan(module, knowledge, forwarded, {})
+                self.assertIs(objective["candidates"][0]["applicable"], expected)
+
     def test_ckd_history_only_allows_explicitly_scoped_counseling(self):
         mid = "EDU_09b"
         history_scope = {"any_of": ["confirmed_ckd", "ckd_history_counseling"]}
