@@ -1,0 +1,83 @@
+{
+  "subject_id": -100001,
+  "hadm_id": -200001,
+  "prediction_time": "2026-12-08T10:30:00+09:00",
+  "model_version": "C2_48H_FP32_V1",
+  "raw_probability": 0.2050681710243225,
+  "risk_probability": 0.18192116246857565,
+  "threshold": 0.33,
+  "management_group": "표준관리군",
+  "explanation": {
+    "method": "Permutation SHAP",
+    "probability_type": "platt_calibrated",
+    "base_probability": 0.21212080020720034,
+    "unit": "percentage_point",
+    "risk_increasing_factors": [
+      {
+        "feature": "age",
+        "value": 72.0,
+        "shap_pp": 1.6305122551290445,
+        "direction": "increase"
+      },
+      {
+        "feature": "los_days",
+        "value": 2.0625,
+        "shap_pp": 0.7728488341267381,
+        "direction": "increase"
+      },
+      {
+        "feature": "rx_arb_pre24h_enteral",
+        "value": "0",
+        "shap_pp": 0.6486730730894843,
+        "direction": "increase"
+      },
+      {
+        "feature": "ecg_lvh_status",
+        "value": "uncertain",
+        "shap_pp": 0.4261933301788759,
+        "direction": "increase"
+      },
+      {
+        "feature": "sodium_first",
+        "value": 136.0,
+        "shap_pp": 0.3844379906438403,
+        "direction": "increase"
+      }
+    ],
+    "risk_decreasing_factors": [
+      {
+        "feature": "hemoglobin_last",
+        "value": 11.9,
+        "shap_pp": -1.239584009716383,
+        "direction": "decrease"
+      },
+      {
+        "feature": "echo_lvedd",
+        "value": 5.7,
+        "shap_pp": -1.143389847045237,
+        "direction": "decrease"
+      },
+      {
+        "feature": "wbc_first",
+        "value": 8.2,
+        "shap_pp": -1.008982160627259,
+        "direction": "decrease"
+      },
+      {
+        "feature": "sodium_last",
+        "value": 138.0,
+        "shap_pp": -0.9996554945769599,
+        "direction": "decrease"
+      },
+      {
+        "feature": "hemoglobin_first",
+        "value": 11.7,
+        "shap_pp": -0.9970080581167815,
+        "direction": "decrease"
+      }
+    ],
+    "other_contribution_pp": -1.4940162974493971,
+    "reconstructed_probability": 0.18192109636356,
+    "additivity_error": 6.610501565584848e-08
+  }
+}

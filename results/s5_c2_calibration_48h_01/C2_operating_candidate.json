@@ -1,0 +1,22 @@
+{
+  "model": "C2",
+  "seed": 42,
+  "features": 49,
+  "fit_split": "full_validation",
+  "epsilon": 1e-06,
+  "threshold": 0.3318370701379372,
+  "operator": ">=",
+  "last_selected": 0.3320785199166691,
+  "first_excluded": 0.3315956203592053,
+  "ranking_tie_breaker": "hadm_id_ascending",
+  "exact_top25_match": true,
+  "intercept": 0.6912104506573232,
+  "slope": 1.6197307797971419,
+  "selected": 232,
+  "selection_rate": 0.2505399568034557,
+  "captured": 95,
+  "precision": 0.40948275862068967,
+  "recall": 0.38306451612903225,
+  "specificity": 0.7979351032448377,
+  "F1": 0.3958333333333333
+}
