@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HeartLink 지식 확장 관리자</title>
+<style>
+body { font: 16px system-ui, sans-serif; max-width: 74rem; padding: 1.5rem; margin: auto; color: #182c36; background: #f1f6f7 }
+section { background: white; border: 1px solid #c8dce0; padding: 1rem; margin: 1rem 0; border-radius: .6rem }
+button, input, select { font: inherit; margin: .25rem; padding: .35rem }
+button { color: white; background: #125567; border: 1px solid #125567; border-radius: .25rem; cursor: pointer }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #edf4f6; padding: 1rem }
+
+.summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 1rem;
+}
+.metric {
+  border: 1px solid #d6e4e7;
+  border-radius: .6rem;
+  padding: 1rem;
+  background: #f8fbfc;
+}
+.metric strong {
+  display: block;
+  font-size: 1.8rem;
+  margin-top: .4rem;
+}
+.new-education {
+  border-left: 4px solid #16836b;
+  background: #eef8f5;
+  padding: 1rem;
+  margin: .75rem 0;
+}
+.muted {
+  color: #526b76;
+  font-size: .9rem;
+}
+details {
+  margin: 1rem 0;
+  background: white;
+  border: 1px solid #c8dce0;
+  border-radius: .6rem;
+  padding: 1rem;
+}
+summary { cursor: pointer; font-weight: 600; }
+#rules { min-width: 280px; max-width: 100%; }
+#notice { color: #a12626; }
+
+</style>
+<h1>HeartLink 지식 확장 관리자</h1>
+<p>내부 합성 실험 전용 · 환자 배포 금지</p>
+<section>
+<h2>릴리스</h2>
+<form id="upload"><label>Release ZIP <input name="file" type="file" accept=".zip" required></label><button>업로드</button></form>
+<label>저장된 릴리스 <select id="releases"></select></label><button id="select">활성 릴리스 선택</button>
+<p id="counts"></p>
+<p id="approval-mode"></p>
+</section>
+<section>
+<h2>규칙 및 등록 제안</h2>
+<form id="search-form"><label>규칙 ID, 유형 또는 내용 <input id="query"></label><button>검색</button></form>
+<label>검색 결과 <select id="rules" size="7"></select></label><button id="detail">상세 조회</button>
+<form id="knowledge-search"><label>기존 KN 검색 <input id="knowledge-query" required></label><button>검색</button></form>
+<ul id="knowledge-results"></ul>
+<p id="current"></p>
+<button data-action="generate">저장 응답으로 제안 생성</button>
+<button data-action="approve">독립 임상 승인 확인</button>
+<button data-action="mock_approve" hidden>합성 실험 모의 승인</button>
+<button data-action="register">등록 및 활성화</button>
+<details><summary>검토한 제안 JSON 입력·수정</summary>
+<textarea id="proposal" rows="9" cols="60" aria-label="등록 제안 JSON"></textarea>
+<button data-action="submit">검토 제안 저장</button></details>
+<label>보류 이유 <input id="reason"></label><button data-action="hold">보류</button>
+</section>
+<section>
+<h2>실험 버전과 합성 안내문</h2>
+<label>버전 <select id="versions"></select></label><button id="rollback">선택 버전 복원</button>
+<button id="compare">기준 버전과 활성 버전 비교</button>
+</section>
+<p id="notice" role="status"></p>
+<section id="summary" hidden></section>
+<details id="raw-details">
+<summary>상세 결과 및 JSON 보기</summary>
+<pre id="result" aria-label="결과"></pre>
+</details>
+<script>
+const el = id => document.getElementById(id);
+let release = null, current = null;
+async function request(path, body) {
+  const headers = {};
+  if (body !== undefined) {
+    headers["X-HeartLink-Admin"] = "1";
+    if (release) headers["X-Release-Id"] = release;
+    if (!(body instanceof FormData)) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(body);
+    }
+  }
+  const response = await fetch(path, {method: body === undefined ? "GET" : "POST", headers, body});
+  const value = await response.json();
+  if (!response.ok) throw Error(typeof value.detail === "string" ? value.detail : JSON.stringify(value.detail));
+  return value;
+}
+function options(id, rows) {
+  el(id).replaceChildren(...rows.map(([value, label]) => new Option(label, value)));
+}
+
+function node(tag, content, className) {
+  const element = document.createElement(tag);
+  if (content !== undefined) element.textContent = content;
+  if (className) element.className = className;
+  return element;
+}
+
+function metric(label, value) {
+  const card = node("div", undefined, "metric");
+  card.append(node("span", label), node("strong", value));
+  return card;
+}
+
+function show(value) {
+  el("result").textContent = JSON.stringify(value, null, 2);
+  el("raw-details").open = false;
+
+  const panel = el("summary");
+  panel.replaceChildren();
+  panel.hidden = true;
+
+  if (value.before && value.after) {
+    panel.hidden = false;
+
+    const mock = value.mode === "mock_approval_persistent_synthetic";
+    panel.append(node("h2", "지식 확장 전후 비교"));
+    panel.append(node("p",
+      mock
+        ? "합성 환자 대상 모의 승인 실험 · 지속 저장소"
+        : "합성 환자 대상 등록 전후 비교",
+      "muted"
+    ));
+
+    const before = value.before.draft?.sections ?? [];
+    const after = value.after.draft?.sections ?? [];
+
+    const beforeIds = new Set(before.map(s => s.module_id));
+    const afterIds = new Set(after.map(s => s.module_id));
+
+    const added = after.filter(s => !beforeIds.has(s.module_id));
+    const missing = before.filter(s => !afterIds.has(s.module_id));
+    const retained = before.filter(s => afterIds.has(s.module_id));
+
+    const grid = node("div", undefined, "summary-grid");
+
+    grid.append(
+      metric("안내문 교육 항목", before.length + " → " + after.length),
+      metric("신규 교육 항목", added.length + "개"),
+      metric("유지된 교육 항목", retained.length + "개"),
+      metric("누락된 교육 항목", missing.length + "개")
+    );
+
+    panel.append(grid);
+    panel.append(node("h3", "새로 추가된 교육 내용"));
+
+    if (!added.length) {
+      panel.append(node("p", "새로 추가된 교육 항목 없음"));
+    }
+
+    for (const section of added) {
+      const card = node("div", undefined, "new-education");
+
+      card.append(
+        node("strong", section.module_id),
+        node("p", section.text ?? "")
+      );
+
+      for (const evidence of section.evidence ?? []) {
+        card.append(node("p",
+          "근거: " + (evidence.knowledge_id ?? "") +
+          " · " + (evidence.method ?? ""),
+          "muted"
+        ));
+
+        for (const source of evidence.sources ?? []) {
+          const pages = source.locator?.pdf_pages ?? [];
+
+          card.append(node("p",
+            (source.document ?? source.source_id ?? "") +
+            (pages.length ? " · " + pages.join(", ") + "페이지" : ""),
+            "muted"
+          ));
+        }
+      }
+
+      panel.append(card);
+    }
+
+    if (missing.length) {
+      panel.append(node("p",
+        "누락 항목: " + missing.map(s => s.module_id).join(", ")
+      ));
+    }
+
+    if (mock) {
+      panel.append(node("p",
+        "모의 승인 결과이며 실제 임상 승인 및 영구 등록이 아닙니다.",
+        "muted"
+      ));
+    }
+
+    panel.append(node("p",
+      "환자 배포 허용: " +
+      (value.patient_release_enabled === false ? "아니요" : "확인 필요"),
+      "muted"
+    ));
+
+    return;
+  }
+
+  if (value.rule) {
+    panel.hidden = false;
+    panel.append(
+      node("h2", "선택한 의료 규칙"),
+      node("p", value.rule.rule_id),
+      node("p", value.rule.source_span?.text ?? ""),
+      node("p",
+        "등록 제안 상태: " + (value.proposal?.state ?? "제안 없음")
+      )
+    );
+
+    if (value.duplicate_of) panel.append(node("p", "중복 후보: " + value.duplicate_of));
+    if (value.withheld) panel.append(node("p", "활성화 보류: " + value.withheld));
+    for (const item of value.knowledge ?? []) {
+      panel.append(node("h3", item.id + " · " + item.canonical_owner_module_id),
+        node("p", "조건: " + (item.applicability?.all_of ?? []).join(", ")),
+        node("p", "출처: " + (item.evidence_refs ?? []).map(ref => ref.source_id + " · " + (ref.locator?.section ?? "")).join(", ")));
+    }
+    for (const goal of value.goals ?? []) panel.append(node("p", "교육 목표: " + goal.title));
+    const proposal = value.proposal?.value;
+
+    if (proposal) {
+      panel.append(
+        node("h3", "등록 제안"),
+        node("p", proposal.title ?? ""),
+        node("p", proposal.education_text ?? ""),
+        node("p", "활용 방식: " + (proposal.lookup_mode ?? ""))
+      );
+    }
+
+    return;
+  }
+}
+
+function task(callback) {
+  return async event => {
+    if (event) event.preventDefault();
+    try { el("notice").textContent = ""; await callback(); }
+    catch (error) { el("notice").textContent = error.message; }
+  };
+}
+async function refresh() {
+  const releases = await request("/api/releases");
+  options("releases", releases.map(r => [r.id, r.label + " · " + r.id.slice(0, 12) + (r.active ? " · 활성" : "")]));
+  const active = releases.find(r => r.active);
+  if (!active) return;
+  el("releases").value = active.id;
+  const state = await request("/api/rules?q=" + encodeURIComponent(el("query").value));
+  release = state.release;
+  options("rules", state.rules.map(r => [r.id, r.id + " · " + r.category + (r.reasons.length ? " · 보류 사유 있음" : " · 검토 가능")]));
+  options("versions", state.versions.versions.map(v => [v.version, "버전 " + v.version]));
+  el("versions").value = state.versions.active;
+  const {knowledge_items: kn, modules: edu} = state.counts;
+  el("counts").textContent = "활성 버전 " + state.versions.active + " · KN 기존 " + kn.baseline
+    + " / 신규 " + (kn.active - kn.baseline) + " · EDU 기존 " + edu.baseline + " / 신규 " + (edu.active - edu.baseline);
+  const mock = state.approval_mode === "mock";
+  el("approval-mode").textContent = mock ? "합성 실험 전용 · 모의 승인 저장소" : "독립 의료진 승인 확인 모드";
+  document.querySelector('[data-action="approve"]').hidden = mock;
+  document.querySelector('[data-action="mock_approve"]').hidden = !mock;
+}
+async function detail() {
+  const id = el("rules").value;
+  if (!id) return;
+  current = await request("/api/rules/" + encodeURIComponent(id));
+  release = current.release;
+  el("current").textContent = id + " · " + (current.proposal?.state ?? "제안 없음");
+  el("proposal").value = current.proposal ? JSON.stringify(current.proposal.value, null, 2) : "";
+  show(current);
+}
+el("upload").onsubmit = task(async () => {
+  const uploaded = await request("/api/releases", new FormData(el("upload")));
+  show(uploaded);
+  await refresh();
+  el("releases").value = uploaded.id;
+});
+el("select").onclick = task(async () => {
+  await request("/api/releases/" + el("releases").value + "/select", {});
+  current = null;
+  el("current").textContent = "";
+  show({});
+  await refresh();
+});
+el("search-form").onsubmit = task(refresh);
+el("detail").onclick = task(detail);
+el("rules").onchange = task(detail);
+el("knowledge-search").onsubmit = task(async () => {
+  const hits = await request("/api/knowledge?q=" + encodeURIComponent(el("knowledge-query").value));
+  el("knowledge-results").replaceChildren(...(hits.length ? hits.map(hit => node("li",
+    hit.id + " · " + (hit.title ?? "") + " · " + (hit.canonical_owner_module_id ?? ""))) : [node("li", "검색 결과 없음")]));
+});
+for (const button of document.querySelectorAll("[data-action]")) {
+  button.onclick = task(async () => {
+    if (!current || current.release !== release || current.rule.rule_id !== el("rules").value) {
+      throw Error("현재 릴리스에서 규칙 상세를 다시 확인해 주세요.");
+    }
+    await request("/api/rules/" + encodeURIComponent(current.rule.rule_id), {
+      action: button.dataset.action, revision: current.proposal?.revision ?? null, reason: el("reason").value,
+      ...(button.dataset.action === "submit" ? {proposal: JSON.parse(el("proposal").value)} : {})
+    });
+    const id = current.rule.rule_id;
+    await refresh();
+    el("rules").value = id;
+    await detail();
+  });
+}
+el("rollback").onclick = task(async () => {
+  show(await request("/api/rollback", {action: "rollback", version: Number(el("versions").value)}));
+  await refresh();
+});
+el("compare").onclick = task(async () => show(await request("/api/compare")));
+task(refresh)();
+</script>
+</html>

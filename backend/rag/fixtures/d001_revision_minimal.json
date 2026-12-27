@@ -1,0 +1,31 @@
+{
+  "provenance": {
+    "kind": "minimal_synthetic_regression",
+    "source": "Supplied D001 test summary and reconstructed JSON",
+    "original_http_bodies_available": false,
+    "case_2_transmitted_instruction_and_generated_body_available": false,
+    "note": "No encounter identifiers, production signatures or restored clinical payloads. Cases test pipeline decisions with mock models."
+  },
+  "original": "이 약을 너무 많이 복용하면 몸속 수분이 부족해져 어지러움이나 탈수 증상이 나타날 수 있습니다. 체중에 변화가 생기면 의료진에게 알려주세요.",
+  "cases": [
+    {
+      "name": "grammatical_edit_only",
+      "instruction": "의학적 의미와 주의사항을 유지하면서 이해하기 쉬운 표현으로 바꿔주세요.",
+      "candidate": "이 약을 너무 많이 복용하면 몸속 수분이 부족해져 어지러움이나 탈수 증상이 나타날 수 있습니다. 체중 변화가 생기면 의료진에게 알려주세요.",
+      "quality_failure": "request_fulfilled"
+    },
+    {
+      "name": "unchanged_simulation",
+      "instruction": "어려운 용어를 일상적인 표현으로 바꾸고 기존 주의사항을 유지해 주세요.",
+      "candidate": null,
+      "note": "Simulate unchanged output; the actual generated text is unavailable."
+    },
+    {
+      "name": "repeated_meaning",
+      "instruction": "탈수라는 말을 이해하기 쉽게 풀어서 설명해 주세요.",
+      "candidate": "이 약을 너무 많이 복용하면 몸속 수분이 부족해져 어지러움이나 몸에 물이 모자라는 증상이 나타날 수 있습니다. 체중에 변화가 생기면 의료진에게 알려주세요.",
+      "quality_failure": "no_semantic_duplicates"
+    }
+  ],
+  "restructured_candidate": "이 약을 너무 많이 복용하면 몸에 물이 부족해지고 어지러울 수 있습니다. 체중이 달라지면 의료진에게 알려주세요."
+}
