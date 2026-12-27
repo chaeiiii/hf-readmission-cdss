@@ -740,12 +740,41 @@ class DirectTestRevisionTests(unittest.TestCase):
 
     def test_full_label_is_not_duplicated_and_contextual_wording_is_allowed(self):
         for body in (f"{self.label}는 콩팥 기능을 살피는 데 도움이 됩니다.",
-                     "이 검사는 콩팥 기능을 살피는 데 도움이 됩니다."):
+                     "이 검사는 콩팥 기능을 살피는 데 도움이 됩니다.",
+                     "이번 검사 결과로 콩팥 기능을 살펴볼 수 있습니다."):
             with self.subTest(body=body):
                 result = self.apply(mode="direct", replacement_body=body)
                 self.assertEqual(result["status"], "accepted", result)
                 part, = result["revision_state"]["payload"]["draft"]["sections"][0]["components"]
                 self.assertEqual(part["text"].count(self.label), 1)
+
+    def test_manual_test_schedule_mismatch_never_signs(self):
+        for text in ("2030-06-01", "2030. 5. 12.", "5월 12일", "2030년 5월 11일 오후 3시",
+                     "09:30", "오전 열 시", "12일", "20300512", "2030-05-11 또는 2030-06-01",
+                     "2030-05-11T09", "이틀 뒤", "퇴원 이틀 후", "퇴원 후 2주", "며칠 뒤", "다음주", "금요일", "토요일",
+                     "(토)", "2030-05-11 일요일", "5월 11일(금)", "2030-05-11 Sunday",
+                     "2030-05-11이 아니라 그 다음 날", "2030-05-11 토요일 또는 일요일"):
+            with self.subTest(text=text), patch("education_revision.issue_revision_state") as sign:
+                result = self.apply(mode="direct", replacement_body=f"{self.candidate} 검사는 {text}입니다.")
+                self.assertEqual(result["status"], "rejected")
+                self.assertNotIn("revision_state", result)
+                sign.assert_not_called()
+
+    def test_manual_test_date_requires_confirmed_schedule(self):
+        with patch("education_guide_generator._bound_test_date", return_value=None), \
+                patch("education_revision.issue_revision_state") as sign:
+            result = self.apply(mode="direct", replacement_body=self.candidate + " 검사는 2030-05-11 토요일입니다.")
+        self.assertEqual(result["status"], "rejected")
+        self.assertNotIn("revision_state", result)
+        sign.assert_not_called()
+
+    def test_manual_matching_test_date_preserves_signed_plan(self):
+        for text in ("2030년 5월 11일", "2030-05-11 토요일", "5월 11일(토)", "2030-05-11, Saturday"):
+            with self.subTest(text=text):
+                result = self.apply(mode="direct", replacement_body=f"{self.candidate} 검사는 {text}입니다.")
+                self.assertEqual(result["status"], "accepted", result)
+                signed = verify_revision_state(result["revision_state"], **dict(self.binding, base_version=2))
+                self.assertEqual(signed["draft"]["confirmed_clinical_plan"], self.draft["confirmed_clinical_plan"])
 
     def test_new_tests_schedules_unrelated_text_and_tampered_binding_are_blocked(self):
         for tail, reason in (

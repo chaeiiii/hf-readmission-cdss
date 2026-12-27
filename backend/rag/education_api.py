@@ -87,10 +87,9 @@ C_TOKEN_ENV = "HEARTLINK_C_BACKEND_TOKEN"
 INITIAL_VERSION = 1
 NO_STORE = {"Cache-Control": "no-store"}
 
-ALLOWED_CLIENT_IPS = {
-    "127.0.0.1",
-    "192.168.0.20",
-    "192.168.0.47",
+ALLOWED_CLIENT_IPS = {"127.0.0.1"} | {
+    address.strip() for address in os.environ.get("HEARTLINK_EDUCATION_ALLOWED_CLIENT_IPS", "").split(",")
+    if address.strip()
 }
 
 app = FastAPI(
@@ -119,7 +118,7 @@ async def restrict_client_ip(request: Request, call_next):
         if trace:
             trace.fail("access_denied", "access_control")
         else:
-            logger.warning("Blocked API access from %s", client_ip)
+            logger.warning("Blocked education API access")
         response = JSONResponse(status_code=403, content={"detail": "Access denied"})
     elif trace:
         try:
@@ -175,8 +174,8 @@ def health():
     try:
         with knowledge_snapshot() as (modules, permission_path):
             check_configuration(modules, permission_path)
-    except Exception:
-        logger.exception("Configuration check failed")
+    except Exception as exc:
+        logger.warning("Education configuration check failed (%s)", type(exc).__name__)
 
         return JSONResponse(
             status_code=503,
@@ -292,7 +291,7 @@ def generate_patient_education(payload: dict, request: Request):
             return JSONResponse(content=response)
 
     except Exception as exc:
-        logger.exception("Patient education generation failed")
+        logger.error("Patient education generation failed (%s)", type(exc).__name__)
 
         raise HTTPException(
             status_code=500,

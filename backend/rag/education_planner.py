@@ -11,6 +11,7 @@ text, inpatient drugs and raw lab values do not establish eligibility.
 from copy import deepcopy
 import json
 from math import isfinite
+import os
 from pathlib import Path
 
 if __package__:
@@ -19,7 +20,9 @@ else:
     from prediction_contract import C2_MODEL_VERSION, C2_RISK_THRESHOLD
 
 
-DEFAULT_MODULES = Path(__file__).resolve().parent / "data" / "education_modules_v4.json"
+DEFAULT_MODULES = Path(__file__).resolve().parent / Path(
+    os.environ.get("HEARTLINK_EDUCATION_MODULES_PATH") or "data/education_modules_v4.json"
+).expanduser()
 
 # Each tuple corresponds to one of the module's Korean confirmation labels.
 # A group is satisfied by at least one of its listed confirmed conditions.

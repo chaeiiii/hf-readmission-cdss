@@ -75,6 +75,71 @@ FROM public.hf_cohort;
 
 **검사 시점 기준:** 이 SQL은 입원 중 측정되고 실제 퇴원 시각까지 기록된 검사 결과를 사용한다. 퇴원 48시간 전 예측 모델의 검사값은 해당 예측 시각까지 이용 가능했던 결과만으로 별도 집계한다.
 
+## B 서비스 · 퇴원 교육 API
+
+### Python 환경
+
+Python 3.11 가상환경을 활성화하고 저장소 루트에서 설치합니다. 임베딩에 CUDA를 사용하는 환경은 해당 장치에 맞는 PyTorch 빌드를 준비합니다.
+
+```powershell
+python -m venv .venv
+. .\.venv\Scripts\Activate.ps1
+python -m pip install fastapi uvicorn requests httpx faiss-cpu -r backend/rag/experiments/patient_education_retrieval/requirements.txt
+```
+
+`HEARTLINK_ENABLE_AGENT=1`을 사용하는 기존 Agent 경로에는 `python -m pip install langgraph`가 추가로 필요합니다. Linux에서는 `source .venv/bin/activate`로 환경을 활성화합니다.
+
+### 지식베이스와 인덱스
+
+배포에 사용하는 지식 프로필과 승인된 파일 세트를 B 담당자에게 확인합니다. 카탈로그, 청크, 인덱스와 권한 기록은 Git에서 제외된 외부 의존성입니다. 카탈로그의 교육 모듈·의료 지식 ID와 청크의 ID가 일치해야 하며, 권한 기록의 `catalog_sha256`과 `chunks_sha256`은 실제 파일과 일치해야 합니다. Direct Lookup과 조건부 RAG에는 각 작업과 로컬 LLM 생성을 명시적으로 허용하는 출처 권한이 필요합니다.
+
+| 프로필 | 필요한 파일과 경로 |
+|---|---|
+| `legacy` (코드 기본값) | `backend/rag/data/education_modules_v4.json`, `backend/rag/data/patient_education_chunks_v3.json`, `backend/rag/vectorstore/patient_education_v3_bge_m3_internal/`. 카탈로그는 `HEARTLINK_EDUCATION_MODULES_PATH`로 지정할 수 있으며 상대 경로의 기준은 `backend/rag/`입니다. 권한 JSON은 `HEARTLINK_PERMISSION_PATH`에 절대 경로를 지정합니다. |
+| `v5` | `HEARTLINK_V5_BUNDLE`에 승인된 `catalog.json`(스키마 v4, 내부 리비전 5), `chunks.json`(v4), `permissions.json`을 둡니다. `HEARTLINK_V5_INDEX`에는 해당 청크의 인덱스 디렉터리를 지정합니다. 두 환경변수에는 절대 경로를 사용합니다. |
+| `v6` | v5 묶음과 인덱스, 승인된 활성 스냅샷이 필요합니다. 실험 관리자와 승인 파일은 [v6 지식 확장 관리자](backend/rag/experiments/patient_education_retrieval/KNOWLEDGE_ADMIN.md)를 따릅니다. |
+
+인덱스 디렉터리에는 `documents.faiss`, `metadata.json`, `manifest.json`이 필요합니다. 실제 교육 경로의 임베딩은 Dense `BAAI/bge-m3`(코드에 고정된 리비전, 1024차원)입니다. `BAAI/bge-reranker-v2-m3`는 오프라인 비교 실험에서 사용합니다. API의 검색 경로는 Dense 인덱스를 사용합니다.
+
+승인된 legacy 청크에서 기본 내부 인덱스를 구축할 때는 아래 명령을 실행합니다. v5는 `prepare_knowledge_v5_index.py --bundle <승인 묶음 경로>`로 묶음을 먼저 검증하고, 인덱스 구축이 필요할 때 `--build --output <새 인덱스 디렉터리> --device cpu`를 추가합니다. 스크립트는 `backend/rag/experiments/patient_education_retrieval/`에 있습니다.
+
+```powershell
+python -m backend.rag.build_patient_education_index --encoder bge-m3 --internal-education-approved --device cpu
+```
+
+### 환경변수와 실행
+
+Ollama 서버에 `gemma4:12b`를 준비합니다. 기본 연결은 `http://127.0.0.1:11434`이며, 다른 승인 서버는 `HEARTLINK_OLLAMA_BASE_URL`로 지정합니다. `GET /api/tags`에서 모델을 확인할 수 있습니다. Python 장치 설정은 `HEARTLINK_DEVICE`를 사용합니다(기본 `cuda`, CPU 실행은 `cpu`).
+
+아래는 승인된 legacy 파일과 로컬 Ollama를 사용하는 PowerShell 예시입니다. `<...>`는 실행 환경의 값으로 대체합니다. 수정 연동에는 B와 C가 공유하는 `HEARTLINK_C_BACKEND_TOKEN`과 B만 보관하는 별도의 `HEARTLINK_REVISION_STATE_SECRET`이 모두 필요합니다. 비밀값은 실행 환경에서 주입합니다.
+
+```powershell
+$env:HEARTLINK_KNOWLEDGE_PROFILE = 'legacy'
+$env:HEARTLINK_EDUCATION_MODULES_PATH = '<승인된 education_modules_v4.json 절대 경로>'
+$env:HEARTLINK_PERMISSION_PATH = '<승인된 출처 권한 JSON 절대 경로>'
+$env:HEARTLINK_DEVICE = 'cpu'
+$env:HEARTLINK_OLLAMA_BASE_URL = 'http://127.0.0.1:11434'
+python -m uvicorn backend.rag.education_api:app --host 127.0.0.1 --port 8002 --no-proxy-headers --no-access-log
+```
+
+`GET http://127.0.0.1:8002/health`의 `configuration_ready`로 외부 파일·권한 설정을 확인합니다. 실제 생성과 근거 검증은 승인된 합성 입력으로 `POST /patient-education`을 호출해 확인합니다. RAG와 Direct Lookup은 교육 API의 생성 과정에서 사용됩니다. 수정 요청은 서명된 상태와 함께 `POST /patient-education/{guide_id}/revisions`로 보냅니다. [입력 계약](backend/rag/api_contract/INPUT_SPEC.md) · [수정 API 계약](backend/rag/EDUCATION_REVISION_API.md)
+
+### 테스트와 A·C 연동
+
+저장소 루트에서 실행합니다. C2의 Planner 연동 검사는 위에서 지정한 v4 교육 카탈로그를 읽습니다. API 테스트는 생성·검색·LLM 경계를 모의 처리합니다.
+
+```powershell
+python -m unittest discover -s backend/rag -p 'test_*prediction_adapter.py'
+python -m unittest discover -s backend/rag -p 'test_education_api.py'
+python backend/rag/experiments/patient_education_retrieval/run_education_pipeline_smoke.py --device cpu
+```
+
+스모크 테스트에는 legacy 내부 인덱스와 미리 캐시한 BGE-M3 모델이 필요합니다. 비기본 인덱스 경로는 `--index`로 지정합니다. 합성 안내문 생성과 의미 근거 검증에 Ollama를 사용하려면 `--run-ollama --semantic-review`를 추가합니다.
+
+- A는 C2 `C2_48H_FP32_V1` 응답을 제공합니다. 변수 49개, 보정 확률 기준 0.33 이상 집중관리, Permutation SHAP 495회 평가 예산, 증감 각 최대 5개와 pp 단위를 사용합니다. B 입력의 `model_result`에는 응답과 SHAP 가산성 메타데이터를 보존합니다. [C2 API 계약](model_api_c2/API_SPEC.md)
+- C는 A의 현재 평가와 승인된 합성 교육 입력을 결합해 B에 전달합니다. C에서 `HEARTLINK_C2_EDUCATION=1`, `HEARTLINK_EDUCATION_API_URL`, 공유 토큰을 설정합니다. 수정·삭제·저장 후 인쇄 및 PDF 출력은 C에서 현재 평가와 일치하는 확정 버전으로 확인합니다. [C 연동 조건](cdss_patient_api/README.md)
+- C가 다른 호스트에 있으면 B 실행 명령의 `--host`에 C가 접근할 수 있는 B의 내부 인터페이스 IP를 지정하고 `--no-proxy-headers`를 사용합니다. B의 `HEARTLINK_EDUCATION_ALLOWED_CLIENT_IPS`에는 B가 실제 연결에서 보는 C 백엔드의 승인된 출발지 IP를 쉼표로 구분해 추가합니다. 기본 허용 IP는 `127.0.0.1`입니다. C의 `HEARTLINK_EDUCATION_API_URL`은 원격 C에서 접근 가능한 B의 기본 URL로 지정합니다. [B 네트워크 접근 계약](backend/rag/api_contract/API_SPEC.md#9-네트워크-접근-제한)
+
 ## C 서비스
 
 C 서비스는 가상 입원 조회, A의 C2 48시간 예측과 SHAP 결과 표시, B의 퇴원 안내문 생성·검토·수정·확정·인쇄 흐름을 연결합니다.

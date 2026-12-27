@@ -347,8 +347,16 @@ def main():
     parser.add_argument("--baseline", type=Path, help="V2 chunk baseline used by the v3 export")
     args = parser.parse_args()
     output = args.output or DEFAULT_DATA / f"patient_education_chunks_{args.version}.json"
-    default_input = "education_modules_v4.json" if args.version == "v3" else "education_modules_v3.json"
-    result = write_chunks(args.input or DEFAULT_DATA / default_input, output, version=args.version,
+    if args.version == "v3":
+        if __package__:
+            from .education_planner import DEFAULT_MODULES
+        else:
+            from education_planner import DEFAULT_MODULES
+
+        default_input = DEFAULT_MODULES
+    else:
+        default_input = DEFAULT_DATA / "education_modules_v3.json"
+    result = write_chunks(args.input or default_input, output, version=args.version,
                           baseline_path=args.baseline)
     print(json.dumps(result["counts"], ensure_ascii=False))
 
